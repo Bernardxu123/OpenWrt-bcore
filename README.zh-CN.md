@@ -3,7 +3,7 @@
     <source media="(prefers-reduced-motion: reduce) and (max-width: 640px)" srcset="assets/banner-mobile-static.svg">
     <source media="(prefers-reduced-motion: reduce)" srcset="assets/banner-static.svg">
     <source media="(max-width: 640px)" srcset="assets/banner-mobile.svg">
-    <img src="assets/banner.svg" width="1280" height="420" alt="OpenWrt-bcore — 用 Blood 编写的轻量代理内核">
+    <img src="assets/banner.svg" alt="OpenWrt-bcore — 用 Blood 编写的轻量代理内核">
   </picture>
 </p>
 

@@ -3,7 +3,7 @@
     <source media="(prefers-reduced-motion: reduce) and (max-width: 640px)" srcset="assets/banner-mobile-static.svg">
     <source media="(prefers-reduced-motion: reduce)" srcset="assets/banner-static.svg">
     <source media="(max-width: 640px)" srcset="assets/banner-mobile.svg">
-    <img src="assets/banner.svg" width="1280" height="420" alt="OpenWrt-bcore — a compact proxy kernel written in Blood">
+    <img src="assets/banner.svg" alt="OpenWrt-bcore — a compact proxy kernel written in Blood">
   </picture>
 </p>
 
