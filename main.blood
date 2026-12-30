@@ -502,6 +502,8 @@ pub fn main() -> u8 {
             prev_total_down: 0u64,
             next_probe_id: 1u64,
             next_bg_probe_ns: 0u64,
+            group_probe_due: Map.new(),
+            proxy_dns_cache: Map.new(),
             last_now_ns: 0u64,
             unified_delay: cfg.unified_delay,
             probe_queue: [],

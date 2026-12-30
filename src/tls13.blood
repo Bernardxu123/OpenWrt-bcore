@@ -626,6 +626,7 @@ priv fn finish_handshake_ex(mut c: Tls13Client, body: [u8], full_msg: [u8], raw_
     zeroize_arr48(mut c_ap)
     zeroize_arr48(mut s_ap)
     c.ks.zeroize()
+    c.transcript = std.bytes.Bytes.new()
     c.phase = .Established
 }
 
@@ -672,6 +673,9 @@ priv fn drain_hs_buf_ex(mut c: Tls13Client, raw_quic: bool, mut tx: std.bytes.By
                 if mtype != 20u8 { fail .Protocol { msg: "expected Finished" } }
                 finish_handshake_ex(mut c, body, full, raw_quic, mut tx)?
                 c.hs_buf.consume(total)
+                if c.hs_buf.is_empty() {
+                    c.hs_buf = std.bytes.Bytes.new()
+                }
                 break true
             },
             _ => break false,

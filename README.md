@@ -17,7 +17,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-58E6C4?style=flat-square&amp;labelColor=0B1220" alt="License: MIT" height="20"></a>
   <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.27-FFB454?style=flat-square&amp;labelColor=0B1220" alt="Blood: 0.0.27" height="20"></a>
   <img src="https://img.shields.io/badge/Target-Linux%20ARM64-7CC4FF?style=flat-square&amp;labelColor=0B1220" alt="Target: Linux ARM64" height="20">
-  <a href="#real-hardware-benchmarks"><img src="https://img.shields.io/badge/Live%20RSS-10.4--11.1%20MiB-FFB454?style=flat-square&amp;labelColor=0B1220" alt="Live RSS: 10.4-11.1 MiB" height="20"></a>
+  <a href="#real-hardware-benchmarks"><img src="https://img.shields.io/badge/Live%20RSS-9.3--13.5%20MiB-FFB454?style=flat-square&amp;labelColor=0B1220" alt="Live RSS: 9.3-13.5 MiB" height="20"></a>
   <a href="#limitations"><img src="https://img.shields.io/badge/Status-experimental-FF7A8A?style=flat-square&amp;labelColor=0B1220" alt="Status: experimental" height="20"></a>
 </p>
 
@@ -26,7 +26,7 @@
 
 **OpenWrt-bcore** is the public repository for **bcore**, a compact, single-threaded, static proxy kernel compatible with **OpenWrt-nikki**, **Clash/Mihomo rule configurations**, and the **zashboard** web dashboard (`external-ui` + WebSocket).
 
-On a memory-constrained OpenWrt router (`4×Cortex-A53`, `410 MB` RAM, no swap), bcore ships as a **2.45 MiB** fully static ARM64 musl binary (no OpenSSL, BoringSSL, or ngtcp2) and stays around **10.4–11.1 MiB** of active RAM under live traffic with 127 nodes and the dashboard connected.
+On a memory-constrained OpenWrt router (`4×Cortex-A53`, `410 MB` RAM, no swap), bcore ships as a **2.64 MiB** fully static ARM64 musl binary (no OpenSSL, BoringSSL, or ngtcp2) and stays around **9.3–13.5 MiB** of active RAM under live traffic (`20.4 MiB` peak `VmHWM` after 188 connections and ~33 MB transferred) with 127 nodes and the dashboard connected.
 
 ## Contents
 
@@ -74,7 +74,7 @@ On a memory-constrained OpenWrt router (`4×Cortex-A53`, `410 MB` RAM, no swap),
 - `external-ui` static file hosting under `/ui/*` (path traversal guarded) with SPA-friendly routing.
 - WebSocket endpoints: `/traffic`, `/memory`, `/connections`, `/logs`.
 - Authentication: `Authorization: Bearer <secret>` header or `?token=` query parameter, plus CORS support (`PATCH` allowed).
-- Active probe queue: `unified-delay` aggregation, `/proxies/<n>/delay`, `/group/<g>/delay`, `/providers/proxies/<p>/healthcheck`, and boot/scheduled `url-test` / `fallback` checks.
+- Active probe queue: `unified-delay` aggregation, 5-sample median smoothing (real traffic resets circuit breakers without overwriting probe latency), multi-point `history`, staggered `lazy`-aware scheduling (concurrency 4, busy-defer), `180s` proxy-server DNS TTL cache, `/proxies/<n>/delay`, `/group/<g>/delay`, and `/providers/proxies/<p>/healthcheck`.
 - Other Mihomo-compatible REST endpoints: `/version`, `/configs` (including CORS `PATCH`), `/proxies`, `/groups`, `/providers/proxies`, `/rules`, `/connections` (`GET`, `DELETE`), `/memory` (REST/WS).
 
 ---
@@ -96,11 +96,12 @@ Reference baseline: **Go `mihomo v1.19.35` (`upx -d` decompressed, 56,375,872 B 
 
 | Metric | mihomo v1.19.35 (`upx -d`) | bcore (pure Blood 0.0.27) | Change |
 |---|---:|---:|---|
-| Static ARM64 binary size | 53.76 MiB (`56,375,872 B`) | **2.45 MiB** (`2,569,352 B` stripped) | **21.9× smaller** (`-95.4%`) |
-| Idle RSS (20 `.mrs` loaded) | 58.5–68.6 MiB (`59,888–70,224 kB`) | **4.4 MiB** (`4,520 kB`) | ~13×–15× lower |
-| Live active RSS (127 nodes + zashboard + WS + real traffic) | 58.5–68.6 MiB (`59,888–70,224 kB`) | **10.4–11.1 MiB** (R21 measured `11,328 kB` = 11.06 MiB) | **5.3×–6.2× lower** (~48–59 MiB saved) |
-| Threads / model | Go multi-threaded runtime (`GOMAXPROCS=3`) | **Threads: 1** single event loop | No GC pauses; FD=36 after probing 100+ nodes without FD leaks |
-| `-v` cold start | Not re-measured in this round | ~1.5–1.6 ms (R1/R4 baseline; R21 not separately timed) | Reference only |
+| Static ARM64 binary size | 53.76 MiB (`56,375,872 B`) | **2.64 MiB** (`2,765,960 B` stripped, `v0.1.1`) | **20.4× smaller** (`-95.1%`) |
+| Idle RSS (20 `.mrs` loaded) | 58.5–68.6 MiB (`59,888–70,224 kB`) | **4.4 MiB** (`4,520 kB`, R17 baseline) | ~13×–15× lower |
+| Live RSS (startup, 127 nodes, `active=7`, `FD=38`) | 58.5–68.6 MiB (`59,888–70,224 kB`) | **9.29 MiB** (`9,508 kB`, `VmHWM 9,952 kB`) | **6.3×–7.4× lower** (~49–59 MiB saved) |
+| Live RSS (after 8 min, 188 conns, ~33 MB traffic, `active=14`, `FD=120`) | 58.5–68.6 MiB (`59,888–70,224 kB`) | **13.5 MiB** (`13,820 kB`, `VmHWM 20,928 kB`) | **4.3×–5.1× lower** (~45–55 MiB saved; peak `VmHWM` `-45.8%` vs prior R22 `38,604 kB`) |
+| Threads / model | Go multi-threaded runtime (`GOMAXPROCS=3`) | **Threads: 1** single event loop | No GC pauses; `RssShmem=0`; `MemAvailable` ~196–199 MiB on 410 MB router |
+| `-v` cold start | Not re-measured in this round | ~1.5–1.6 ms (R1/R4 baseline; `v0.1.1` not separately timed) | Reference only |
 
 Binary verification notes:
 
@@ -116,7 +117,7 @@ Binary verification notes:
 | **bcore R21** | **112 / 121** | **92.6%** |
 | mihomo v1.19.35 | 96 / 121 | 79.3% |
 
-`unified-delay` latency values are broadly aligned with mihomo once the target URL and timeout settings match (e.g. `58 ms vs 58 ms` and `101 ms vs 101 ms` on two HK test nodes). Note that minimum group delays fluctuate across probe rounds.
+`unified-delay` latency values are broadly aligned with mihomo once the target URL and timeout settings match (e.g. `58 ms vs 58 ms` and `101 ms vs 101 ms` on two HK test nodes). In `v0.1.1`, real traffic no longer overwrites probe delays with cold handshake durations, and a 5-sample median window absorbs isolated spikes (e.g. `[187, 207, 212, 913]` reports `209 ms` and `[238, 843, 256, 263]` reports `256 ms`). Note that minimum group delays still fluctuate across probe rounds.
 
 ### 3. 20 MB single-stream throughput (historical side-by-side reference)
 
@@ -175,7 +176,7 @@ src/
   tproxy.blood           Linux UDP TPROXY FFI bindings
   tproxy_shim.c          Only C file: POSIX recvmsg / IP_TRANSPARENT socket shim
   bench.blood            Micro-benchmarks
-tests/                   51 Blood unit/integration tests
+tests/                   52 Blood unit/integration tests
 testdata/                Synthetic test certificates (no private keys) and tiny .mrs fixtures
 ```
 
@@ -200,7 +201,7 @@ blood lint
 Expected results on Blood `0.0.27`:
 
 - `blood check --all-errors`: `ok: check`
-- `blood test`: `51/51` passed (`passed=51 failed=0`)
+- `blood test`: `52/52` passed (`passed=52 failed=0`)
 - `blood lint`: exits 0 (clean/advice-only). 11 style advices remain and zero `silent_catch` / `empty_catch_swallow` findings; `unwired_export` is allowed in `blood-lint.json` for the intentional public wrapper `build_client_hello` (production code calls `build_client_hello_ext` directly).
 
 ### Native build

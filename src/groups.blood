@@ -7,12 +7,49 @@ pub enum BreakerState {
     HalfOpen
 }
 
+pub const MAX_DELAY_SAMPLES: u64 = 5u64
+
+pub fn median_u32(samples: [u32]) -> u32 {
+    if samples.is_empty() {
+        return 0u32
+    }
+    let vals: Vec<u32> = Vec.with_capacity(samples.len)
+    for i in 0..samples.len {
+        let v = samples[i]
+        if v > 0u32 {
+            vals.push(v)
+        }
+    }
+    let n = vals.len()
+    if n == 0u64 {
+        return 0u32
+    }
+    for i in 1..n {
+        let key = vals[i]
+        let pos = loop (j: u64 = i) {
+            if j == 0u64 || vals[j - 1u64] <= key {
+                break j
+            }
+            let prev = vals[j - 1u64]
+            let _ = Vec.replace(mut vals, j, prev) catch { std.NotFound {} => prev }
+            continue(j - 1u64)
+        }
+        let _ = Vec.replace(mut vals, pos, key) catch { std.NotFound {} => key }
+    }
+    if (n & 1u64) == 1u64 {
+        vals[n / 2u64]
+    } else {
+        (vals[n / 2u64 - 1u64] + vals[n / 2u64]) / 2u32
+    }
+}
+
 pub struct NodeHealth {
     pub name: str
     pub state: BreakerState
     pub consec_fail: u32
     pub consec_ok: u32
     pub last_delay_ms: u32
+    pub recent_delays: Vec<u32>
     pub open_until_ns: u64
     pub backoff_s: u64
 }
@@ -24,6 +61,7 @@ pub fn NodeHealth.new(name: str) -> NodeHealth {
         consec_fail: 0u32,
         consec_ok: 0u32,
         last_delay_ms: 0u32,
+        recent_delays: [],
         open_until_ns: 0u64,
         backoff_s: 1u64,
     }
@@ -38,7 +76,26 @@ pub fn NodeHealth.is_available(h: NodeHealth, now_ns: u64) -> bool {
 }
 
 pub fn NodeHealth.record_ok(mut h: NodeHealth, delay_ms: u32) {
-    h.last_delay_ms = delay_ms
+    if delay_ms > 0u32 {
+        if h.recent_delays.len() >= MAX_DELAY_SAMPLES {
+            let trimmed: Vec<u32> = Vec.with_capacity(MAX_DELAY_SAMPLES)
+            let start = h.recent_delays.len() - (MAX_DELAY_SAMPLES - 1u64)
+            for i in start..h.recent_delays.len() {
+                trimmed.push(h.recent_delays[i])
+            }
+            h.recent_delays = move trimmed
+        }
+        h.recent_delays.push(delay_ms)
+        h.last_delay_ms = median_u32(h.recent_delays.view_of())
+    }
+    h.consec_fail = 0u32
+    h.consec_ok += 1u32
+    h.state = .Closed
+    h.backoff_s = 1u64
+    h.open_until_ns = 0u64
+}
+
+pub fn NodeHealth.record_alive(mut h: NodeHealth) {
     h.consec_fail = 0u32
     h.consec_ok += 1u32
     h.state = .Closed
@@ -48,6 +105,7 @@ pub fn NodeHealth.record_ok(mut h: NodeHealth, delay_ms: u32) {
 
 pub fn NodeHealth.record_fail(mut h: NodeHealth, max_failed: u32, now_ns: u64) {
     h.last_delay_ms = 0u32
+    h.recent_delays.clear()
     h.consec_ok = 0u32
     h.consec_fail += 1u32
     let threshold = if max_failed == 0u32 { 1u32 } else { max_failed }
@@ -232,6 +290,12 @@ pub fn ProxyGroup.pick(g: ProxyGroup, health: Map<str, NodeHealth>, now_ns: u64)
 pub fn record_node_ok(mut health: Map<str, NodeHealth>, name: str, delay_ms: u32) {
     let h = health.remove(name.clone()) ?? NodeHealth.new(name)
     h.record_ok(delay_ms)
+    health.insert(name.clone(), move h)
+}
+
+pub fn record_node_alive(mut health: Map<str, NodeHealth>, name: str) {
+    let h = health.remove(name.clone()) ?? NodeHealth.new(name)
+    h.record_alive()
     health.insert(name.clone(), move h)
 }
 

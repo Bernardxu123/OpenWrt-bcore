@@ -17,7 +17,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-58E6C4?style=flat-square&amp;labelColor=0B1220" alt="许可证：MIT" height="20"></a>
   <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.27-FFB454?style=flat-square&amp;labelColor=0B1220" alt="Blood：0.0.27" height="20"></a>
   <img src="https://img.shields.io/badge/Target-Linux%20ARM64-7CC4FF?style=flat-square&amp;labelColor=0B1220" alt="目标平台：Linux ARM64" height="20">
-  <a href="#real-hardware-benchmarks"><img src="https://img.shields.io/badge/Live%20RSS-10.4--11.1%20MiB-FFB454?style=flat-square&amp;labelColor=0B1220" alt="活跃内存：10.4–11.1 MiB" height="20"></a>
+  <a href="#real-hardware-benchmarks"><img src="https://img.shields.io/badge/Live%20RSS-9.3--13.5%20MiB-FFB454?style=flat-square&amp;labelColor=0B1220" alt="活跃内存：9.3–13.5 MiB" height="20"></a>
   <a href="#limitations"><img src="https://img.shields.io/badge/Status-experimental-FF7A8A?style=flat-square&amp;labelColor=0B1220" alt="状态：实验性" height="20"></a>
 </p>
 
@@ -26,7 +26,7 @@
 
 **OpenWrt-bcore** 是 **bcore** 的公开仓库。bcore 是一个轻量、单线程、静态链接的代理内核，兼容 **OpenWrt-nikki**、**Clash/Mihomo 规则配置**以及 **zashboard** 面板（`external-ui` + WebSocket）。
 
-在一台内存紧张的 OpenWrt 路由器（`4×Cortex-A53`、`410 MB` 内存、无 swap）上，bcore 以 **2.45 MiB** 的全静态 ARM64 musl 二进制发布（不依赖 OpenSSL、BoringSSL 或 ngtcp2），在 127 个节点、面板连接并承载真实流量的情况下，活跃内存保持在 **10.4–11.1 MiB** 左右。
+在一台内存紧张的 OpenWrt 路由器（`4×Cortex-A53`、`410 MB` 内存、无 swap）上，bcore 以 **2.64 MiB** 的全静态 ARM64 musl 二进制发布（不依赖 OpenSSL、BoringSSL 或 ngtcp2），在 127 个节点、面板连接并承载真实流量的情况下，活跃内存保持在 **9.3–13.5 MiB**（经历 188 条连接与约 33 MB 流量后峰值 `VmHWM` 为 `20.4 MiB`）。
 
 ## 目录
 
@@ -74,7 +74,7 @@
 - `external-ui` 静态文件托管在 `/ui/*` 下（带路径穿越防护），支持 SPA 友好路由。
 - WebSocket 端点：`/traffic`、`/memory`、`/connections`、`/logs`。
 - 鉴权：`Authorization: Bearer <secret>` 请求头或 `?token=` 查询参数，并支持 CORS（允许 `PATCH`）。
-- 主动探测队列：`unified-delay` 聚合、`/proxies/<n>/delay`、`/group/<g>/delay`、`/providers/proxies/<p>/healthcheck`，以及启动时与定时的 `url-test` / `fallback` 检查。
+- 主动探测队列：`unified-delay` 聚合、5 样本滑动中位数平滑（真实业务仅重置熔断，不再用冷握手耗时覆盖探测延迟）、多点 `history`、`lazy` 感知错峰调度（并发 4、忙时顺延）、`180s` 代理域名 DNS TTL 缓存、`/proxies/<n>/delay`、`/group/<g>/delay` 与 `/providers/proxies/<p>/healthcheck`。
 - 其他兼容 Mihomo 的 REST 端点：`/version`、`/configs`（含 CORS `PATCH`）、`/proxies`、`/groups`、`/providers/proxies`、`/rules`、`/connections`（`GET`、`DELETE`）、`/memory`（REST/WS）。
 
 ---
@@ -96,11 +96,12 @@
 
 | 指标 | mihomo v1.19.35（`upx -d`） | bcore（纯 Blood 0.0.27） | 变化 |
 |---|---:|---:|---|
-| 静态 ARM64 二进制体积 | 53.76 MiB（`56,375,872 B`） | **2.45 MiB**（strip 后 `2,569,352 B`） | **小 21.9×**（`-95.4%`） |
-| 空载 RSS（载入 20 个 `.mrs`） | 58.5–68.6 MiB（`59,888–70,224 kB`） | **4.4 MiB**（`4,520 kB`） | 降低约 13×–15× |
-| 活跃 RSS（127 节点 + zashboard + WS + 真实流量） | 58.5–68.6 MiB（`59,888–70,224 kB`） | **10.4–11.1 MiB**（R21 实测 `11,328 kB` = 11.06 MiB） | **降低 5.3×–6.2×**（约省 48–59 MiB） |
-| 线程 / 模型 | Go 多线程 runtime（`GOMAXPROCS=3`） | **线程数：1**，单事件循环 | 无 GC 停顿；探测 100+ 节点后 FD=36，无 FD 泄漏 |
-| `-v` 冷启动 | 本轮未重测 | 约 1.5–1.6 ms（R1/R4 基线；R21 未单独计时） | 仅供参考 |
+| 静态 ARM64 二进制体积 | 53.76 MiB（`56,375,872 B`） | **2.64 MiB**（`v0.1.1` strip 后 `2,765,960 B`） | **小 20.4×**（`-95.1%`） |
+| 空载 RSS（载入 20 个 `.mrs`） | 58.5–68.6 MiB（`59,888–70,224 kB`） | **4.4 MiB**（`4,520 kB`，R17 基线） | 降低约 13×–15× |
+| 活跃 RSS（启动后，127 节点，`active=7`，`FD=38`） | 58.5–68.6 MiB（`59,888–70,224 kB`） | **9.29 MiB**（`9,508 kB`，`VmHWM 9,952 kB`） | **降低 6.3×–7.4×**（约省 49–59 MiB） |
+| 活跃 RSS（运行 8 分钟，188 条连接，约 33 MB 流量，`active=14`，`FD=120`） | 58.5–68.6 MiB（`59,888–70,224 kB`） | **13.5 MiB**（`13,820 kB`，`VmHWM 20,928 kB`） | **降低 4.3×–5.1×**（约省 45–55 MiB；峰值 `VmHWM` 较此前 R22 的 `38,604 kB` 降 **`-45.8%`**） |
+| 线程 / 模型 | Go 多线程 runtime（`GOMAXPROCS=3`） | **线程数：1**，单事件循环 | 无 GC 停顿；`RssShmem=0`；410 MB 路由 `MemAvailable` 约 196–199 MiB |
+| `-v` 冷启动 | 本轮未重测 | 约 1.5–1.6 ms（R1/R4 基线；`v0.1.1` 未单独计时） | 仅供参考 |
 
 二进制校验说明：
 
@@ -116,7 +117,7 @@
 | **bcore R21** | **112 / 121** | **92.6%** |
 | mihomo v1.19.35 | 96 / 121 | 79.3% |
 
-在目标 URL 与超时配置一致时，`unified-delay` 延迟值与 mihomo 基本对齐（例如两个香港测试节点：`58 ms vs 58 ms`、`101 ms vs 101 ms`）。注意最优组延迟会随探测轮次波动。
+在目标 URL 与超时配置一致时，`unified-delay` 延迟值与 mihomo 基本对齐（例如两个香港测试节点：`58 ms vs 58 ms`、`101 ms vs 101 ms`）。`v0.1.1` 起，真实业务不再用冷握手耗时覆盖探针延迟，5 样本中位数滑窗可过滤单次尖峰（例如 `[187, 207, 212, 913]` 输出 `209 ms`，`[238, 843, 256, 263]` 输出 `256 ms`）。注意最优组延迟仍会随探测轮次波动。
 
 ### 3. 20 MB 单流吞吐（历史旁路参考）
 
@@ -175,7 +176,7 @@ src/
   tproxy.blood           Linux UDP TPROXY FFI 绑定
   tproxy_shim.c          唯一的 C 文件：POSIX recvmsg / IP_TRANSPARENT socket shim
   bench.blood            微基准测试
-tests/                   51 项 Blood 单元/集成测试
+tests/                   52 项 Blood 单元/集成测试
 testdata/                合成测试证书（不含私钥）与小型 .mrs 夹具
 ```
 
@@ -200,7 +201,7 @@ blood lint
 在 Blood `0.0.27` 上的预期结果：
 
 - `blood check --all-errors`：`ok: check`
-- `blood test`：`51/51` 通过（`passed=51 failed=0`）
+- `blood test`：`52/52` 通过（`passed=52 failed=0`）
 - `blood lint`：退出码 0（无问题或仅有建议）。仍会保留 11 条风格类 advice，`silent_catch` / `empty_catch_swallow` 为 0；`blood-lint.json` 为有意公开给测试使用的封装 `build_client_hello` 放行 `unwired_export`（生产代码直接调用 `build_client_hello_ext`）。
 
 ### 原生构建

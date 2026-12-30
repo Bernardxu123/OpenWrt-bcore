@@ -723,3 +723,60 @@ test "normalize listen addr, dns retry rcodes, tproxy meta38 decode, and hy2 udp
     assert udp_out.len() == 1u64
     q.drop_tls()
 }
+
+test "node health median smoothing, alive keeps probe delay, and history output" {
+    assert median_u32([]) == 0u32
+    assert median_u32([190u32]) == 190u32
+    assert median_u32([190u32, 210u32]) == 200u32
+    assert median_u32([190u32, 1500u32, 200u32]) == 200u32
+    let h = NodeHealth.new("n1")
+    h.record_ok(195u32)
+    h.record_ok(205u32)
+    h.record_ok(1700u32)
+    assert h.last_delay_ms == 205u32
+    assert h.recent_delays.len() == 3u64
+    h.record_ok(200u32)
+    h.record_ok(190u32)
+    h.record_ok(210u32)
+    assert h.recent_delays.len() == 5u64
+    assert h.last_delay_ms == 205u32
+    h.record_alive()
+    assert h.last_delay_ms == 205u32 && h.consec_fail == 0u32 && h.state == .Closed
+    let hm: Map<str, NodeHealth> = Map.new()
+    hm.insert("n1", move h)
+    let st = ApiState {
+        secret: "k",
+        cors_origins: [],
+        mode: "rule",
+        allow_lan: false,
+        bind_address: "",
+        ipv6: false,
+        unified_delay: true,
+        log_level: "warning",
+        mixed_port: 7890u16,
+        redir_port: 0u16,
+        tproxy_port: 0u16,
+        groups: [],
+        proxy_leaves: [ProxyLeafInfo { name: "n1", kind: "vless" }],
+        health: move hm,
+        rules: [],
+        providers: [ProviderSummary { name: "p1", kind: "File", proxies: ["n1"] }],
+        rule_providers: [],
+        active_conns: 0u64,
+        total_conns: 0u64,
+        total_up: 0u64,
+        total_down: 0u64,
+        conn_list: [],
+        kill_ids: [],
+        kill_all: false,
+        probe_requests: [],
+    }
+    let dl = handle_api_request(mut st, "GET", "/proxies/n1/delay", "Bearer k", "", "", 0u64)
+    assert dl.status == 200u16 && dl.body == "{\"delay\":205}"
+    let pr = handle_api_request(mut st, "GET", "/providers/proxies", "Bearer k", "", "", 0u64)
+    assert pr.status == 200u16 && pr.body.contains("{\"delay\":205}]") && pr.body.contains("{\"delay\":210}")
+    let hf = NodeHealth.new("n2")
+    hf.record_ok(180u32)
+    hf.record_fail(1u32, 1_000_000_000u64)
+    assert hf.last_delay_ms == 0u32 && hf.recent_delays.is_empty()
+}

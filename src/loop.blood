@@ -11,9 +11,13 @@ pub const SHORT_IDLE_TIMEOUT_NS: u64 = 30_000_000_000u64
 pub const RELAY_IDLE_TIMEOUT_NS: u64 = 300_000_000_000u64
 pub const UDP_SESSION_IDLE_NS: u64 = 60_000_000_000u64
 pub const MAX_UDP_SESSIONS: u64 = 1024u64
-pub const MAX_CONCURRENT_PROBES: u64 = 8u64
+pub const MAX_CONCURRENT_PROBES: u64 = 4u64
 pub const DEFAULT_PROBE_TIMEOUT_MS: u32 = 5000u32
 pub const BG_PROBE_INTERVAL_NS: u64 = 300_000_000_000u64
+pub const BG_PROBE_MIN_INTERVAL_NS: u64 = 120_000_000_000u64
+pub const BG_PROBE_DEFER_NS: u64 = 15_000_000_000u64
+pub const BG_PROBE_BUSY_CONNS: u64 = 24u64
+pub const PROXY_DNS_CACHE_TTL_NS: u64 = 180_000_000_000u64
 pub const PROBE_VFD_BASE: i32 = -100000
 pub const API_LISTENER_TOKEN: u64 = 0x8000_0000_0000_0001u64
 pub const MIXED_LISTENER_TOKEN: u64 = 0x8000_0000_0000_0002u64
@@ -156,6 +160,8 @@ pub struct EventLoopState {
     pub prev_total_down: u64
     pub next_probe_id: u64
     pub next_bg_probe_ns: u64
+    pub group_probe_due: Map<str, u64>
+    pub proxy_dns_cache: Map<str, (std.sys.IpAddr, u64)>
     pub last_now_ns: u64
     pub unified_delay: bool
     pub probe_queue: Vec<ProbeReq>
@@ -652,6 +658,27 @@ priv fn query_upstream_a(mut st: EventLoopState, domain_low: str, now_ns: u64) -
     ans
 }
 
+priv fn proxy_dns_cache_get(st: EventLoopState, host_low: str, port: u16, now_ns: u64) -> Option<std.sys.SocketAddr> {
+    if st.proxy_dns_cache.lookup(host_low) is .Some(entry) {
+        let (ip, exp_ns) = entry
+        if now_ns < exp_ns {
+            return .Some(std.sys.SocketAddr.from_ip(ip, port))
+        }
+    }
+    .None
+}
+
+priv fn proxy_dns_cache_put(mut st: EventLoopState, host_low: str, ip: std.sys.IpAddr, now_ns: u64) {
+    if st.proxy_dns_cache.len() >= 512u64 {
+        st.proxy_dns_cache.clear()
+    }
+    st.proxy_dns_cache.insert(host_low.clone(), (ip, now_ns + PROXY_DNS_CACHE_TTL_NS))
+}
+
+priv fn proxy_dns_cache_evict(mut st: EventLoopState, host_low: str) {
+    let _ = st.proxy_dns_cache.remove(host_low)
+}
+
 priv fn resolve_direct_addr(mut st: EventLoopState, target: TargetAddr, now_ns: u64) -> Option<std.sys.SocketAddr> needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio } {
     match target.host {
         .V4(ip) => .Some(std.sys.SocketAddr.v4(ip, target.port)),
@@ -669,14 +696,19 @@ priv fn resolve_direct_addr(mut st: EventLoopState, target: TargetAddr, now_ns: 
             if st.dns_policy.hosts.lookup(low) is .Some(hip) {
                 return .Some(std.sys.SocketAddr.v4(hip, target.port))
             }
+            if proxy_dns_cache_get(st, low, target.port, now_ns) is .Some(cached_sa) {
+                return .Some(cached_sa)
+            }
             if st.dns_cache.get("${low}:1", now_ns, 0u16) is .Some(cached) {
                 if extract_dns_first_a(cached.view_of()) is .Some(cv4) {
                     if !st.fake_ip.contains_ip(cv4) {
+                        proxy_dns_cache_put(mut st, low, .V4(cv4), now_ns)
                         return .Some(std.sys.SocketAddr.v4(cv4, target.port))
                     }
                 }
             }
             if query_upstream_a(mut st, low, now_ns) is .Some(uv4) {
+                proxy_dns_cache_put(mut st, low, .V4(uv4), now_ns)
                 return .Some(std.sys.SocketAddr.v4(uv4, target.port))
             }
             let addrs: Vec<str> = try {
@@ -696,18 +728,18 @@ priv fn resolve_direct_addr(mut st: EventLoopState, target: TargetAddr, now_ns: 
                     std.Malformed { at: _ } => Option.None,
                 }
                 if sa_opt is .Some(sa) {
-                    let ip_v4_opt: Option<std.sys.Ipv4Addr> = try {
-                        match std.sys.IpAddr.parse(addrs[i])? {
-                            .V4(v4) => .Some(v4),
-                            .V6(_) => .None,
-                        }
+                    let parsed_ip: Option<std.sys.IpAddr> = try {
+                        Option.Some(std.sys.IpAddr.parse(addrs[i])?)
                     } catch {
-                        std.Malformed { at: _ } => .None,
+                        std.Malformed { at: _ } => Option.None,
                     }
-                    if ip_v4_opt is .Some(v4) {
-                        if st.fake_ip.contains_ip(v4) {
-                            continue
+                    if parsed_ip is .Some(pip) {
+                        if pip is .V4(v4) {
+                            if st.fake_ip.contains_ip(v4) {
+                                continue
+                            }
                         }
+                        proxy_dns_cache_put(mut st, low, pip, now_ns)
                     }
                     return .Some(sa)
                 }
@@ -920,8 +952,14 @@ priv fn make_proxy_meta(mut st: EventLoopState, proto: ProtoKind, node: ProxyNod
         anytls: move anytls,
         target: target.clone(),
         password: node.password.clone(),
-        ws_rx: std.bytes.Bytes.with_capacity(RELAY_BUF_CAP),
-        plain_rx: std.bytes.Bytes.with_capacity(RELAY_BUF_CAP),
+        ws_rx: match proto {
+            .VlessRealityVision | .Hysteria2 => std.bytes.Bytes.new(),
+            _ => std.bytes.Bytes.with_capacity(RELAY_BUF_CAP),
+        },
+        plain_rx: match proto {
+            .AnyTls | .Hysteria2 => std.bytes.Bytes.new(),
+            _ => std.bytes.Bytes.with_capacity(RELAY_BUF_CAP),
+        },
         start_ns: now_ns,
         max_failed: 2u32,
         client_is_socks: is_socks,
@@ -1414,13 +1452,11 @@ priv fn fail_proxy_upstream(mut st: EventLoopState, mut poll: std.sys.Poller, up
     }
 }
 
-priv fn note_proxy_ok(mut st: EventLoopState, pm: ProxyMeta, now_ns: u64) {
+priv fn note_proxy_ok(mut st: EventLoopState, pm: ProxyMeta, _now_ns: u64) {
     if pm.is_probe {
         return
     }
-    let delay_ms = if now_ns > pm.start_ns { ((now_ns - pm.start_ns) / 1_000_000u64).to_u32() } else { 1u32 }
-    let d_fixed = if delay_ms == 0u32 { 1u32 } else { delay_ms }
-    record_node_ok(mut st.api.health, pm.node_name, d_fixed)
+    record_node_alive(mut st.api.health, pm.node_name)
 }
 
 priv fn drain_ws_frames_common(mut st: EventLoopState, mut poll: std.sys.Poller, up_fd: i32, mut uslot: ConnSlot, mut pm: ProxyMeta, mut tls_opt: Option<Tls13Client>, now_ns: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Stdio } {
@@ -2003,6 +2039,78 @@ priv fn pump_probe_queue(mut st: EventLoopState, mut poll: std.sys.Poller, now_n
     }
 }
 
+priv fn mark_active_bg_group(groups: [ProxyGroup], health: Map<str, NodeHealth>, name: str, depth: u64, now_ns: u64, mut active: Set<str>) {
+    if depth >= 8u64 || name.is_empty() || name == "DIRECT" || name == "REJECT" || active.contains(name) {
+        return
+    }
+    for i in 0..groups.len {
+        let g = groups[i]
+        if g.name == name {
+            let _ = active.insert(name.clone())
+            if g.pick(health, now_ns) is .Some(next) {
+                mark_active_bg_group(groups, health, next, depth + 1u64, now_ns, mut active)
+            }
+            return
+        }
+    }
+}
+
+priv fn collect_active_bg_groups(st: EventLoopState, now_ns: u64) -> Set<str> {
+    let active: Set<str> = Set.new()
+    for i in 0..st.api.groups.len() {
+        let g = st.api.groups[i]
+        if !g.lazy {
+            mark_active_bg_group(st.api.groups.view_of(), st.api.health, g.name, 0u64, now_ns, mut active)
+        } else if g.kind == .Select && !g.hidden {
+            if g.pick(st.api.health, now_ns) is .Some(next) {
+                mark_active_bg_group(st.api.groups.view_of(), st.api.health, next, 1u64, now_ns, mut active)
+            }
+        }
+    }
+    active
+}
+
+priv fn schedule_bg_probes(mut st: EventLoopState, now_ns: u64) {
+    let active_bg = collect_active_bg_groups(st, now_ns)
+    let stagger_idx = 0u64
+    let busy = st.api.active_conns >= BG_PROBE_BUSY_CONNS || st.active_probes.len() >= 2u64 || !st.probe_queue.is_empty()
+    let seen: Set<str> = Set.new()
+    for i in 0..st.api.groups.len() {
+        let g = st.api.groups[i]
+        if g.kind != .UrlTest && g.kind != .Fallback {
+            continue
+        }
+        if !active_bg.contains(g.name) {
+            continue
+        }
+        let due_opt = st.group_probe_due.lookup(g.name)
+        let .Some(due) = due_opt else {
+            let due0 = now_ns + (1u64 + stagger_idx * 6u64) * 1_000_000_000u64
+            st.group_probe_due.insert(g.name.clone(), due0)
+            stagger_idx += 1u64
+            continue
+        }
+        if now_ns < due {
+            continue
+        }
+        if busy {
+            st.group_probe_due.insert(g.name.clone(), now_ns + BG_PROBE_DEFER_NS)
+            continue
+        }
+        let iv_s = if g.interval_s == 0u32 { 300u64 } else { g.interval_s.to_u64() }
+        let iv_ns = iv_s * 1_000_000_000u64
+        let next_ns = now_ns + if iv_ns < BG_PROBE_MIN_INTERVAL_NS { BG_PROBE_MIN_INTERVAL_NS } else { iv_ns }
+        st.group_probe_due.insert(g.name.clone(), next_ns)
+        let leaves: Vec<str> = []
+        collect_group_leaves(st, g.name, 0u64, mut seen, mut leaves)
+        let tmo = if g.timeout_ms == 0u32 { DEFAULT_PROBE_TIMEOUT_MS } else { g.timeout_ms }
+        let purl = if g.url.is_empty() { "http://www.gstatic.com/generate_204" } else { g.url.clone() }
+        for j in 0..leaves.len() {
+            enqueue_probe(mut st, leaves[j], purl, tmo)
+        }
+    }
+}
+
 priv fn poll_active_probes(mut st: EventLoopState, mut poll: std.sys.Poller, now_ns: u64) needs { std.os.Libc, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
     let saved = std.mem.replace(mut st.saved_probe_oks, [])
     for pair in move saved {
@@ -2051,24 +2159,7 @@ priv fn poll_active_probes(mut st: EventLoopState, mut poll: std.sys.Poller, now
     for i in 0..expired_w.len() {
         send_waiter_response(mut st, mut poll, expired_w[i])
     }
-    if st.next_bg_probe_ns == 0u64 {
-        st.next_bg_probe_ns = now_ns + 1_000_000_000u64
-    } else if now_ns >= st.next_bg_probe_ns {
-        st.next_bg_probe_ns = now_ns + BG_PROBE_INTERVAL_NS
-        let seen: Set<str> = Set.new()
-        for i in 0..st.api.groups.len() {
-            let g = st.api.groups[i]
-            if g.kind == .UrlTest || g.kind == .Fallback {
-                let leaves: Vec<str> = []
-                collect_group_leaves(st, g.name, 0u64, mut seen, mut leaves)
-                let tmo = if g.timeout_ms == 0u32 { DEFAULT_PROBE_TIMEOUT_MS } else { g.timeout_ms }
-                let purl = if g.url.is_empty() { "http://www.gstatic.com/generate_204" } else { g.url.clone() }
-                for j in 0..leaves.len() {
-                    enqueue_probe(mut st, leaves[j], purl, tmo)
-                }
-            }
-        }
-    }
+    schedule_bg_probes(mut st, now_ns)
     pump_probe_queue(mut st, mut poll, now_ns)
 }
 
@@ -2798,6 +2889,11 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
             }
             let _ = std.os.into_raw(move f)
             if !ok {
+                if slot.proxy is .Some(pm_err) {
+                    if st.proxies.get_view(pm_err.node_name) is .Some(nv) {
+                        proxy_dns_cache_evict(mut st, std.text.ascii_lower_str(nv.server))
+                    }
+                }
                 fail_proxy_upstream(mut st, mut poll, fd, move slot, now_ns)
                 return
             }

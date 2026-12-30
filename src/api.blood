@@ -128,7 +128,17 @@ priv fn push_health_history(mut b: std.bytes.Bytes, health: Map<str, NodeHealth>
     match health.get_view(name) {
         .Some(hv) => {
             if hv.last_delay_ms > 0u32 {
-                b.push_str("[{\"delay\":")
+                b.push_byte('[')
+                let rlen = hv.recent_delays.len()
+                if rlen > 1u64 {
+                    let start = if rlen > 4u64 { rlen - 4u64 } else { 0u64 }
+                    for i in start..rlen {
+                        b.push_str("{\"delay\":")
+                        b.push_u64(hv.recent_delays[i].to_u64())
+                        b.push_str("},")
+                    }
+                }
+                b.push_str("{\"delay\":")
                 b.push_u64(hv.last_delay_ms.to_u64())
                 b.push_str("}]")
             } else {
