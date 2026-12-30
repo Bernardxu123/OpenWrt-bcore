@@ -1,0 +1,82 @@
+namespace bcore
+
+pub struct FastCsprng {
+    pub key: [u8; 32]
+    pub nonce: [u8; 12]
+    pub counter: u32
+    pub buf: [u8; 64]
+    pub pos: u64
+    pub seeded: bool
+}
+
+pub fn FastCsprng.new() -> FastCsprng {
+    FastCsprng {
+        key: [0u8; 32],
+        nonce: [0u8; 12],
+        counter: 0u32,
+        buf: [0u8; 64],
+        pos: 64u64,
+        seeded: false,
+    }
+}
+
+pub fn FastCsprng.reseed(mut r: FastCsprng) needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(44u64)?
+    for i in 0..32 { r.key[i] = raw[i] }
+    for i in 0..12 { r.nonce[i] = raw[32 + i] }
+    r.counter = 0u32
+    r.pos = 64u64
+    r.seeded = true
+}
+
+pub fn FastCsprng.fill(mut r: FastCsprng, mut out: [u8]) needs { std.sys.Random } {
+    if !r.seeded || r.counter >= 65536u32 {
+        r.reseed() catch {
+            std.os.Errno { code: _ } => {
+                if !r.seeded {
+                    for i in 0..32 { r.key[i] = (i.to_u8().wrapping_mul(73u8)) ^ 0xa5u8 }
+                    r.seeded = true
+                    r.counter = 0u32
+                    r.pos = 64u64
+                }
+            },
+        }
+    }
+    loop (off: u64 = 0u64) {
+        if off >= out.len { break }
+        if r.pos >= 64u64 {
+            std.crypto.chacha20_block(r.key, r.counter, r.nonce, mut r.buf)
+            r.counter = r.counter.wrapping_add(1u32)
+            r.pos = 0u64
+        }
+        let avail = 64u64 - r.pos
+        let rem = out.len - off
+        let n = if avail < rem { avail } else { rem }
+        for i in 0..n {
+            out[off + i] = r.buf[r.pos + i]
+        }
+        r.pos += n
+        continue(off + n)
+    }
+}
+
+pub fn FastCsprng.next_u32(mut r: FastCsprng) -> u32 needs { std.sys.Random } {
+    let b: [u8; 4] = [0u8; 4]
+    r.fill(mut b)
+    std.bytes.load_u32_be(b, 0u64)
+}
+
+pub fn FastCsprng.next_u8(mut r: FastCsprng) -> u8 needs { std.sys.Random } {
+    let b: [u8; 1] = [0u8; 1]
+    r.fill(mut b)
+    b[0]
+}
+
+pub fn FastCsprng.wipe(mut r: FastCsprng) {
+    for i in 0..32 { r.key[i] = 0u8 }
+    for i in 0..12 { r.nonce[i] = 0u8 }
+    for i in 0..64 { r.buf[i] = 0u8 }
+    r.counter = 0u32
+    r.pos = 64u64
+    r.seeded = false
+}

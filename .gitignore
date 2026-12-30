@@ -1,0 +1,14 @@
+.blood/
+dist/
+sysroot-arm64/
+*.exe
+*.musl
+*.stripped
+*.o
+*.obj
+*.pdb
+*.lib
+*.exp
+*.dll
+/blood_core
+bcore-aarch64-linux-musl

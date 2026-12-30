@@ -1,0 +1,99 @@
+namespace bcore
+
+pub fn bench_dns_parse(mut b: std.perf.Bencher) -> u64 {
+    let pkt: [u8; 32] = [
+        0x12u8, 0x34u8, 0x01u8, 0x00u8,
+        0x00u8, 0x01u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x03u8, 'w', 'w', 'w',
+        0x06u8, 'g', 'o', 'o', 'g', 'l', 'e',
+        0x03u8, 'c', 'o', 'm', 0x00u8,
+        0x00u8, 0x01u8, 0x00u8, 0x01u8,
+    ]
+    let acc: u64 = 0u64
+    while b.step() {
+        let ok = try {
+            let q = parse_dns_question(pkt)?
+            q.qtype.to_u64()
+        } catch {
+            DnsError.Truncated {} => { assert false; 0u64 },
+            DnsError.MalformedName {} => { assert false; 0u64 },
+            DnsError.CompressionLoop {} => { assert false; 0u64 },
+            DnsError.Unsupported {} => { assert false; 0u64 },
+        }
+        acc = acc.wrapping_add(ok)
+    }
+    acc
+}
+
+pub fn bench_fakeip_alloc_hit(mut b: std.perf.Bencher) -> u64 {
+    let pool = FakeIpPool.default_198_18()
+    let _ = pool.allocate("www.google.com")
+    let acc: u64 = 0u64
+    while b.step() {
+        let ip = pool.allocate("www.google.com")
+        acc = acc.wrapping_add(ip.bits().to_u64())
+    }
+    acc
+}
+
+pub fn bench_rule_suffix(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        if domain_has_suffix("api.sub.onedrive.com", "onedrive.com") {
+            acc = acc.wrapping_add(1u64)
+        }
+    }
+    acc
+}
+
+pub fn bench_chacha20_poly1305_1200b(mut b: std.perf.Bencher) -> u64 {
+    let key: [u8; 32] = [0x42u8; 32]
+    let nonce: [u8; 12] = [0x01u8; 12]
+    let aad: [u8; 12] = [0x02u8; 12]
+    let plain: [u8; 1200] = [0x55u8; 1200]
+    let out = std.bytes.Bytes.with_capacity(1216)
+    let acc: u64 = 0u64
+    while b.step() {
+        out.clear()
+        let n = try {
+            std.crypto.chacha20_poly1305_seal(key, nonce, aad, plain, mut out)?
+            out.len()
+        } catch {
+            std.crypto.AeadSealError.InputTooLong {} => { assert false; 0u64 },
+        }
+        acc = acc.wrapping_add(n)
+    }
+    acc
+}
+
+pub fn bench_aes_gcm_1200b(mut b: std.perf.Bencher) -> u64 {
+    let key: [u8; 16] = [0x42u8; 16]
+    let nonce: [u8; 12] = [0x01u8; 12]
+    let aad: [u8; 12] = [0x02u8; 12]
+    let plain: [u8; 1200] = [0x55u8; 1200]
+    let out = std.bytes.Bytes.with_capacity(1216)
+    let ak = try {
+        std.crypto.AesGcmKey.new(key)?
+    } catch {
+        std.crypto.AeadError.BadTag {} => { assert false; return 0u64 },
+        std.crypto.AeadError.InvalidKeyLength {} => { assert false; return 0u64 },
+        std.crypto.AeadError.InvalidNonceLength {} => { assert false; return 0u64 },
+        std.crypto.AeadError.InputTooLong {} => { assert false; return 0u64 },
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        out.clear()
+        let n = try {
+            ak.seal(nonce, aad, plain, mut out)?
+            out.len()
+        } catch {
+            std.crypto.AeadError.BadTag {} => { assert false; 0u64 },
+            std.crypto.AeadError.InvalidKeyLength {} => { assert false; 0u64 },
+            std.crypto.AeadError.InvalidNonceLength {} => { assert false; 0u64 },
+            std.crypto.AeadError.InputTooLong {} => { assert false; 0u64 },
+        }
+        acc = acc.wrapping_add(n)
+    }
+    acc
+}

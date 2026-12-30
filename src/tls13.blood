@@ -1,0 +1,1081 @@
+namespace bcore
+
+pub enum Tls13Error {
+    BadServerName
+    TrustStoreFailed { msg: str }
+    Protocol { msg: str }
+    Alert { code: u8 }
+    UnsupportedVersion
+    UnsupportedSuite
+    UnsupportedHrr
+    BadKeyShare
+    BadCert { fault: tls.CertError, depth: u8 }
+    BadCertVerify
+    BadFinished
+    RecordOverflow
+    PeerClosed
+    Io { msg: str }
+}
+
+@derive(Copy, Eq)
+pub enum TlsPhase {
+    NeedServerHello
+    NeedEncryptedExtensions
+    NeedCertificate
+    NeedCertVerify
+    NeedServerFinished
+    Established
+    Closed
+}
+
+pub enum TlsStep {
+    NeedMore
+    Established
+}
+
+pub enum TlsOpenResult {
+    NeedMore
+    Data { n: u64 }
+    PeerClosed
+}
+
+pub struct TlsClientParams {
+    pub sni: str
+    pub fp: TlsFp
+    pub alpn: Vec<str>
+    pub skip_cert_verify: bool
+    pub ca_file: str
+    pub reality_enabled: bool
+    pub reality_pub: [u8; 32]
+    pub reality_short_id: [u8; 8]
+    pub unix_ts_s: u32
+}
+
+pub fn default_tls_params(sni: str, fp: TlsFp, move alpn: Vec<str>, skip_cert_verify: bool, ca_file: str) -> TlsClientParams {
+    TlsClientParams {
+        sni: sni.clone(),
+        fp: fp,
+        alpn: move alpn,
+        skip_cert_verify: skip_cert_verify,
+        ca_file: ca_file.clone(),
+        reality_enabled: false,
+        reality_pub: [0u8; 32],
+        reality_short_id: [0u8; 8],
+        unix_ts_s: 0u32,
+    }
+}
+
+pub struct Tls13Client {
+    pub phase: TlsPhase
+    pub suite: tls.CipherSuite
+    pub server_name: tls.ServerName
+    pub skip_cert_verify: bool
+    pub reality_mode: bool
+    pub reality_auth_key: [u8; 32]
+    pub reality_ed_pub: Option<[u8; 32]>
+    pub roots: tls.TrustStore
+    pub now: std.time.Timestamp
+    pub eph_priv: [u8; 32]
+    pub s_hs_traffic: [u8; 48]
+    pub c_hs_traffic: [u8; 48]
+    pub s_ap_traffic: [u8; 48]
+    pub c_ap_traffic: [u8; 48]
+    pub hs_secrets_ready: bool
+    pub ap_secrets_ready: bool
+    pub hs_len: u64
+    pub ks: tls.KeySchedule
+    pub rx_conn: Option<tls.HalfConn>
+    pub tx_conn: Option<tls.HalfConn>
+    pub transcript: std.bytes.Bytes
+    pub hs_buf: std.bytes.Bytes
+    pub leaf_der: Vec<u8>
+    pub leaf_cert: Option<tls.Cert>
+    pub peer_alpn: str
+    pub peer_closed: bool
+}
+
+pub fn load_trust_store(ca_file: str) -> tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoots } fails { Tls13Error } {
+    if !ca_file.is_empty() {
+        let pem = try {
+            std.sys.Fs.read(ca_file)?
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => fail .TrustStoreFailed { msg: "failed to read ca file: $ca_file" },
+        }
+        return try {
+            tls.TrustStore.from_pem(pem.view_of())?
+        } catch {
+            err => fail .TrustStoreFailed { msg: "failed to parse ca pem" },
+        }
+    }
+    try {
+        tls.TrustStore.system()?
+    } catch {
+        err => fail .TrustStoreFailed { msg: "failed to load system roots" },
+    }
+}
+
+priv fn derive_seed_material(seed: [u8; 32], label: str) -> [u8; 32] {
+    let buf = std.bytes.Bytes.with_capacity(32 + label.len())
+    buf.push_bytes(seed)
+    buf.push_str(label)
+    std.crypto.sha256(buf.view_of())
+}
+
+priv fn transcript_digest(hash: tls.HashAlg, transcript: [u8]) -> [u8; 48] {
+    let out: [u8; 48] = [0u8; 48]
+    match hash {
+        .Sha256 => {
+            let d = std.crypto.sha256(transcript)
+            for i in 0..32 { out[i] = d[i] }
+        },
+        .Sha384 => {
+            let d = std.crypto.sha384(transcript)
+            for i in 0..48 { out[i] = d[i] }
+        },
+        .Sha512 => (),
+    }
+    out
+}
+
+priv fn hmac_digest(hash: tls.HashAlg, key: [u8], msg: [u8]) -> [u8; 48] {
+    let out: [u8; 48] = [0u8; 48]
+    match hash {
+        .Sha256 => {
+            let d = std.crypto.hmac_sha256(key, msg)
+            for i in 0..32 { out[i] = d[i] }
+        },
+        .Sha384 => {
+            let d = std.crypto.hmac_sha384(key, msg)
+            for i in 0..48 { out[i] = d[i] }
+        },
+        .Sha512 => (),
+    }
+    out
+}
+
+priv fn hmac_verify_ct(hash: tls.HashAlg, key: [u8], msg: [u8], tag: [u8]) -> bool {
+    match hash {
+        .Sha256 => std.crypto.hmac_sha256_verify(key, msg, tag),
+        .Sha384 => std.crypto.hmac_sha384_verify(key, msg, tag),
+        .Sha512 => false,
+    }
+}
+
+priv fn is_hrr_random(r: [u8]) -> bool {
+    if r.len != 32u64 {
+        return false
+    }
+    let hrr: [u8; 32] = [
+        0xcfu8, 0x21u8, 0xadu8, 0x74u8, 0xe5u8, 0x9au8, 0x61u8, 0x11u8,
+        0xbeu8, 0x1du8, 0x8cu8, 0x02u8, 0x1eu8, 0x65u8, 0xb8u8, 0x91u8,
+        0xc2u8, 0xa2u8, 0x11u8, 0x16u8, 0x7au8, 0xbbu8, 0x8cu8, 0x5eu8,
+        0x07u8, 0x9eu8, 0x09u8, 0xe2u8, 0xc8u8, 0xa8u8, 0x33u8, 0x9cu8,
+    ]
+    for i in 0..32 {
+        if r[i] != hrr[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn zeroize_arr32(mut a: [u8; 32]) {
+    for i in 0..32 { a[i] = 0u8 }
+}
+
+priv fn zeroize_arr48(mut a: [u8; 48]) {
+    for i in 0..48 { a[i] = 0u8 }
+}
+
+priv fn replace_half_conn(mut slot: Option<tls.HalfConn>, move next: Option<tls.HalfConn>) {
+    if std.mem.replace(mut slot, move next) is .Some(old) {
+        old.wipe()
+    }
+}
+
+pub fn Tls13Client.wipe(move c: Tls13Client) {
+    zeroize_arr32(mut c.eph_priv)
+    zeroize_arr32(mut c.reality_auth_key)
+    c.reality_ed_pub = .None
+    zeroize_arr48(mut c.c_hs_traffic)
+    zeroize_arr48(mut c.s_hs_traffic)
+    zeroize_arr48(mut c.c_ap_traffic)
+    zeroize_arr48(mut c.s_ap_traffic)
+    c.ks.wipe()
+    match move c.rx_conn {
+        .Some(h) => h.wipe(),
+        .None => (),
+    }
+    match move c.tx_conn {
+        .Some(h) => h.wipe(),
+        .None => (),
+    }
+}
+
+pub fn tls13_box_new(move c: Tls13Client) -> u64 fails { Tls13Error } {
+    match std.hot.try_box_new(move c) {
+        .Ok(h) => h,
+        .Err(orig) => {
+            orig.wipe()
+            fail .Protocol { msg: "tls box alloc failed" }
+        },
+    }
+}
+
+pub fn tls13_box_take(h: u64) -> Option<Tls13Client> {
+    if h == 0u64 {
+        return .None
+    }
+    std.hot.try_box_take(h)
+}
+
+pub fn tls13_box_put(h: u64, move c: Tls13Client) {
+    if std.hot.try_box_put(h, move c) is .Some(old) {
+        old.wipe()
+    }
+}
+
+pub fn tls13_box_drop(h: u64) {
+    if h == 0u64 {
+        return
+    }
+    if std.hot.try_box_into_inner<Tls13Client>(h) is .Some(c) {
+        c.wipe()
+    }
+}
+
+priv fn tls13_start_internal(params: TlsClientParams, move roots: tls.TrustStore, seed: [u8; 32], now: std.time.Timestamp, extra_exts: [u8], raw_quic: bool, mut tx: std.bytes.Bytes) -> Tls13Client fails { Tls13Error } {
+    let sname = try {
+        tls.ServerName.parse(params.sni)?
+    } catch {
+        tls.BadServerName {} => fail .BadServerName,
+    }
+    let eph_priv = derive_seed_material(seed, "bcore-tls13-eph")
+    let client_random = derive_seed_material(seed, "bcore-tls13-crand")
+    let pub_key = std.crypto.x25519_public(eph_priv)
+    let auth_key: [u8; 32] = [0u8; 32]
+    let ch = if params.reality_enabled {
+        let zero_sid: [u8; 32] = [0u8; 32]
+        let raw_ch = build_client_hello_ext(params.fp, params.sni, params.alpn.view_of(), client_random, zero_sid, pub_key, extra_exts)
+        let ak = try {
+            reality_derive_auth_key(eph_priv, params.reality_pub, client_random[0..20])?
+        } catch {
+            RealityError.BadPublicKey {} => fail .BadKeyShare,
+            RealityError.BadShortId {} => fail .Protocol { msg: "bad reality short_id" },
+            RealityError.CryptoFailed {} => fail .Protocol { msg: "reality auth key failed" },
+        }
+        let nonce12: [u8; 12] = [0u8; 12]
+        for i in 0..12 { nonce12[i] = client_random[20 + i] }
+        let rv = raw_ch.view_of()
+        let sealed_sid = try {
+            reality_seal_session_id(ak, nonce12, rv[5..rv.len], 1u8, 8u8, 24u8, params.unix_ts_s, params.reality_short_id)?
+        } catch {
+            RealityError.BadPublicKey {} => fail .BadKeyShare,
+            RealityError.BadShortId {} => fail .Protocol { msg: "bad reality short_id" },
+            RealityError.CryptoFailed {} => fail .Protocol { msg: "reality session id seal failed" },
+        }
+        for i in 0..32 {
+            raw_ch[44u64 + i] = sealed_sid[i]
+            auth_key[i] = ak[i]
+        }
+        move raw_ch
+    } else if raw_quic {
+        build_client_hello_quic(params.sni, params.alpn.view_of(), client_random, pub_key, extra_exts)
+    } else {
+        let session_id = derive_seed_material(seed, "bcore-tls13-sid")
+        build_client_hello_ext(params.fp, params.sni, params.alpn.view_of(), client_random, session_id, pub_key, extra_exts)
+    }
+    let ch_view = ch.view_of()
+    let transcript = std.bytes.Bytes.with_capacity(4096)
+    transcript.push_bytes(ch_view[5..ch_view.len])
+    if raw_quic {
+        tx.push_bytes(ch_view[5..ch_view.len])
+    } else {
+        tx.push_bytes(ch_view)
+    }
+    Tls13Client {
+        phase: .NeedServerHello,
+        suite: .Aes128GcmSha256,
+        server_name: sname,
+        skip_cert_verify: params.skip_cert_verify,
+        reality_mode: params.reality_enabled,
+        reality_auth_key: auth_key,
+        reality_ed_pub: .None,
+        roots: move roots,
+        now: now,
+        eph_priv: eph_priv,
+        s_hs_traffic: [0u8; 48],
+        c_hs_traffic: [0u8; 48],
+        s_ap_traffic: [0u8; 48],
+        c_ap_traffic: [0u8; 48],
+        hs_secrets_ready: false,
+        ap_secrets_ready: false,
+        hs_len: 32u64,
+        ks: tls.KeySchedule.early(.Sha256),
+        rx_conn: .None,
+        tx_conn: .None,
+        transcript: move transcript,
+        hs_buf: std.bytes.Bytes.with_capacity(4096),
+        leaf_der: [],
+        leaf_cert: .None,
+        peer_alpn: "",
+        peer_closed: false,
+    }
+}
+
+pub fn tls13_client_start(params: TlsClientParams, move roots: tls.TrustStore, seed: [u8; 32], now: std.time.Timestamp, mut tx: std.bytes.Bytes) -> Tls13Client fails { Tls13Error } {
+    tls13_start_internal(params, move roots, seed, now, [], false, mut tx)?
+}
+
+pub fn tls13_quic_start(params: TlsClientParams, move roots: tls.TrustStore, seed: [u8; 32], now: std.time.Timestamp, quic_tp_ext: [u8], mut out_ch_hs: std.bytes.Bytes) -> Tls13Client fails { Tls13Error } {
+    tls13_start_internal(params, move roots, seed, now, quic_tp_ext, true, mut out_ch_hs)?
+}
+
+priv fn parse_server_hello(mut c: Tls13Client, body: [u8]) fails { Tls13Error } {
+    if body.len < 4u64 || body[0] != 0x02u8 {
+        fail .Protocol { msg: "expected ServerHello" }
+    }
+    let msg_len = std.bytes.load_u24_be(body, 1).to_u64()
+    if 4u64 + msg_len > body.len || msg_len < 38u64 {
+        fail .Protocol { msg: "truncated ServerHello" }
+    }
+    let msg = body[0..4u64 + msg_len]
+    if is_hrr_random(msg[6..38]) {
+        fail .UnsupportedHrr
+    }
+    let sid_len = msg[38].to_u64()
+    let after_sid = 39u64 + sid_len
+    if after_sid + 3u64 > msg.len {
+        fail .Protocol { msg: "bad ServerHello session_id" }
+    }
+    let suite_code = std.bytes.load_u16_be(msg, after_sid)
+    let .Some(suite) = tls.CipherSuite.from_code(suite_code) else {
+        fail .UnsupportedSuite
+    }
+    if msg[after_sid + 2u64] != 0u8 {
+        fail .Protocol { msg: "nonzero compression" }
+    }
+    if after_sid + 5u64 > msg.len {
+        fail .UnsupportedVersion
+    }
+    let ext_total = std.bytes.load_u16_be(msg, after_sid + 3u64).to_u64()
+    let ext_start = after_sid + 5u64
+    let ext_end = ext_start + ext_total
+    if ext_end > msg.len {
+        fail .Protocol { msg: "bad ServerHello extensions" }
+    }
+    let parsed_ext = loop (pos: u64 = ext_start, got_v13: bool = false, got_ks: bool = false, srv_pub: [u8; 32] = [0u8; 32]) {
+        if pos >= ext_end {
+            break (got_v13, got_ks, srv_pub)
+        }
+        if pos + 4u64 > ext_end {
+            fail .Protocol { msg: "truncated ServerHello extension" }
+        }
+        let et = std.bytes.load_u16_be(msg, pos)
+        let el = std.bytes.load_u16_be(msg, pos + 2u64).to_u64()
+        let eb_start = pos + 4u64
+        let eb_end = eb_start + el
+        if eb_end > ext_end {
+            fail .Protocol { msg: "bad ServerHello extension length" }
+        }
+        if et == 0x002bu16 {
+            if el != 2u64 || std.bytes.load_u16_be(msg, eb_start) != 0x0304u16 {
+                fail .UnsupportedVersion
+            }
+            continue(eb_end, true, got_ks, srv_pub)
+        } else if et == 0x0033u16 {
+            if el != 36u64 {
+                fail .BadKeyShare
+            }
+            let grp = std.bytes.load_u16_be(msg, eb_start)
+            let klen = std.bytes.load_u16_be(msg, eb_start + 2u64)
+            if grp != 0x001du16 || klen != 32u16 {
+                fail .BadKeyShare
+            }
+            let pk: [u8; 32] = [0u8; 32]
+            for i in 0..32 { pk[i] = msg[eb_start + 4u64 + i] }
+            continue(eb_end, got_v13, true, pk)
+        }
+        continue(eb_end, got_v13, got_ks, srv_pub)
+    }
+    let (got_v13, got_ks, srv_pub) = parsed_ext
+    if !got_v13 {
+        fail .UnsupportedVersion
+    }
+    if !got_ks {
+        fail .BadKeyShare
+    }
+    let shared = try {
+        std.crypto.x25519_shared(c.eph_priv, srv_pub)?
+    } catch {
+        std.crypto.X25519Error.LowOrderPoint {} => fail .BadKeyShare,
+    }
+    zeroize_arr32(mut c.eph_priv)
+    c.suite = suite
+    let hash = suite.hash()
+    let hlen = hash.len()
+    c.hs_len = hlen
+    c.transcript.push_bytes(msg)
+    let th = transcript_digest(hash, c.transcript.view_of())
+    let ks = tls.KeySchedule.early(hash)
+    ks.enter_handshake(tls.Secret32.from_array(shared))
+    ks.derive("c hs traffic", th[0..hlen], mut c.c_hs_traffic[0..hlen])
+    ks.derive("s hs traffic", th[0..hlen], mut c.s_hs_traffic[0..hlen])
+    let old_ks = std.mem.replace(mut c.ks, move ks)
+    old_ks.wipe()
+    replace_half_conn(mut c.rx_conn, move Option.Some(tls.HalfConn.from_secret(suite, c.s_hs_traffic[0..hlen])))
+    replace_half_conn(mut c.tx_conn, move Option.Some(tls.HalfConn.from_secret(suite, c.c_hs_traffic[0..hlen])))
+    c.hs_secrets_ready = true
+    c.phase = .NeedEncryptedExtensions
+}
+
+priv fn parse_encrypted_extensions(mut c: Tls13Client, body: [u8]) fails { Tls13Error } {
+    if body.len >= 2u64 {
+        let elen = std.bytes.load_u16_be(body, 0u64).to_u64()
+        let end = if 2u64 + elen <= body.len { 2u64 + elen } else { body.len }
+        loop (pos: u64 = 2u64) {
+            if pos + 4u64 > end { break }
+            let et = std.bytes.load_u16_be(body, pos)
+            let l = std.bytes.load_u16_be(body, pos + 2u64).to_u64()
+            let b0 = pos + 4u64
+            let b1 = b0 + l
+            if b1 > end { break }
+            if et == 0x0010u16 && l >= 3u64 {
+                let plen = body[b0 + 2u64].to_u64()
+                if b0 + 3u64 + plen <= b1 {
+                    let alpn_s = try { std.text.from_utf8_slice(body[b0 + 3u64..b0 + 3u64 + plen])? } catch { std.Malformed { at: _ } => fail .Protocol { msg: "invalid utf8 in ALPN" } }
+                    c.peer_alpn = alpn_s
+                }
+            }
+            continue(b1)
+        }
+    }
+}
+
+priv fn parse_certificate_msg(mut c: Tls13Client, body: [u8]) fails { Tls13Error } {
+    if body.len < 4u64 {
+        fail .Protocol { msg: "truncated Certificate" }
+    }
+    let ctx_len = body[0].to_u64()
+    if ctx_len != 0u64 {
+        fail .Protocol { msg: "unexpected certificate_request_context" }
+    }
+    if 1u64 + 3u64 > body.len {
+        fail .Protocol { msg: "truncated cert list len" }
+    }
+    let list_len = std.bytes.load_u24_be(body, 1u64).to_u64()
+    let end = 4u64 + list_len
+    if end > body.len {
+        fail .Protocol { msg: "bad cert list len" }
+    }
+    let der_buf = std.bytes.Bytes.with_capacity(list_len)
+    let spans: Vec<std.bytes.Span> = []
+    loop (pos: u64 = 4u64) {
+        if pos >= end { break }
+        if pos + 3u64 > end {
+            fail .Protocol { msg: "truncated cert entry len" }
+        }
+        let clen = std.bytes.load_u24_be(body, pos).to_u64()
+        let cstart = pos + 3u64
+        let cend = cstart + clen
+        if cend + 2u64 > end {
+            fail .Protocol { msg: "truncated cert entry" }
+        }
+        let off = der_buf.len()
+        der_buf.push_bytes(body[cstart..cend])
+        spans.push(std.bytes.Span { off: off.to_u32(), len: clen.to_u32() })
+        let elen = std.bytes.load_u16_be(body, cend).to_u64()
+        if cend + 2u64 + elen > end {
+            fail .Protocol { msg: "truncated cert entry ext" }
+        }
+        continue(cend + 2u64 + elen)
+    }
+    if spans.is_empty() {
+        fail .Protocol { msg: "empty server cert chain" }
+    }
+    let dv = der_buf.view_of()
+    let s0 = spans[0]
+    let leaf_vec: Vec<u8> = Vec.with_capacity(s0.len.to_u64())
+    for i in 0..s0.len.to_u64() {
+        leaf_vec.push(dv[s0.off.to_u64() + i])
+    }
+    if c.reality_mode {
+        let .Some(ed_pub) = reality_verify_and_extract_ed25519(c.reality_auth_key, leaf_vec.view_of()) else {
+            fail .BadCert { fault: .BadSignature, depth: 0u8 }
+        }
+        c.reality_ed_pub = .Some(ed_pub)
+        c.leaf_der = move leaf_vec
+        c.leaf_cert = .None
+    } else if c.skip_cert_verify {
+        let leaf = try {
+            tls.Cert.parse(leaf_vec.view_of())?
+        } catch {
+            tls.CertRejected { fault, depth } => fail .BadCert { fault: fault, depth: depth },
+        }
+        c.leaf_der = move leaf_vec
+        c.leaf_cert = .Some(move leaf)
+    } else {
+        let verified = try {
+            tls.verify_server_chain(c.roots, dv, spans, c.server_name, c.now)?
+        } catch {
+            tls.CertRejected { fault, depth } => fail .BadCert { fault: fault, depth: depth },
+        }
+        c.leaf_der = move leaf_vec
+        c.leaf_cert = .Some(move verified.leaf)
+    }
+}
+
+priv fn parse_cert_verify(c: Tls13Client, body: [u8]) fails { Tls13Error } {
+    if body.len < 4u64 {
+        fail .BadCertVerify
+    }
+    let code = std.bytes.load_u16_be(body, 0u64)
+    let slen = std.bytes.load_u16_be(body, 2u64).to_u64()
+    if 4u64 + slen > body.len {
+        fail .BadCertVerify
+    }
+    let hash = c.suite.hash()
+    let th = transcript_digest(hash, c.transcript.view_of())
+    let signed = std.bytes.Bytes.with_capacity(64 + 34 + c.hs_len)
+    for _ in 0..64 { signed.push_byte(0x20u8) }
+    signed.push_str("TLS 1.3, server CertificateVerify")
+    signed.push_byte(0u8)
+    signed.push_bytes(th[0..c.hs_len])
+    if c.reality_mode {
+        if code != 0x0807u16 {
+            fail .BadCertVerify
+        }
+        let .Some(ed_pub) = c.reality_ed_pub else {
+            fail .BadCertVerify
+        }
+        if std.crypto.ed25519_verify_bytes(ed_pub, signed.view_of(), body[4u64..4u64 + slen]) != .Valid {
+            fail .BadCertVerify
+        }
+        return
+    }
+    let .Some(scheme) = tls.SigScheme.from_code(code) else {
+        fail .BadCertVerify
+    }
+    let .Some(leaf) = c.leaf_cert else {
+        fail .BadCertVerify
+    }
+    if !scheme.takes(leaf.key) {
+        fail .BadCertVerify
+    }
+    try {
+        tls.verify_signature(scheme.alg(), leaf.key, c.leaf_der.view_of(), signed.view_of(), body[4u64..4u64 + slen])?
+    } catch {
+        tls.BadSignature {} => fail .BadCertVerify,
+    }
+}
+
+priv fn finish_handshake_ex(mut c: Tls13Client, body: [u8], full_msg: [u8], raw_quic: bool, mut tx: std.bytes.Bytes) fails { Tls13Error } {
+    let hash = c.suite.hash()
+    let hlen = c.hs_len
+    if body.len != hlen {
+        fail .BadFinished
+    }
+    let s_fk: [u8; 48] = [0u8; 48]
+    tls.hkdf_expand_label(hash, c.s_hs_traffic[0..hlen], "finished", [], mut s_fk[0..hlen])
+    let th_before = transcript_digest(hash, c.transcript.view_of())
+    if !hmac_verify_ct(hash, s_fk[0..hlen], th_before[0..hlen], body) {
+        zeroize_arr48(mut s_fk)
+        fail .BadFinished
+    }
+    zeroize_arr48(mut s_fk)
+    c.transcript.push_bytes(full_msg)
+    let th_after = transcript_digest(hash, c.transcript.view_of())
+    c.ks.enter_master()
+    let c_ap: [u8; 48] = [0u8; 48]
+    let s_ap: [u8; 48] = [0u8; 48]
+    c.ks.derive("c ap traffic", th_after[0..hlen], mut c_ap[0..hlen])
+    c.ks.derive("s ap traffic", th_after[0..hlen], mut s_ap[0..hlen])
+    for i in 0..hlen {
+        c.c_ap_traffic[i] = c_ap[i]
+        c.s_ap_traffic[i] = s_ap[i]
+    }
+    c.ap_secrets_ready = true
+
+    let c_fk: [u8; 48] = [0u8; 48]
+    tls.hkdf_expand_label(hash, c.c_hs_traffic[0..hlen], "finished", [], mut c_fk[0..hlen])
+    let c_mac = hmac_digest(hash, c_fk[0..hlen], th_after[0..hlen])
+    zeroize_arr48(mut c_fk)
+    let fin_msg = std.bytes.Bytes.with_capacity(4 + hlen)
+    fin_msg.push_byte(20u8)
+    fin_msg.push_u24_be(hlen.to_u32())
+    fin_msg.push_bytes(c_mac[0..hlen])
+    if raw_quic {
+        tx.push_bytes(fin_msg.view_of())
+        if std.mem.replace(mut c.tx_conn, .None) is .Some(tx_hs) { tx_hs.wipe() }
+        if std.mem.replace(mut c.rx_conn, .None) is .Some(rx_hs) { rx_hs.wipe() }
+    } else {
+        tx.push_bytes([0x14u8, 0x03u8, 0x03u8, 0x00u8, 0x01u8, 0x01u8])
+        let .Some(tx_hs) = std.mem.replace(mut c.tx_conn, .None) else {
+            fail .Protocol { msg: "missing hs tx" }
+        }
+        tx_hs.seal(.Handshake, fin_msg.view_of(), mut tx)
+        tx_hs.wipe()
+        if std.mem.replace(mut c.rx_conn, .None) is .Some(rx_hs) {
+            rx_hs.wipe()
+        }
+        zeroize_arr48(mut c.c_hs_traffic)
+        zeroize_arr48(mut c.s_hs_traffic)
+        replace_half_conn(mut c.rx_conn, move Option.Some(tls.HalfConn.from_secret(c.suite, s_ap[0..hlen])))
+        replace_half_conn(mut c.tx_conn, move Option.Some(tls.HalfConn.from_secret(c.suite, c_ap[0..hlen])))
+    }
+    zeroize_arr48(mut c_ap)
+    zeroize_arr48(mut s_ap)
+    c.ks.zeroize()
+    c.phase = .Established
+}
+
+priv fn drain_hs_buf_ex(mut c: Tls13Client, raw_quic: bool, mut tx: std.bytes.Bytes) -> bool fails { Tls13Error } {
+    loop {
+        let bv = c.hs_buf.view_of()
+        if bv.len < 4u64 {
+            break false
+        }
+        let mtype = bv[0]
+        let mlen = std.bytes.load_u24_be(bv, 1u64).to_u64()
+        let total = 4u64 + mlen
+        if bv.len < total {
+            break false
+        }
+        let full = bv[0..total]
+        let body = bv[4u64..total]
+        match c.phase {
+            .NeedEncryptedExtensions => {
+                if mtype != 8u8 { fail .Protocol { msg: "expected EncryptedExtensions" } }
+                parse_encrypted_extensions(mut c, body)?
+                c.transcript.push_bytes(full)
+                c.phase = .NeedCertificate
+                c.hs_buf.consume(total)
+                continue
+            },
+            .NeedCertificate => {
+                if mtype != 11u8 { fail .Protocol { msg: "expected Certificate" } }
+                parse_certificate_msg(mut c, body)?
+                c.transcript.push_bytes(full)
+                c.phase = .NeedCertVerify
+                c.hs_buf.consume(total)
+                continue
+            },
+            .NeedCertVerify => {
+                if mtype != 15u8 { fail .Protocol { msg: "expected CertificateVerify" } }
+                parse_cert_verify(c, body)?
+                c.transcript.push_bytes(full)
+                c.phase = .NeedServerFinished
+                c.hs_buf.consume(total)
+                continue
+            },
+            .NeedServerFinished => {
+                if mtype != 20u8 { fail .Protocol { msg: "expected Finished" } }
+                finish_handshake_ex(mut c, body, full, raw_quic, mut tx)?
+                c.hs_buf.consume(total)
+                break true
+            },
+            _ => break false,
+        }
+    }
+}
+
+priv fn drain_hs_buf(mut c: Tls13Client, mut tx: std.bytes.Bytes) -> bool fails { Tls13Error } {
+    drain_hs_buf_ex(mut c, false, mut tx)?
+}
+
+pub fn tls13_quic_step(mut c: Tls13Client, level: u8, crypto_bytes: [u8], mut out_fin: std.bytes.Bytes) -> TlsStep fails { Tls13Error } {
+    if c.phase == .Established {
+        return .Established
+    }
+    if crypto_bytes.len > 0u64 {
+        c.hs_buf.push_bytes(crypto_bytes)
+    }
+    if level == 0u8 && c.phase == .NeedServerHello {
+        let bv = c.hs_buf.view_of()
+        if bv.len < 4u64 { return .NeedMore }
+        let mlen = std.bytes.load_u24_be(bv, 1u64).to_u64()
+        let total = 4u64 + mlen
+        if bv.len < total { return .NeedMore }
+        parse_server_hello(mut c, bv[0..total])?
+        c.hs_buf.consume(total)
+        return .NeedMore
+    }
+    if level == 1u8 && c.phase != .NeedServerHello {
+        if drain_hs_buf_ex(mut c, true, mut out_fin)? {
+            return .Established
+        }
+    }
+    .NeedMore
+}
+
+pub fn Tls13Client.step(mut c: Tls13Client, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> TlsStep fails { Tls13Error } {
+    if c.phase == .Established {
+        return .Established
+    }
+    loop {
+        let rv = rx.view_of()
+        let frame = try {
+            tls.record_frame(rv)?
+        } catch {
+            tls.RuleBroken { rule: _ } => fail .RecordOverflow,
+        }
+        match frame {
+            .Partial => break .NeedMore,
+            .Whole { kind, len } => {
+                let total = 5u64 + len
+                if rv.len < total {
+                    break .NeedMore
+                }
+                let rec = rv[0..total]
+                if kind == .ChangeCipherSpec {
+                    rx.consume(total)
+                    continue
+                }
+                if kind == .Alert {
+                    let code = if len >= 2u64 { rec[6] } else { 0u8 }
+                    rx.consume(total)
+                    fail .Alert { code: code }
+                }
+                if c.phase == .NeedServerHello {
+                    if kind != .Handshake {
+                        fail .Protocol { msg: "expected plaintext ServerHello" }
+                    }
+                    parse_server_hello(mut c, rec[5..total])?
+                    rx.consume(total)
+                    continue
+                }
+                if kind != .ApplicationData {
+                    fail .Protocol { msg: "expected encrypted handshake record" }
+                }
+                let dec = std.bytes.Bytes.with_capacity(len)
+                let .Some(rx_h) = std.mem.replace(mut c.rx_conn, .None) else {
+                    fail .Protocol { msg: "missing hs rx" }
+                }
+                let inner_kind = try {
+                    rx_h.open(rec, mut dec)?
+                } catch {
+                    tls.RuleBroken { rule: _ } => {
+                        replace_half_conn(mut c.rx_conn, move Option.Some(move rx_h))
+                        fail .Protocol { msg: "hs record decrypt failed" }
+                    },
+                }
+                replace_half_conn(mut c.rx_conn, move Option.Some(move rx_h))
+                rx.consume(total)
+                match inner_kind {
+                    .Handshake => {
+                        c.hs_buf.push_bytes(dec.view_of())
+                        if drain_hs_buf(mut c, mut tx)? {
+                            break .Established
+                        }
+                        continue
+                    },
+                    .Alert => {
+                        let code = if dec.len() >= 2u64 { dec.byte(1) } else { 0u8 }
+                        fail .Alert { code: code }
+                    },
+                    _ => fail .Protocol { msg: "unexpected record kind during handshake" },
+                }
+            },
+        }
+    }
+}
+
+pub fn Tls13Client.seal(mut c: Tls13Client, plain: [u8], mut tx: std.bytes.Bytes) fails { Tls13Error } {
+    if c.phase != .Established {
+        fail .Protocol { msg: "tls not established" }
+    }
+    let .Some(tx_h) = std.mem.replace(mut c.tx_conn, .None) else {
+        fail .Protocol { msg: "missing ap tx" }
+    }
+    loop (off: u64 = 0u64) {
+        if off >= plain.len {
+            break
+        }
+        let rem = plain.len - off
+        let chunk = if rem > 16384u64 { 16384u64 } else { rem }
+        tx_h.seal(.ApplicationData, plain[off..off + chunk], mut tx)
+        continue(off + chunk)
+    }
+    replace_half_conn(mut c.tx_conn, move Option.Some(move tx_h))
+}
+
+pub fn Tls13Client.open(mut c: Tls13Client, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> TlsOpenResult fails { Tls13Error } {
+    open_records_inner(mut c, mut rx, mut plain, mut tx, false)?
+}
+
+pub fn Tls13Client.open_one(mut c: Tls13Client, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> TlsOpenResult fails { Tls13Error } {
+    open_records_inner(mut c, mut rx, mut plain, mut tx, true)?
+}
+
+priv fn open_records_inner(mut c: Tls13Client, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes, single_record: bool) -> TlsOpenResult fails { Tls13Error } {
+    let added: u64 = 0u64
+    loop {
+        let rv = rx.view_of()
+        let frame = try {
+            tls.record_frame(rv)?
+        } catch {
+            tls.RuleBroken { rule: _ } => fail .RecordOverflow,
+        }
+        match frame {
+            .Partial => break if added > 0u64 { .Data { n: added } } else { .NeedMore },
+            .Whole { kind, len } => {
+                let total = 5u64 + len
+                if rv.len < total {
+                    break if added > 0u64 { .Data { n: added } } else { .NeedMore }
+                }
+                let rec = rv[0..total]
+                if kind == .ChangeCipherSpec {
+                    rx.consume(total)
+                    continue
+                }
+                if kind == .Alert {
+                    rx.consume(total)
+                    c.peer_closed = true
+                    break if added > 0u64 { .Data { n: added } } else { .PeerClosed }
+                }
+                if kind != .ApplicationData {
+                    fail .Protocol { msg: "unexpected record kind after handshake" }
+                }
+                let dec = std.bytes.Bytes.with_capacity(len)
+                let .Some(rx_h) = std.mem.replace(mut c.rx_conn, .None) else {
+                    fail .Protocol { msg: "missing ap rx" }
+                }
+                let inner_kind = try {
+                    rx_h.open(rec, mut dec)?
+                } catch {
+                    tls.RuleBroken { rule } => {
+                        replace_half_conn(mut c.rx_conn, move Option.Some(move rx_h))
+                        fail .Protocol { msg: "app record decrypt failed (${std.text.show(rule)} len=$len)" }
+                    },
+                }
+                rx.consume(total)
+                match inner_kind {
+                    .ApplicationData => {
+                        added += dec.len()
+                        plain.push_bytes(dec.view_of())
+                        replace_half_conn(mut c.rx_conn, move Option.Some(move rx_h))
+                        if single_record {
+                            break .Data { n: added }
+                        }
+                        continue
+                    },
+                    .Alert => {
+                        replace_half_conn(mut c.rx_conn, move Option.Some(move rx_h))
+                        let code = if dec.len() >= 2u64 { dec.byte(1) } else { 0u8 }
+                        if code == 0u8 {
+                            c.peer_closed = true
+                            break if added > 0u64 { .Data { n: added } } else { .PeerClosed }
+                        }
+                        fail .Alert { code: code }
+                    },
+                    .Handshake => {
+                        let dv = dec.view_of()
+                        if dv.len >= 5u64 && dv[0] == 24u8 && dv[1] == 0u8 && dv[2] == 0u8 && dv[3] == 1u8 {
+                            let req_upd = dv[4]
+                            if req_upd > 1u8 {
+                                replace_half_conn(mut c.rx_conn, move Option.Some(move rx_h))
+                                fail .Protocol { msg: "invalid KeyUpdate request value" }
+                            }
+                            let hash = c.suite.hash()
+                            let hlen = c.hs_len
+                            let next_s: [u8; 48] = [0u8; 48]
+                            tls.hkdf_expand_label(hash, c.s_ap_traffic[0..hlen], "traffic upd", [], mut next_s[0..hlen])
+                            for i in 0..hlen { c.s_ap_traffic[i] = next_s[i] }
+                            rx_h.wipe()
+                            replace_half_conn(mut c.rx_conn, move Option.Some(tls.HalfConn.from_secret(c.suite, next_s[0..hlen])))
+                            zeroize_arr48(mut next_s)
+                            if req_upd == 1u8 {
+                                let ku_reply: [u8; 5] = [24u8, 0u8, 0u8, 1u8, 0u8]
+                                if std.mem.replace(mut c.tx_conn, .None) is .Some(tx_h) {
+                                    tx_h.seal(.Handshake, ku_reply, mut tx)
+                                    tx_h.wipe()
+                                    let next_c: [u8; 48] = [0u8; 48]
+                                    tls.hkdf_expand_label(hash, c.c_ap_traffic[0..hlen], "traffic upd", [], mut next_c[0..hlen])
+                                    for i in 0..hlen { c.c_ap_traffic[i] = next_c[i] }
+                                    replace_half_conn(mut c.tx_conn, move Option.Some(tls.HalfConn.from_secret(c.suite, next_c[0..hlen])))
+                                    zeroize_arr48(mut next_c)
+                                }
+                            }
+                            continue
+                        }
+                        replace_half_conn(mut c.rx_conn, move Option.Some(move rx_h))
+                        continue
+                    },
+                    _ => {
+                        replace_half_conn(mut c.rx_conn, move Option.Some(move rx_h))
+                        continue
+                    },
+                }
+            },
+        }
+    }
+}
+
+pub fn tls13_error_msg(e: Tls13Error) -> str {
+    match e {
+        .BadServerName => "bad server name",
+        .TrustStoreFailed { msg } => msg.clone(),
+        .Protocol { msg } => msg.clone(),
+        .Alert { code } => "tls alert $code",
+        .UnsupportedVersion => "unsupported tls version",
+        .UnsupportedSuite => "unsupported cipher suite",
+        .UnsupportedHrr => "unsupported HelloRetryRequest",
+        .BadKeyShare => "bad key share",
+        .BadCert { fault, depth } => "cert rejected at depth $depth: ${std.text.show(fault)}",
+        .BadCertVerify => "certificate verify failed",
+        .BadFinished => "finished verify failed",
+        .RecordOverflow => "record overflow",
+        .PeerClosed => "peer closed",
+        .Io { msg } => msg.clone(),
+    }
+}
+
+pub fn tls13_probe_https(host: str, port: u16, path: str, fp: TlsFp, ca_file: str, skip_verify: bool) -> str needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { Tls13Error } {
+    let roots = load_trust_store(ca_file)?
+    let addrs = try {
+        std.sys.Dns.resolve(host)?
+    } catch {
+        err => fail .Io { msg: "dns resolve failed" },
+    }
+    if addrs.is_empty() {
+        fail .Io { msg: "no ip resolved" }
+    }
+    let ip_s = addrs[0]
+    let saddr = try {
+        std.sys.SocketAddr.parse_ip(ip_s, port)?
+    } catch {
+        std.Malformed { at: _ } => fail .Io { msg: "bad resolved ip" },
+    }
+    let fd = try {
+        std.sys.Net.connect(saddr, .None)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail .Io { msg: "tcp connect failed" },
+    }
+    let seed_vec = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        std.os.Errno { code: _ } => {
+            std.sys.Net.close_quiet(move fd)
+            fail .Io { msg: "random failed" }
+        },
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32 { seed[i] = seed_vec[i] }
+    let params = default_tls_params(host, fp, ["http/1.1"], skip_verify, ca_file)
+    let tx = std.bytes.Bytes.with_capacity(2048)
+    let rx = std.bytes.Bytes.with_capacity(16384)
+    let c = try {
+        tls13_client_start(params, move roots, seed, std.sys.Clock.wall(), mut tx)?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        },
+    }
+    try {
+        std.sys.Net.send(fd, tx.view_of())?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            c.wipe()
+            std.sys.Net.close_quiet(move fd)
+            fail .Io { msg: "send clienthello failed" }
+        },
+    }
+    tx.clear()
+    let hs_res: Result<(), Tls13Error> = try {
+        loop {
+            let n = try {
+                std.sys.Net.recv_upto(fd, mut rx, 16384u64)?
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => fail .Io { msg: "recv failed during handshake" },
+            }
+            if n == 0u64 {
+                fail .PeerClosed
+            }
+            match c.step(mut rx, mut tx)? {
+                .Established => {
+                    if !tx.is_empty() {
+                        try {
+                            std.sys.Net.send(fd, tx.view_of())?
+                        } catch {
+                            std.sys.IoError { kind: _, path: _ } => fail .Io { msg: "send finished failed" },
+                        }
+                        tx.clear()
+                    }
+                    break
+                },
+                .NeedMore => continue,
+            }
+        }
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    match hs_res {
+        .Err(e) => {
+            c.wipe()
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+        .Ok(_) => (),
+    }
+    let req_path = if path.is_empty() { "/" } else { path }
+    let http_req = "GET $req_path HTTP/1.1\r\nHost: $host\r\nUser-Agent: bcore/0.1\r\nConnection: close\r\n\r\n"
+    let rb = std.bytes.of_str(http_req)
+    let seal_res: Result<(), Tls13Error> = try {
+        c.seal(rb.view_of(), mut tx)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    match seal_res {
+        .Err(e) => {
+            c.wipe()
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+        .Ok(_) => (),
+    }
+    try {
+        std.sys.Net.send(fd, tx.view_of())?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            c.wipe()
+            std.sys.Net.close_quiet(move fd)
+            fail .Io { msg: "send http req failed" }
+        },
+    }
+    tx.clear()
+    let resp = std.bytes.Bytes.with_capacity(16384)
+    let read_res: Result<(), Tls13Error> = try {
+        loop {
+            match c.open(mut rx, mut resp, mut tx)? {
+                .PeerClosed => break,
+                .Data { n: _ } => {
+                    if resp.len() >= 1024u64 && std.bytes.find(resp.view_of(), 0u64, resp.len(), "\r\n\r\n") < resp.len() {
+                        break
+                    }
+                },
+                .NeedMore => (),
+            }
+            let n = try {
+                std.sys.Net.recv_upto(fd, mut rx, 16384u64)?
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => fail .Io { msg: "recv failed during app data" },
+            }
+            if n == 0u64 {
+                break
+            }
+        }
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    c.wipe()
+    std.sys.Net.close_quiet(move fd)
+    match read_res {
+        .Err(e) => fail e,
+        .Ok(_) => (),
+    }
+    try { resp.into_str()? } catch { std.Malformed { at: _ } => fail .Protocol { msg: "non-utf8 response" } }
+}

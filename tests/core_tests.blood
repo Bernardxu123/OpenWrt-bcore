@@ -1,0 +1,233 @@
+namespace bcore
+
+test "mrs decodes real onedrive.mrs domain set" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read("testdata/onedrive.mrs")?
+        let ms = parse_mrs(raw.view_of())?
+        assert ms.matches_domain("onedrive.com")
+        assert ms.matches_domain("sub.onedrive.com")
+        assert ms.matches_domain("ONEDRIVE.CO.UK")
+        assert ms.matches_domain("api.1drv.com")
+        assert ms.matches_domain("storage.live.com")
+        assert ms.matches_domain("a.b.storage.live.com")
+        assert ms.matches_domain("livefilestore.com")
+        assert !ms.matches_domain("notonedrive.com")
+        assert !ms.matches_domain("google.com")
+        assert !ms.matches_domain("live.com")
+    }
+}
+
+test "mrs decodes real telegram-ip.mrs ipcidr set" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read("testdata/telegram-ip.mrs")?
+        let ms = parse_mrs(raw.view_of())?
+        assert ms.matches_ip(std.sys.IpAddr.parse("91.108.4.1")?)
+        assert ms.matches_ip(std.sys.IpAddr.parse("149.154.167.50")?)
+        assert ms.matches_ip(std.sys.IpAddr.parse("185.76.151.10")?)
+        assert ms.matches_ip(std.sys.IpAddr.parse("2001:67c:4e8::1")?)
+        assert ms.matches_ip(std.sys.IpAddr.parse("2a0a:f280::ffff")?)
+        assert !ms.matches_ip(std.sys.IpAddr.parse("1.1.1.1")?)
+        assert !ms.matches_ip(std.sys.IpAddr.parse("91.108.24.0")?)
+        assert !ms.matches_ip(std.sys.IpAddr.parse("2001:db8::1")?)
+    }
+}
+
+test "dns wire parse, compression pointer loop guard, and fake-ip ttl=1" {
+    let pkt: Vec<u8> = [
+        0x12u8, 0x34u8, 0x01u8, 0x00u8,
+        0x00u8, 0x01u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x03u8, 'w', 'w', 'w',
+        0x06u8, 'G', 'o', 'o', 'g', 'l', 'e',
+        0x03u8, 'c', 'o', 'm', 0x00u8,
+        0x00u8, 0x01u8, 0x00u8, 0x01u8,
+    ]
+    let q = parse_dns_question(pkt.view_of())?
+    assert q.id == 0x1234u16
+    assert q.qname == "www.google.com"
+    assert q.qtype == DNS_TYPE_A
+
+    let pool = FakeIpPool.default_198_18()
+    let ip1 = pool.allocate("www.google.com")
+    let ip2 = pool.allocate("www.google.com")
+    assert ip1.bits() == ip2.bits()
+    assert pool.contains_ip(ip1)
+    assert pool.lookup_domain(ip1) is .Some(d) && d == "www.google.com"
+
+    let resp = encode_dns_a_response(pkt.view_of(), q, ip1, pool.ttl)
+    assert resp.len() == pkt.len() + 16
+    assert std.bytes.load_u32_be(resp.view_of(), pkt.len() + 6) == 1u32
+
+    let nodata = encode_dns_nodata(pkt.view_of(), q)
+    assert std.bytes.load_u16_be(nodata.view_of(), 6) == 0u16
+
+    let loop_pkt: Vec<u8> = [
+        0x00u8, 0x01u8, 0x01u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0xc0u8, 0x0cu8, 0x00u8, 0x01u8, 0x00u8, 0x01u8,
+    ]
+    let got_loop = try {
+        let _ = parse_dns_question(loop_pkt.view_of())?
+        false
+    } catch {
+        DnsError.CompressionLoop {} => true,
+        DnsError.Truncated {} => false,
+        DnsError.MalformedName {} => false,
+        DnsError.Unsupported {} => false,
+    }
+    assert got_loop
+}
+
+test "dns cache rewrites txid and respects ttl" {
+    let c = DnsCache.new(16u64)?
+    let sample: Vec<u8> = [0x00u8, 0x01u8, 0x81u8, 0x80u8]
+    c.put("example.com:1", move sample, 2u32, 100u64)
+    let hit = c.get("example.com:1", 1_000_000_000u64, 0xabcfu16)
+    assert hit is .Some(b) && b[0] == 0xabu8 && b[1] == 0xcfu8
+    let miss = c.get("example.com:1", 3_000_000_000u64, 0x0001u16)
+    assert miss.is_none()
+}
+
+test "groups circuit breaker fails over fast and supports fixed pin" {
+    let g = ProxyGroup.new("SG", .Fallback)
+    g.members = ["n1", "n2", "n3"]
+    g.max_failed_times = 2u32
+    let health: Map<str, NodeHealth> = Map.new()
+    let h1 = NodeHealth.new("n1")
+    h1.record_fail(2u32, 0u64)
+    assert h1.is_available(0u64)
+    h1.record_fail(2u32, 100_000_000u64)
+    assert !h1.is_available(500_000_000u64)
+    assert h1.is_available(1_200_000_000u64)
+    health.insert("n1", move h1)
+    assert (g.pick(health, 500_000_000u64) ?? "") == "n2"
+    assert (g.pick(health, 1_200_000_000u64) ?? "") == "n1"
+    assert g.select_manual("n3")
+    assert (g.pick(health, 500_000_000u64) ?? "") == "n3"
+    g.clear_fixed()
+    assert (g.pick(health, 500_000_000u64) ?? "") == "n2"
+}
+
+test "mixed inbound parses HTTP CONNECT auth and SOCKS5 domain" {
+    let users: Vec<ProxyUser> = [ProxyUser { username: "optprobe", password: "pw" }]
+    let req_noauth = std.bytes.of_str("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+    match parse_http_proxy(req_noauth.view_of(), users.view_of()) {
+        .Connect { target, consumed: _, auth_ok, has_auth } => {
+            assert !auth_ok && !has_auth && target.port == 443u16
+        },
+        _ => assert false,
+    }
+    let cred_b = std.bytes.of_str("optprobe:pw")
+    let tok = std.enc.base64_str(cred_b.view_of(), std.enc.Base64.Standard)
+    let req_ok = std.bytes.of_str("CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic $tok\r\n\r\n")
+    match parse_http_proxy(req_ok.view_of(), users.view_of()) {
+        .Connect { target: _, consumed: _, auth_ok, has_auth } => assert auth_ok && has_auth,
+        _ => assert false,
+    }
+    let g_req: Vec<u8> = [0x05u8, 0x02u8, 0x00u8, 0x02u8]
+    let (rep, cons, fail_now) = socks5_greeting_reply(g_req.view_of(), true)
+    assert !fail_now && cons == 4u64 && (rep is .Some(rb) && rb[0] == 0x05u8 && rb[1] == 0x02u8)
+    let s_conn: Vec<u8> = [0x05u8, 0x01u8, 0x00u8, 0x03u8, 0x07u8, 'a', '.', 'b', '.', 'c', 'o', 'm', 0x01u8, 0xbbu8]
+    match socks5_parse_connect(s_conn.view_of()) {
+        .Reply { bytes: _, target, consumed, failed } => {
+            assert !failed && consumed == 14u64
+            assert target is .Some(t) && t.port == 443u16
+        },
+        _ => assert false,
+    }
+}
+
+test "rule engine evaluates inline domain, mrs, AND/NOT, and MATCH" {
+    provide { std.sys.Host } {
+        let eng = RuleEngine.new()
+        let ids = InlineDomainSet.new()
+        ids.add_entry("+.tracker.example")
+        eng.rule_sets.insert("bt", .InlineDomain { set: move ids })
+        let od = parse_mrs(std.sys.Fs.read("testdata/onedrive.mrs")?.view_of())?
+        eng.rule_sets.insert("od", .Mrs { set: move od })
+        let .Some(r1) = parse_rule_line("RULE-SET,bt,DIRECT") else { assert false; return }
+        let .Some(r2) = parse_rule_line("AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((RULE-SET,od)))),REJECT") else { assert false; return }
+        let .Some(r3) = parse_rule_line("MATCH,PROXY") else { assert false; return }
+        eng.rules.push(move r1)
+        eng.rules.push(move r2)
+        eng.rules.push(move r3)
+        assert (eng.evaluate(RuleQuery { domain: "x.tracker.example", dst_ip: .None, dst_port: 6969u16, is_udp: true }) ?? "") == "DIRECT"
+        assert (eng.evaluate(RuleQuery { domain: "www.google.com", dst_ip: .None, dst_port: 443u16, is_udp: true }) ?? "") == "REJECT"
+        assert (eng.evaluate(RuleQuery { domain: "api.onedrive.com", dst_ip: .None, dst_port: 443u16, is_udp: true }) ?? "") == "PROXY"
+    }
+}
+
+test "config loader resolves YAML anchors and validates rules" {
+    let y = """
+mixed-port: 7890
+external-controller: 127.0.0.1:9090
+secret: "s3cr3t"
+proxy-groups:
+  - name: "MAIN"
+    type: select
+    proxies: &def_p
+      - DIRECT
+      - REJECT
+  - name: "AI"
+    type: select
+    proxies: *def_p
+rule-providers:
+  local-cn:
+    type: inline
+    behavior: domain
+    payload:
+      - "+.example.cn"
+rules:
+  - RULE-SET,local-cn,DIRECT
+  - MATCH,MAIN
+"""
+    let cfg = parse_config_yaml(y)?
+    assert cfg.mixed_port == 7890u16
+    assert cfg.groups.len() == 2u64
+    assert cfg.groups[1].members.len() == 2u64
+    let rep = validate_config(cfg)
+    assert rep.ok
+}
+
+test "api enforces bearer auth, cors, and fallback fixed pin" {
+    let g = ProxyGroup.new("SG", .Fallback)
+    g.members = ["a", "b"]
+    let st = ApiState {
+        secret: "tok123",
+        cors_origins: ["http://127.0.0.1:9090"],
+        mode: "rule",
+        allow_lan: true,
+        bind_address: "",
+        ipv6: true,
+        unified_delay: false,
+        log_level: "warning",
+        mixed_port: 7890u16,
+        redir_port: 7891u16,
+        tproxy_port: 7892u16,
+        groups: [move g],
+        proxy_leaves: [],
+        health: Map.new(),
+        rules: [],
+        providers: [],
+        rule_providers: [],
+        active_conns: 0u64,
+        total_conns: 0u64,
+        total_up: 0u64,
+        total_down: 0u64,
+        conn_list: [],
+        kill_ids: [],
+        kill_all: false,
+        probe_requests: [],
+    }
+    let unauth = handle_api_request(mut st, "GET", "/version", "", "http://127.0.0.1:9090", "", 0u64)
+    assert unauth.status == 401u16
+    let ver = handle_api_request(mut st, "GET", "/version", "Bearer tok123", "http://127.0.0.1:9090", "", 0u64)
+    assert ver.status == 200u16 && ver.origin_echo == "http://127.0.0.1:9090"
+    let put = handle_api_request(mut st, "PUT", "/proxies/SG", "Bearer tok123", "", "{\"name\":\"b\"}", 0u64)
+    assert put.status == 204u16
+    let got = handle_api_request(mut st, "GET", "/proxies/SG", "Bearer tok123", "", "", 0u64)
+    assert got.status == 200u16 && got.body.contains("\"fixed\":\"b\"")
+    let del = handle_api_request(mut st, "DELETE", "/proxies/SG", "Bearer tok123", "", "", 0u64)
+    assert del.status == 204u16
+    let got2 = handle_api_request(mut st, "GET", "/proxies/SG", "Bearer tok123", "", "", 0u64)
+    assert got2.status == 200u16 && !got2.body.contains("\"fixed\"")
+}

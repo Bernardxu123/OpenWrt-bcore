@@ -1,0 +1,200 @@
+namespace bcore
+
+pub const LINUX_SOL_IP: i32 = 0
+pub const LINUX_SOL_IPV6: i32 = 41
+pub const LINUX_SO_ORIGINAL_DST: i32 = 80
+pub const LINUX_IP6T_SO_ORIGINAL_DST: i32 = 80
+pub const LINUX_AF_INET: u32 = 2u32
+pub const LINUX_AF_INET6: u32 = 10u32
+
+pub fn decode_sockaddr_orig_dst(val: std.os.SockValue, len: u32) -> Option<TargetAddr> {
+    if len < 8u32 {
+        return .None
+    }
+    let w0 = val.load_u32_le(0u64)
+    let fam = w0 & 0xffffu32
+    let p_raw = (w0 >> 16) & 0xffffu32
+    let port: u16 = (((p_raw & 0xffu32) << 8) | ((p_raw >> 8) & 0xffu32)).to_u16()
+    if fam == LINUX_AF_INET && len >= 8u32 {
+        let ip_le = val.load_u32_le(4u64)
+        let b0 = ip_le & 0xffu32
+        let b1 = (ip_le >> 8) & 0xffu32
+        let b2 = (ip_le >> 16) & 0xffu32
+        let b3 = (ip_le >> 24) & 0xffu32
+        let bits = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+        return .Some(TargetAddr { host: .V4 { addr: std.sys.Ipv4Addr.from_bits(bits) }, port: port })
+    }
+    if fam == LINUX_AF_INET6 && len >= 24u32 {
+        let a: [u8; 16] = [0u8; 16]
+        for wi in 0..4 {
+            let w = val.load_u32_le(8u64 + wi * 4u64)
+            let base = wi * 4u64
+            a[base] = (w & 0xffu32).to_u8()
+            a[base + 1u64] = ((w >> 8) & 0xffu32).to_u8()
+            a[base + 2u64] = ((w >> 16) & 0xffu32).to_u8()
+            a[base + 3u64] = ((w >> 24) & 0xffu32).to_u8()
+        }
+        let is_v4_mapped = a[0] == 0u8 && a[1] == 0u8 && a[2] == 0u8 && a[3] == 0u8 &&
+            a[4] == 0u8 && a[5] == 0u8 && a[6] == 0u8 && a[7] == 0u8 &&
+            a[8] == 0u8 && a[9] == 0u8 && a[10] == 0xffu8 && a[11] == 0xffu8
+        if is_v4_mapped {
+            let bits = (a[12].to_u32() << 24) | (a[13].to_u32() << 16) | (a[14].to_u32() << 8) | a[15].to_u32()
+            return .Some(TargetAddr { host: .V4 { addr: std.sys.Ipv4Addr.from_bits(bits) }, port: port })
+        }
+        return .Some(TargetAddr { host: .V6 { addr: std.sys.Ipv6Addr.from_octets(a) }, port: port })
+    }
+    .None
+}
+
+pub const LINUX_SOL_SOCKET: i32 = 1
+pub const LINUX_SO_SNDBUF: i32 = 7
+pub const LINUX_SO_RCVBUF: i32 = 8
+pub const LINUX_IPV6_V6ONLY: i32 = 26
+
+pub shareable extern service TproxyShim {
+    @target(os: "linux")
+    fn open_udp(ip: [u8], port: u16, is_v6: i32, transparent: i32) -> i32 fails { std.os.Errno } = "bcore_tproxy_open_udp";
+    @target(os: "linux")
+    fn open_reply_udp(orig_ip: [u8], orig_port: u16, orig_is_v6: i32) -> i32 fails { std.os.Errno } = "bcore_tproxy_open_reply_udp";
+    @target(os: "linux")
+    fn recv(fd: i32, mut payload: [u8], mut meta_out: [u8]) -> i64 fails { std.os.Errno } = "bcore_tproxy_recv";
+}
+
+pub struct TproxyPacketMeta {
+    pub client_addr: std.sys.SocketAddr
+    pub orig_dst: TargetAddr
+}
+
+priv fn decode_addr_19(b: [u8], off: u64) -> Option<(std.sys.SocketAddr, TargetAddr)> {
+    if off + 19u64 > b.len {
+        return .None
+    }
+    let port: u16 = ((b[off + 16u64].to_u16()) << 8) | b[off + 17u64].to_u16()
+    let is_v6 = b[off + 18u64] != 0u8
+    if is_v6 {
+        let a: [u8; 16] = [0u8; 16]
+        for i in 0..16 { a[i] = b[off + i] }
+        let ip6 = std.sys.Ipv6Addr.from_octets(a)
+        .Some((std.sys.SocketAddr.from_ip(.V6(ip6), port), TargetAddr { host: .V6 { addr: ip6 }, port: port }))
+    } else {
+        let bits = (b[off].to_u32() << 24) | (b[off + 1u64].to_u32() << 16) | (b[off + 2u64].to_u32() << 8) | b[off + 3u64].to_u32()
+        let ip4 = std.sys.Ipv4Addr.from_bits(bits)
+        .Some((std.sys.SocketAddr.from_ip(.V4(ip4), port), TargetAddr { host: .V4 { addr: ip4 }, port: port }))
+    }
+}
+
+pub fn decode_tproxy_meta38(meta: [u8]) -> Option<TproxyPacketMeta> {
+    if meta.len < 38u64 {
+        return .None
+    }
+    let .Some((client_addr, _)) = decode_addr_19(meta, 0u64) else { return .None }
+    let .Some((_, orig_dst)) = decode_addr_19(meta, 19u64) else { return .None }
+    .Some(TproxyPacketMeta { client_addr: client_addr, orig_dst: move orig_dst })
+}
+
+pub fn set_ipv6_v6only_off(fd: i32) needs { std.os.Libc } {
+    if !std.os.linux() || fd < 0 {
+        return
+    }
+    let opt = std.os.SockOpt { value: 0 }
+    let _ = try {
+        let _ = std.os.Libc.setsockopt(fd, LINUX_SOL_IPV6, LINUX_IPV6_V6ONLY, opt, 4u32)?
+        true
+    } catch {
+        std.os.Errno { code: _ } => false,
+    }
+}
+
+pub fn open_tproxy_udp_listener(bind_ip: str, port: u16) -> i32 needs { TproxyShim } fails { std.os.Errno } {
+    if !std.os.linux() || port == 0u16 {
+        return -1
+    }
+    let is_v6 = if bind_ip.contains(":") { 1 } else { 0 }
+    let ip_bytes: [u8] = bind_ip
+    TproxyShim.open_udp(ip_bytes, port, is_v6, 1)?
+}
+
+pub fn open_tproxy_reply_socket(orig_dst: TargetAddr) -> i32 needs { TproxyShim } {
+    if !std.os.linux() {
+        return -1
+    }
+    match orig_dst.host {
+        .V4 { addr } => {
+            let b = addr.bits()
+            let ip4: [u8; 4] = [
+                ((b >> 24) & 0xffu32).to_u8(),
+                ((b >> 16) & 0xffu32).to_u8(),
+                ((b >> 8) & 0xffu32).to_u8(),
+                (b & 0xffu32).to_u8(),
+            ]
+            try { TproxyShim.open_reply_udp(ip4, orig_dst.port, 0)? } catch { std.os.Errno { code: _ } => -1 }
+        },
+        .V6 { addr } => {
+            let ip6 = addr.octets()
+            try { TproxyShim.open_reply_udp(ip6, orig_dst.port, 1)? } catch { std.os.Errno { code: _ } => -1 }
+        },
+        .Domain { name: _ } => -1,
+    }
+}
+
+pub fn recv_tproxy_udp(fd: i32, mut payload: [u8], mut meta38: [u8]) -> Option<(u64, TproxyPacketMeta)> needs { TproxyShim } {
+    if !std.os.linux() || fd < 0 {
+        return .None
+    }
+    let n = try { TproxyShim.recv(fd, mut payload, mut meta38)? } catch { std.os.Errno { code: _ } => return .None }
+    if n <= 0i64 {
+        return .None
+    }
+    let .Some(pm) = decode_tproxy_meta38(meta38) else { return .None }
+    .Some((n.to_u64(), move pm))
+}
+
+pub fn set_udp_buf_sizes(fd: i32, bytes: i32) needs { std.os.Libc } {
+    if !std.os.linux() || fd < 0 {
+        return
+    }
+    let opt = std.os.SockOpt { value: bytes }
+    let _ = try {
+        let _ = std.os.Libc.setsockopt(fd, LINUX_SOL_SOCKET, LINUX_SO_RCVBUF, opt, 4u32)?
+        true
+    } catch {
+        std.os.Errno { code: _ } => false,
+    }
+    let _ = try {
+        let _ = std.os.Libc.setsockopt(fd, LINUX_SOL_SOCKET, LINUX_SO_SNDBUF, opt, 4u32)?
+        true
+    } catch {
+        std.os.Errno { code: _ } => false,
+    }
+}
+
+pub fn get_original_dst(fd: i32) -> Option<TargetAddr> needs { std.os.Libc } {
+    if !std.os.linux() || fd < 0 {
+        return .None
+    }
+    let val = std.os.SockValue { bytes: [0u8; 128] }
+    let len = std.os.SockLen { len: 16u32 }
+    let v4_ok = try {
+        let _ = std.os.Libc.getsockopt(fd, LINUX_SOL_IP, LINUX_SO_ORIGINAL_DST, mut val, mut len)?
+        true
+    } catch {
+        std.os.Errno { code: _ } => false,
+    }
+    if v4_ok {
+        if decode_sockaddr_orig_dst(val, len.len) is .Some(t) {
+            return .Some(move t)
+        }
+    }
+    let val6 = std.os.SockValue { bytes: [0u8; 128] }
+    let len6 = std.os.SockLen { len: 28u32 }
+    let v6_ok = try {
+        let _ = std.os.Libc.getsockopt(fd, LINUX_SOL_IPV6, LINUX_IP6T_SO_ORIGINAL_DST, mut val6, mut len6)?
+        true
+    } catch {
+        std.os.Errno { code: _ } => false,
+    }
+    if v6_ok {
+        return decode_sockaddr_orig_dst(val6, len6.len)
+    }
+    .None
+}

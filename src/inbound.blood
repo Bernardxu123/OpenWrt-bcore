@@ -1,0 +1,287 @@
+namespace bcore
+
+pub struct ProxyUser {
+    pub username: str
+    pub password: str
+}
+
+pub enum TargetHost {
+    Domain { name: str }
+    V4 { addr: std.sys.Ipv4Addr }
+    V6 { addr: std.sys.Ipv6Addr }
+}
+
+pub struct TargetAddr {
+    pub host: TargetHost
+    pub port: u16
+}
+
+pub enum HttpProxyParse {
+    NeedMore
+    Connect { target: TargetAddr, consumed: u64, auth_ok: bool, has_auth: bool }
+    Plain { target: TargetAddr, method: str, path: str, consumed: u64, auth_ok: bool, has_auth: bool }
+    BadRequest
+}
+
+pub enum Socks5Parse {
+    NeedMore
+    Reply { bytes: Vec<u8>, target: Option<TargetAddr>, consumed: u64, failed: bool }
+}
+
+priv fn ascii_eq_icase(a: [u8], b: str) -> bool {
+    if a.len != b.len() {
+        return false
+    }
+    for i in 0..a.len {
+        let x = a[i]
+        let y = b.byte(i)
+        let xl = if x >= 65u8 && x <= 90u8 { x + 32u8 } else { x }
+        let yl = if y >= 65u8 && y <= 90u8 { y + 32u8 } else { y }
+        if xl != yl {
+            return false
+        }
+    }
+    true
+}
+
+priv fn trim_ascii_slice(bs: [u8]) -> [u8] {
+    let lo = loop (i: u64 = 0) {
+        if i >= bs.len || (bs[i] != ' ' && bs[i] != '\t' && bs[i] != '\r') {
+            break i
+        }
+        continue(i + 1)
+    }
+    let hi = loop (j: u64 = bs.len) {
+        if j <= lo || (bs[j - 1] != ' ' && bs[j - 1] != '\t' && bs[j - 1] != '\r') {
+            break j
+        }
+        continue(j - 1)
+    }
+    bs[lo..hi]
+}
+
+priv fn check_basic_auth(val: [u8], users: [ProxyUser]) -> bool {
+    if val.len < 6 {
+        return false
+    }
+    if !ascii_eq_icase(val[0..6], "Basic ") {
+        return false
+    }
+    let b64 = trim_ascii_slice(val[6..val.len])
+    let decoded = try {
+        std.enc.base64_decode_vec(b64, std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { at: _ } => return false,
+    }
+    let ds = decoded.view_of()
+    let colon = std.bytes.find_byte(ds, 0u64, ds.len, ':')
+    if colon >= ds.len {
+        return false
+    }
+    let user_s = try { std.text.from_utf8_slice(ds[0..colon])? } catch { std.Malformed { at: _ } => return false }
+    let pass_s = try { std.text.from_utf8_slice(ds[colon + 1..ds.len])? } catch { std.Malformed { at: _ } => return false }
+    for i in 0..users.len {
+        if users[i].username == user_s && users[i].password == pass_s {
+            return true
+        }
+    }
+    false
+}
+
+pub fn parse_host_port(raw: str, default_port: u16) -> Option<TargetAddr> {
+    if raw.is_empty() {
+        return .None
+    }
+    let bs: [u8] = raw
+    if bs[0] == '[' {
+        let rb = std.bytes.find_byte(bs, 1u64, bs.len, ']')
+        if rb >= bs.len {
+            return .None
+        }
+        let ip_s = try { std.text.from_utf8_slice(bs[1..rb])? } catch { std.Malformed { at: _ } => return .None }
+        let ip6 = try { std.sys.Ipv6Addr.parse(ip_s)? } catch { std.Malformed { at: _ } => return .None }
+        let port = if rb + 1 < bs.len {
+            if bs[rb + 1] != ':' {
+                return .None
+            }
+            let ps = try { std.text.from_utf8_slice(bs[rb + 2..bs.len])? } catch { std.Malformed { at: _ } => return .None }
+            let pv = try { std.num.parse_u64(ps)? } catch { std.Malformed { at: _ } => return .None, std.Overflow {} => return .None }
+            if pv == 0u64 || pv > 65535u64 {
+                return .None
+            }
+            pv.to_u16()
+        } else {
+            default_port
+        }
+        return .Some(TargetAddr { host: .V6 { addr: ip6 }, port: port })
+    }
+    let colon = std.bytes.find_byte(bs, 0u64, bs.len, ':')
+    let host_end = if colon < bs.len { colon } else { bs.len }
+    let host_s = try { std.text.from_utf8_slice(bs[0..host_end])? } catch { std.Malformed { at: _ } => return .None }
+    if host_s.is_empty() {
+        return .None
+    }
+    let port = if colon < bs.len {
+        let ps = try { std.text.from_utf8_slice(bs[colon + 1..bs.len])? } catch { std.Malformed { at: _ } => return .None }
+        let pv = try { std.num.parse_u64(ps)? } catch { std.Malformed { at: _ } => return .None, std.Overflow {} => return .None }
+        if pv == 0u64 || pv > 65535u64 {
+            return .None
+        }
+        pv.to_u16()
+    } else {
+        default_port
+    }
+    let target_host: TargetHost = try {
+        .V4 { addr: std.sys.Ipv4Addr.parse(host_s)? }
+    } catch {
+        std.Malformed { at: _ } => .Domain { name: host_s },
+    }
+    .Some(TargetAddr { host: move target_host, port: port })
+}
+
+pub fn parse_http_proxy(buf: [u8], users: [ProxyUser]) -> HttpProxyParse {
+    let hdr_end = std.bytes.find(buf, 0u64, buf.len, "\r\n\r\n")
+    if hdr_end >= buf.len {
+        return if buf.len > 16384u64 { .BadRequest } else { .NeedMore }
+    }
+    let consumed = hdr_end + 4
+    let req_end = std.bytes.find(buf, 0u64, hdr_end, "\r\n")
+    if req_end >= hdr_end {
+        return .BadRequest
+    }
+    let line = buf[0..req_end]
+    let sp1 = std.bytes.find_byte(line, 0u64, line.len, ' ')
+    if sp1 >= line.len {
+        return .BadRequest
+    }
+    let sp2 = std.bytes.find_byte(line, sp1 + 1, line.len, ' ')
+    if sp2 >= line.len {
+        return .BadRequest
+    }
+    let method = try { std.text.from_utf8_slice(line[0..sp1])? } catch { std.Malformed { at: _ } => return .BadRequest }
+    let uri = try { std.text.from_utf8_slice(line[sp1 + 1..sp2])? } catch { std.Malformed { at: _ } => return .BadRequest }
+    let auth_state = loop (pos: u64 = req_end + 2, has_auth: bool = false, auth_ok: bool = false) {
+        if pos >= hdr_end {
+            break (has_auth, auth_ok)
+        }
+        let eol = std.bytes.find(buf, pos, hdr_end, "\r\n")
+        let row = buf[pos..eol]
+        let colon = std.bytes.find_byte(row, 0u64, row.len, ':')
+        if colon < row.len && ascii_eq_icase(trim_ascii_slice(row[0..colon]), "proxy-authorization") {
+            let val = trim_ascii_slice(row[colon + 1..row.len])
+            let ok = check_basic_auth(val, users)
+            continue(eol + 2, true, ok)
+        }
+        continue(eol + 2, has_auth, auth_ok)
+    }
+    let (has_auth, auth_ok) = auth_state
+    let effective_ok = if users.len == 0 { true } else { auth_ok }
+    if method == "CONNECT" {
+        let .Some(target) = parse_host_port(uri, 443u16) else { return .BadRequest }
+        .Connect { target: move target, consumed: consumed, auth_ok: effective_ok, has_auth: has_auth }
+    } else {
+        if uri.starts_with("http://") {
+            let rest = uri[7..uri.len()]
+            let rest_b: [u8] = rest
+            let slash = std.bytes.find_byte(rest_b, 0u64, rest_b.len, '/')
+            let auth_part = try { std.text.from_utf8_slice(rest_b[0..slash])? } catch { std.Malformed { at: _ } => return .BadRequest }
+            let path = if slash < rest_b.len {
+                try { std.text.from_utf8_slice(rest_b[slash..rest_b.len])? } catch { std.Malformed { at: _ } => "/" }
+            } else {
+                "/"
+            }
+            let .Some(target) = parse_host_port(auth_part, 80u16) else { return .BadRequest }
+            .Plain { target: move target, method: move method, path: move path, consumed: consumed, auth_ok: effective_ok, has_auth: has_auth }
+        } else {
+            .BadRequest
+        }
+    }
+}
+
+pub fn socks5_greeting_reply(buf: [u8], need_auth: bool) -> (Option<Vec<u8>>, u64, bool) {
+    if buf.len < 2 {
+        return (.None, 0u64, false)
+    }
+    if buf[0] != 0x05u8 {
+        return (.Some([0x05u8, 0xffu8]), 0u64, true)
+    }
+    let nm = buf[1].to_u64()
+    if buf.len < 2 + nm {
+        return (.None, 0u64, false)
+    }
+    let want: u8 = if need_auth { 0x02u8 } else { 0x00u8 }
+    for i in 0..nm {
+        if buf[2 + i] == want {
+            return (.Some([0x05u8, want]), 2 + nm, false)
+        }
+    }
+    (.Some([0x05u8, 0xffu8]), 2 + nm, true)
+}
+
+pub fn socks5_auth_reply(buf: [u8], users: [ProxyUser]) -> (Option<Vec<u8>>, u64, bool) {
+    if buf.len < 2 {
+        return (.None, 0u64, false)
+    }
+    if buf[0] != 0x01u8 {
+        return (.Some([0x01u8, 0x01u8]), 0u64, true)
+    }
+    let ulen = buf[1].to_u64()
+    if buf.len < 3 + ulen {
+        return (.None, 0u64, false)
+    }
+    let plen = buf[2 + ulen].to_u64()
+    let total = 3 + ulen + plen
+    if buf.len < total {
+        return (.None, 0u64, false)
+    }
+    let user_s = try { std.text.from_utf8_slice(buf[2..2 + ulen])? } catch { std.Malformed { at: _ } => return (.Some([0x01u8, 0x01u8]), total, true) }
+    let pass_s = try { std.text.from_utf8_slice(buf[3 + ulen..total])? } catch { std.Malformed { at: _ } => return (.Some([0x01u8, 0x01u8]), total, true) }
+    for i in 0..users.len {
+        if users[i].username == user_s && users[i].password == pass_s {
+            return (.Some([0x01u8, 0x00u8]), total, false)
+        }
+    }
+    (.Some([0x01u8, 0x01u8]), total, true)
+}
+
+pub fn socks5_parse_connect(buf: [u8]) -> Socks5Parse {
+    if buf.len < 4 {
+        return .NeedMore
+    }
+    if buf[0] != 0x05u8 || buf[1] != 0x01u8 {
+        return .Reply { bytes: [0x05u8, 0x07u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8], target: .None, consumed: 0u64, failed: true }
+    }
+    let atyp = buf[3]
+    if atyp == 0x01u8 {
+        if buf.len < 10 {
+            return .NeedMore
+        }
+        let ip = std.sys.Ipv4Addr.from_octets([buf[4], buf[5], buf[6], buf[7]])
+        let port = std.bytes.load_u16_be(buf, 8)
+        .Reply { bytes: [], target: .Some(TargetAddr { host: .V4 { addr: ip }, port: port }), consumed: 10u64, failed: false }
+    } else if atyp == 0x03u8 {
+        if buf.len < 5 {
+            return .NeedMore
+        }
+        let dlen = buf[4].to_u64()
+        let total = 7 + dlen
+        if buf.len < total {
+            return .NeedMore
+        }
+        let dname = try { std.text.from_utf8_slice(buf[5..5 + dlen])? } catch { std.Malformed { at: _ } => return .Reply { bytes: [0x05u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8], target: .None, consumed: total, failed: true } }
+        let port = std.bytes.load_u16_be(buf, 5 + dlen)
+        .Reply { bytes: [], target: .Some(TargetAddr { host: .Domain { name: move dname }, port: port }), consumed: total, failed: false }
+    } else if atyp == 0x04u8 {
+        if buf.len < 22 {
+            return .NeedMore
+        }
+        let ip = std.sys.Ipv6Addr.from_octets([
+            buf[4], buf[5], buf[6], buf[7], buf[8], buf[9], buf[10], buf[11],
+            buf[12], buf[13], buf[14], buf[15], buf[16], buf[17], buf[18], buf[19],
+        ])
+        let port = std.bytes.load_u16_be(buf, 20)
+        .Reply { bytes: [], target: .Some(TargetAddr { host: .V6 { addr: ip }, port: port }), consumed: 22u64, failed: false }
+    } else {
+        .Reply { bytes: [0x05u8, 0x08u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8], target: .None, consumed: 0u64, failed: true }
+    }
+}

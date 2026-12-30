@@ -1,0 +1,521 @@
+namespace bcore
+
+pub struct CliArgs {
+    pub work_dir: str
+    pub config_file: str
+    pub ca_file: str
+    pub test_only: bool
+    pub show_version: bool
+    pub probe_tls: str
+    pub probe_path: str
+    pub probe_fp: str
+    pub probe_skip_verify: bool
+}
+
+pub fn parse_cli_args(args: [str]) -> CliArgs {
+    let out = CliArgs {
+        work_dir: ".",
+        config_file: "",
+        ca_file: "",
+        test_only: false,
+        show_version: false,
+        probe_tls: "",
+        probe_path: "/",
+        probe_fp: "chrome",
+        probe_skip_verify: false,
+    }
+    loop (i: u64 = 0) {
+        if i >= args.len {
+            break
+        }
+        let a = args[i]
+        if a == "-v" || a == "--version" {
+            out.show_version = true
+            continue(i + 1)
+        } else if a == "-t" {
+            out.test_only = true
+            continue(i + 1)
+        } else if a == "-d" && i + 1 < args.len {
+            out.work_dir = args[i + 1].clone()
+            continue(i + 2)
+        } else if a == "-f" && i + 1 < args.len {
+            out.config_file = args[i + 1].clone()
+            continue(i + 2)
+        } else if a == "--ca-file" && i + 1 < args.len {
+            out.ca_file = args[i + 1].clone()
+            continue(i + 2)
+        } else if a == "--probe-tls" && i + 1 < args.len {
+            out.probe_tls = args[i + 1].clone()
+            continue(i + 2)
+        } else if a == "--path" && i + 1 < args.len {
+            out.probe_path = args[i + 1].clone()
+            continue(i + 2)
+        } else if a == "--fp" && i + 1 < args.len {
+            out.probe_fp = args[i + 1].clone()
+            continue(i + 2)
+        } else if a == "--skip-verify" {
+            out.probe_skip_verify = true
+            continue(i + 1)
+        }
+        continue(i + 1)
+    }
+    out
+}
+
+priv fn open_tcp_listener(addr_str: str) -> i32 needs { std.os.Libc, std.sys.Net } fails { std.sys.IoError } {
+    let norm = normalize_listen_addr(addr_str)
+    let addr = try { std.sys.SocketAddr.parse(norm)? } catch { std.Malformed { at: _ } => fail std.sys.io(std.sys.IoKind.Invalid, "addr") }
+    let fd = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        },
+    }
+    let raw = std.os.into_raw(move fd)
+    if addr.is_v6() {
+        set_ipv6_v6only_off(raw)
+    }
+    raw
+}
+
+priv fn open_udp_listener(addr_str: str) -> i32 needs { std.os.Libc, std.sys.Net } fails { std.sys.IoError } {
+    let norm = normalize_listen_addr(addr_str)
+    let addr = try { std.sys.SocketAddr.parse(norm)? } catch { std.Malformed { at: _ } => fail std.sys.io(std.sys.IoKind.Invalid, "addr") }
+    let fam: std.sys.IpFamily = if addr.is_v6() { .V6 } else { .V4 }
+    let fd = std.sys.Net.socket(fam, .Datagram)?
+    let raw = std.os.into_raw(move fd)
+    if addr.is_v6() {
+        set_ipv6_v6only_off(raw)
+    }
+    let fd2 = std.os.from_raw(raw)
+    try {
+        std.sys.Net.bind(fd2, addr)?
+        std.sys.Net.set_nonblocking(fd2, true)?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move fd2)
+            fail err
+        },
+    }
+    std.os.into_raw(move fd2)
+}
+
+priv fn load_rule_sets(cfg: CoreConfig, work_dir: str) -> Map<str, RuleSetData> needs { std.sys.Fs, std.sys.Stdio } {
+    let sets: Map<str, RuleSetData> = Map.new()
+    for i in 0..cfg.rule_providers.len() {
+        let rp = cfg.rule_providers[i]
+        if rp.kind == "inline" && rp.behavior == "domain" {
+            let ds = InlineDomainSet.new()
+            for j in 0..rp.inline_payload.len() {
+                ds.add_entry(rp.inline_payload[j])
+            }
+            sets.insert(rp.name.clone(), .InlineDomain { set: move ds })
+        } else if rp.format == "mrs" && !rp.path.is_empty() {
+            let full = if rp.path.starts_with("/") || rp.path.contains(":") {
+                rp.path.clone()
+            } else {
+                std.path.join(work_dir, rp.path)
+            }
+            let raw_opt: Option<Vec<u8>> = try {
+                Option.Some(std.sys.Fs.read(full)?)
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => {
+                    std.sys.Stdio.eprintln("bcore: warning: mrs file missing/unreadable for ${rp.name}: $full")
+                    Option.None
+                },
+            }
+            if raw_opt is .Some(raw) {
+                let mrs_opt: Option<MrsSet> = try {
+                    Option.Some(parse_mrs(raw.view_of())?)
+                } catch {
+                    MrsError.BadMagic {} => {
+                        std.sys.Stdio.eprintln("bcore: warning: mrs bad magic for ${rp.name}: $full")
+                        Option.None
+                    },
+                    MrsError.UnsupportedBehavior {} => {
+                        std.sys.Stdio.eprintln("bcore: warning: mrs unsupported behavior for ${rp.name}: $full")
+                        Option.None
+                    },
+                    MrsError.UnsupportedVersion {} => {
+                        std.sys.Stdio.eprintln("bcore: warning: mrs unsupported version for ${rp.name}: $full")
+                        Option.None
+                    },
+                    MrsError.Truncated {} => {
+                        std.sys.Stdio.eprintln("bcore: warning: mrs truncated for ${rp.name}: $full")
+                        Option.None
+                    },
+                    MrsError.DecompressFailed { msg } => {
+                        std.sys.Stdio.eprintln("bcore: warning: mrs decompress failed for ${rp.name}: $msg")
+                        Option.None
+                    },
+                    MrsError.CorruptTrie {} => {
+                        std.sys.Stdio.eprintln("bcore: warning: mrs corrupt trie for ${rp.name}: $full")
+                        Option.None
+                    },
+                    MrsError.InvalidRange {} => {
+                        std.sys.Stdio.eprintln("bcore: warning: mrs invalid range for ${rp.name}: $full")
+                        Option.None
+                    },
+                }
+                if mrs_opt is .Some(ms) {
+                    sets.insert(rp.name.clone(), .Mrs { set: move ms })
+                }
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("bcore: loaded ${sets.len()} rule-sets")
+    sets
+}
+
+priv fn build_proxy_map(proxies: [ProxyNodeConfig]) -> Map<str, ProxyNodeConfig> {
+    let m: Map<str, ProxyNodeConfig> = Map.new()
+    for i in 0..proxies.len {
+        m.insert(proxies[i].name.clone(), proxies[i].clone())
+    }
+    m
+}
+
+priv fn open_optional_tcp(addr: str) -> i32 needs { std.os.Libc, std.sys.Net, std.sys.Stdio } {
+    if addr.is_empty() {
+        return -1
+    }
+    let norm = normalize_listen_addr(addr)
+    let first = try {
+        open_tcp_listener(norm)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => -1,
+    }
+    if first >= 0 {
+        return first
+    }
+    if norm.starts_with("[::]:") {
+        let port = norm[5..norm.len()].clone()
+        let fb = "0.0.0.0:$port"
+        std.sys.Stdio.eprintln("bcore: ipv6 tcp bind failed for $norm, falling back to $fb")
+        return try {
+            open_tcp_listener(fb)?
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => {
+                std.sys.Stdio.eprintln("bcore: failed to bind tcp $fb")
+                -1
+            },
+        }
+    }
+    std.sys.Stdio.eprintln("bcore: failed to bind tcp $norm")
+    -1
+}
+
+priv fn open_optional_udp(addr: str) -> i32 needs { std.os.Libc, std.sys.Net, std.sys.Stdio } {
+    if addr.is_empty() {
+        return -1
+    }
+    let norm = normalize_listen_addr(addr)
+    let first = try {
+        open_udp_listener(norm)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => -1,
+    }
+    if first >= 0 {
+        return first
+    }
+    if norm.starts_with("[::]:") {
+        let port = norm[5..norm.len()].clone()
+        let fb = "0.0.0.0:$port"
+        std.sys.Stdio.eprintln("bcore: ipv6 udp bind failed for $norm, falling back to $fb")
+        return try {
+            open_udp_listener(fb)?
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => {
+                std.sys.Stdio.eprintln("bcore: failed to bind udp $fb")
+                -1
+            },
+        }
+    }
+    std.sys.Stdio.eprintln("bcore: failed to bind udp $norm")
+    -1
+}
+
+priv fn open_optional_tproxy_udp(port: u16) -> i32 needs { TproxyShim, std.sys.Stdio } {
+    if port == 0u16 || !std.os.linux() {
+        return -1
+    }
+    let v6_fd = try {
+        open_tproxy_udp_listener("::", port)?
+    } catch {
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("bcore: tproxy udp [::]:$port failed errno=$code, trying 0.0.0.0:$port")
+            -1
+        },
+    }
+    if v6_fd >= 0 {
+        std.sys.Stdio.eprintln("bcore: tproxy udp listening on [::]:$port (dual-stack)")
+        return v6_fd
+    }
+    let v4_fd = try {
+        open_tproxy_udp_listener("0.0.0.0", port)?
+    } catch {
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("bcore: tproxy udp 0.0.0.0:$port failed errno=$code")
+            -1
+        },
+    }
+    if v4_fd >= 0 {
+        std.sys.Stdio.eprintln("bcore: tproxy udp listening on 0.0.0.0:$port")
+    }
+    v4_fd
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let cli = parse_cli_args(std.os.args().view_of())
+        if cli.show_version {
+            std.sys.Stdio.write_out("Mihomo Meta bcore-0.1.0-pure-blood\n") ?? ()
+            return 0u8
+        }
+        if !cli.probe_tls.is_empty() {
+            let .Some(target) = parse_host_port(cli.probe_tls, 443u16) else {
+                std.sys.Stdio.eprintln("bcore: invalid --probe-tls host[:port]")
+                return 1u8
+            }
+            let host = match target.host {
+                .Domain { name } => name,
+                .V4 { addr } => addr.text(),
+                .V6 { addr } => addr.text(),
+            }
+            let resp_res: Result<str, Tls13Error> = try {
+                .Ok(tls13_probe_https(host, target.port, cli.probe_path, parse_fp(cli.probe_fp), cli.ca_file, cli.probe_skip_verify)?)
+            } catch {
+                err => .Err(err),
+            }
+            match resp_res {
+                .Ok(body) => {
+                    let end = if body.len() > 512u64 { 512u64 } else { body.len() }
+                    let floor = body.floor_char_boundary(end)
+                    std.sys.Stdio.write_out(body[0..floor]) ?? ()
+                    std.sys.Stdio.write_out("\n") ?? ()
+                    return 0u8
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("bcore: tls probe failed: ${tls13_error_msg(e)}")
+                    return 1u8
+                },
+            }
+        }
+        let cfg_path = if !cli.config_file.is_empty() {
+            cli.config_file.clone()
+        } else {
+            std.path.join(cli.work_dir, "config.yaml")
+        }
+        let text = try {
+            std.sys.Fs.read_text(cfg_path)?
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => {
+                std.sys.Stdio.eprintln("bcore: failed to read $cfg_path")
+                return 1u8
+            },
+            std.Malformed { at: _ } => {
+                std.sys.Stdio.eprintln("bcore: invalid utf8 in $cfg_path")
+                return 1u8
+            },
+        }
+        let cfg = try {
+            parse_config_yaml(text)?
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("bcore: yaml parse failed: ${err.msg} (line ${err.line})")
+                return 1u8
+            },
+        }
+        load_proxy_providers(mut cfg, cli.work_dir)
+        let report = validate_config(cfg)
+        if !report.ok {
+            for i in 0..report.errors.len() {
+                std.sys.Stdio.eprintln("bcore: config error: ${report.errors[i]}")
+            }
+            return 1u8
+        }
+        if cli.test_only {
+            std.sys.Stdio.write_out("bcore: configuration file $cfg_path test is successful (groups=${cfg.groups.len()} rules=${cfg.rules.len()} proxies=${cfg.proxies.len()})\n") ?? ()
+            return 0u8
+        }
+        let sets = load_rule_sets(cfg, cli.work_dir)
+        let bind_host = if !cfg.bind_address.is_empty() && cfg.bind_address != "*" {
+            cfg.bind_address.clone()
+        } else if cfg.allow_lan {
+            "[::]"
+        } else {
+            "127.0.0.1"
+        }
+        let ui_dir = if cfg.external_ui.is_empty() {
+            ""
+        } else if cfg.external_ui.starts_with("/") || cfg.external_ui.contains(":") {
+            cfg.external_ui.clone()
+        } else {
+            std.path.join(cli.work_dir, cfg.external_ui)
+        }
+        if !ui_dir.is_empty() {
+            let ui_ok = std.sys.Fs.exists(ui_dir) catch { std.sys.IoError { .. } => false }
+            if ui_ok {
+                std.sys.Stdio.eprintln("bcore: external-ui serving $ui_dir")
+            } else {
+                std.sys.Stdio.eprintln("bcore: warning: external-ui dir missing: $ui_dir")
+            }
+        }
+        let mixed_addr = if cfg.mixed_port > 0u16 { "${bind_host}:${cfg.mixed_port}" } else { "" }
+        let redir_addr = if cfg.redir_port > 0u16 && std.os.linux() { "${bind_host}:${cfg.redir_port}" } else { "" }
+        let api_fd = -1
+        let mixed_fd = -1
+        let dns_udp_fd = -1
+        let dns_tcp_fd = -1
+        let redir_fd = -1
+        let tproxy_fd = -1
+        let extra_listeners: Map<u64, (i32, ListenerConfig)> = Map.new()
+        provide { std.os.Libc } {
+            provide { TproxyShim } {
+                api_fd = open_optional_tcp(cfg.external_controller)
+                mixed_fd = open_optional_tcp(mixed_addr)
+                dns_udp_fd = if cfg.dns.enable { open_optional_udp(cfg.dns.listen) } else { -1 }
+                dns_tcp_fd = if cfg.dns.enable { open_optional_tcp(cfg.dns.listen) } else { -1 }
+                redir_fd = open_optional_tcp(redir_addr)
+                tproxy_fd = open_optional_tproxy_udp(cfg.tproxy_port)
+                for i in 0..cfg.listeners.len() {
+                    let lc = cfg.listeners[i]
+                    if lc.kind == "mixed" && lc.port > 0u16 {
+                        let lfd = open_optional_tcp("${lc.listen}:${lc.port}")
+                        if lfd >= 0 {
+                            extra_listeners.insert(EXTRA_LISTENER_BASE + i, (lfd, lc.clone()))
+                        }
+                    }
+                }
+            }
+        }
+        let prov_summaries: Vec<ProviderSummary> = []
+        for i in 0..cfg.proxy_providers.len() {
+            let pp = cfg.proxy_providers[i]
+            prov_summaries.push(ProviderSummary {
+                name: pp.name.clone(),
+                kind: if pp.kind.is_empty() { "File" } else { pp.kind.clone() },
+                proxies: pp.loaded_nodes.clone(),
+            })
+        }
+        let proxy_leaves: Vec<ProxyLeafInfo> = []
+        for i in 0..cfg.proxies.len() {
+            proxy_leaves.push(ProxyLeafInfo { name: cfg.proxies[i].name.clone(), kind: cfg.proxies[i].kind.clone() })
+        }
+        let rule_prov_summaries: Vec<RuleProvSummary> = []
+        for i in 0..cfg.rule_providers.len() {
+            let rp = cfg.rule_providers[i]
+            rule_prov_summaries.push(RuleProvSummary {
+                name: rp.name.clone(),
+                behavior: rp.behavior.clone(),
+                format: rp.format.clone(),
+            })
+        }
+        let rules_copy = cfg.rules.clone()
+        let proxy_map = build_proxy_map(cfg.proxies.view_of())
+        let fake_pool = FakeIpPool.new(0xc6120000u32, 16u8, cfg.dns.fake_ip_ttl)
+        let dns_cache = try {
+            DnsCache.new(if cfg.dns.cache_max_size > 0u64 { cfg.dns.cache_max_size } else { 8192u64 })?
+        } catch {
+            cache.Error.InvalidConfig {} => {
+                std.sys.Stdio.eprintln("bcore: invalid dns cache size")
+                return 1u8
+            },
+        }
+        let dns_policy = DnsPolicy {
+            fake_ip_mode: std.text.ascii_lower_str(cfg.dns.enhanced_mode) == "fake-ip",
+            ipv6_enabled: cfg.dns.ipv6 && cfg.ipv6,
+            hosts: cfg.hosts,
+            filter_rules: cfg.dns.fake_ip_filter_rules,
+            ns_policies: cfg.dns.ns_policies,
+            default_servers: cfg.dns.nameservers,
+        }
+        let api_state = ApiState {
+            secret: cfg.secret.clone(),
+            cors_origins: cfg.cors_origins,
+            mode: cfg.mode,
+            allow_lan: cfg.allow_lan,
+            bind_address: cfg.bind_address,
+            ipv6: cfg.ipv6,
+            unified_delay: cfg.unified_delay,
+            log_level: cfg.log_level,
+            mixed_port: cfg.mixed_port,
+            redir_port: cfg.redir_port,
+            tproxy_port: cfg.tproxy_port,
+            groups: cfg.groups,
+            proxy_leaves: move proxy_leaves,
+            health: Map.new(),
+            rules: cfg.rules,
+            providers: move prov_summaries,
+            rule_providers: move rule_prov_summaries,
+            active_conns: 0u64,
+            total_conns: 0u64,
+            total_up: 0u64,
+            total_down: 0u64,
+            conn_list: [],
+            kill_ids: [],
+            kill_all: false,
+            probe_requests: [],
+        }
+        let cached_roots: Option<tls.TrustStore> = try {
+            .Some(load_trust_store(cli.ca_file)?)
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("bcore: initial trust store load warning: ${tls13_error_msg(err)}")
+                .None
+            },
+        }
+        let rng = FastCsprng.new()
+        rng.reseed() catch {
+            std.os.Errno { code } => std.sys.Stdio.eprintln("bcore: rng seed warning errno=$code"),
+        }
+        let engine = RuleEngine.new()
+        engine.rules = move rules_copy
+        engine.rule_sets = move sets
+        let st = EventLoopState {
+            api: move api_state,
+            engine: move engine,
+            fake_ip: move fake_pool,
+            dns_cache: move dns_cache,
+            dns_policy: move dns_policy,
+            proxies: move proxy_map,
+            ca_file: cli.ca_file.clone(),
+            default_roots: move cached_roots,
+            routing_mark: cfg.routing_mark,
+            rng: move rng,
+            scratch_rx: std.bytes.Bytes.with_capacity(RELAY_BUF_CAP),
+            scratch_tmp: std.bytes.Bytes.with_capacity(RELAY_BUF_CAP),
+            scratch_dgram: std.bytes.Bytes.with_capacity(RELAY_BUF_CAP),
+            next_conn_id: 1u64,
+            last_sweep_ns: 0u64,
+            conns: Map.new(),
+            default_users: [],
+            extra_listeners: move extra_listeners,
+            udp_sessions: Map.new(),
+            tproxy_warned: false,
+            ui_dir: move ui_dir,
+            last_ws_tick_ns: 0u64,
+            prev_total_up: 0u64,
+            prev_total_down: 0u64,
+            next_probe_id: 1u64,
+            next_bg_probe_ns: 0u64,
+            last_now_ns: 0u64,
+            unified_delay: cfg.unified_delay,
+            probe_queue: [],
+            active_probes: Map.new(),
+            probe_waiters: [],
+            saved_probe_oks: [],
+        }
+        let err = provide { std.os.Libc } {
+            provide { TproxyShim } {
+                run_event_loop(mut st, api_fd, mixed_fd, dns_udp_fd, dns_tcp_fd, redir_fd, tproxy_fd)
+            }
+        }
+        st.rng.wipe()
+        std.sys.Stdio.eprintln("bcore: stopped: ${std.text.show(err)}")
+        1u8
+    }
+}

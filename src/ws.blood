@@ -1,0 +1,195 @@
+namespace bcore
+
+pub const WS_OPCODE_CONT: u8 = 0x0u8
+pub const WS_OPCODE_TEXT: u8 = 0x1u8
+pub const WS_OPCODE_BINARY: u8 = 0x2u8
+pub const WS_OPCODE_CLOSE: u8 = 0x8u8
+pub const WS_OPCODE_PING: u8 = 0x9u8
+pub const WS_OPCODE_PONG: u8 = 0xau8
+
+@derive(Copy, Eq)
+pub enum WsError {
+    Truncated
+    BadHandshake
+    BadAccept
+    FrameTooLarge
+    ProtocolViolation
+}
+
+pub struct WsFrame {
+    pub fin: bool
+    pub opcode: u8
+    pub payload_off: u64
+    pub payload_len: u64
+    pub masked: bool
+    pub mask_key: [u8; 4]
+    pub consumed: u64
+}
+
+pub fn ws_compute_accept(sec_ws_key: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(sec_ws_key.len() + 36)
+    buf.push_str(sec_ws_key)
+    buf.push_str("258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    let digest = std.crypto.sha1(buf.view_of())
+    std.enc.base64_str(digest, std.enc.Base64.Standard)
+}
+
+pub fn build_ws_upgrade(host: str, path: str, sec_ws_key: str, early_data: [u8], early_data_header: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256 + early_data.len)
+    out.push_str("GET ")
+    if path.is_empty() {
+        out.push_byte('/')
+    } else {
+        out.push_str(path)
+    }
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    out.push_str(host)
+    out.push_str("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ")
+    out.push_str(sec_ws_key)
+    out.push_str("\r\nSec-WebSocket-Version: 13\r\n")
+    if early_data.len > 0u64 {
+        let hdr = if early_data_header.is_empty() { "Sec-WebSocket-Protocol" } else { early_data_header }
+        let enc = std.enc.base64_str(early_data, std.enc.Base64.UrlNoPad)
+        out.push_str(hdr)
+        out.push_str(": ")
+        out.push_str(enc)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    out.into_vec()
+}
+
+pub fn parse_ws_upgrade_response(buf: [u8], expected_key: str) -> u64 fails { WsError } {
+    let hdr_end = std.bytes.find(buf, 0u64, buf.len, "\r\n\r\n")
+    if hdr_end >= buf.len {
+        fail .Truncated
+    }
+    let eol0 = std.bytes.find(buf, 0u64, hdr_end, "\r\n")
+    let status_line = try { std.text.from_utf8_slice(buf[0..eol0])? } catch { std.Malformed { at: _ } => fail .BadHandshake }
+    if !status_line.contains(" 101 ") && !status_line.ends_with(" 101") {
+        fail .BadHandshake
+    }
+    let expected = ws_compute_accept(expected_key)
+    let matched = loop (pos: u64 = eol0 + 2) {
+        if pos >= hdr_end {
+            break false
+        }
+        let eol = std.bytes.find(buf, pos, hdr_end, "\r\n")
+        let row = buf[pos..eol]
+        let colon = std.bytes.find_byte(row, 0u64, row.len, ':')
+        if colon < row.len {
+            let k = try { std.text.ascii_lower_str(std.text.from_utf8_slice(row[0..colon])?.trim()) } catch { std.Malformed { at: _ } => fail .BadHandshake }
+            if k == "sec-websocket-accept" {
+                let v = try { std.text.from_utf8_slice(row[colon + 1..row.len])?.trim() } catch { std.Malformed { at: _ } => fail .BadHandshake }
+                if v == expected {
+                    break true
+                }
+                fail .BadAccept
+            }
+        }
+        continue(eol + 2)
+    }
+    if !matched {
+        fail .BadAccept
+    }
+    hdr_end + 4
+}
+
+priv fn xor_mask_into(mask_key: [u8; 4], src: [u8], mut out: std.bytes.Bytes) {
+    let m32 = std.bytes.load_u32_le(mask_key, 0u64).to_u64()
+    let m64 = m32 | (m32 << 32)
+    let n = src.len
+    let chunks = n / 8u64
+    for c in 0..chunks {
+        let off = c * 8u64
+        out.push_u64_le(std.bytes.load_u64_le(src, off) ^ m64)
+    }
+    let rem_start = chunks * 8u64
+    for i in rem_start..n {
+        out.push_byte(src[i] ^ mask_key[i & 3u64])
+    }
+}
+
+pub fn encode_ws_client_frame(opcode: u8, fin: bool, mask_key: [u8; 4], payload: [u8], mut out: std.bytes.Bytes) {
+    let b0 = if fin { 0x80u8 | (opcode & 0x0fu8) } else { opcode & 0x0fu8 }
+    out.push_byte(b0)
+    let plen = payload.len
+    if plen <= 125u64 {
+        out.push_byte(0x80u8 | plen.to_u8())
+    } else if plen <= 65535u64 {
+        out.push_byte(0x80u8 | 126u8)
+        out.push_u16_be(plen.to_u16())
+    } else {
+        out.push_byte(0x80u8 | 127u8)
+        out.push_u64_be(plen)
+    }
+    out.push_bytes(mask_key)
+    xor_mask_into(mask_key, payload, mut out)
+}
+
+pub fn decode_ws_frame(buf: [u8], max_payload: u64) -> WsFrame fails { WsError } {
+    if buf.len < 2u64 {
+        fail .Truncated
+    }
+    let b0 = buf[0]
+    let b1 = buf[1]
+    let fin = (b0 & 0x80u8) != 0u8
+    let opcode = b0 & 0x0fu8
+    let masked = (b1 & 0x80u8) != 0u8
+    let lp = (b1 & 0x7fu8).to_u64()
+    let (plen, off0) = if lp <= 125u64 {
+        (lp, 2u64)
+    } else if lp == 126u64 {
+        if buf.len < 4u64 {
+            fail .Truncated
+        }
+        (std.bytes.load_u16_be(buf, 2).to_u64(), 4u64)
+    } else {
+        if buf.len < 10u64 {
+            fail .Truncated
+        }
+        let v = std.bytes.load_u64_be(buf, 2)
+        if (v & 0x8000_0000_0000_0000u64) != 0u64 {
+            fail .ProtocolViolation
+        }
+        (v, 10u64)
+    }
+    if plen > max_payload {
+        fail .FrameTooLarge
+    }
+    let mk: [u8; 4] = [0u8; 4]
+    let off = if masked {
+        if buf.len < off0 + 4u64 {
+            fail .Truncated
+        }
+        mk[0] = buf[off0]
+        mk[1] = buf[off0 + 1]
+        mk[2] = buf[off0 + 2]
+        mk[3] = buf[off0 + 3]
+        off0 + 4u64
+    } else {
+        off0
+    }
+    if plen > buf.len - off {
+        fail .Truncated
+    }
+    WsFrame {
+        fin: fin,
+        opcode: opcode,
+        payload_off: off,
+        payload_len: plen,
+        masked: masked,
+        mask_key: mk,
+        consumed: off + plen,
+    }
+}
+
+pub fn unmask_ws_payload(buf: [u8], frame: WsFrame, mut out: std.bytes.Bytes) {
+    let base = frame.payload_off
+    let slice = buf[base..base + frame.payload_len]
+    if !frame.masked {
+        out.push_bytes(slice)
+    } else {
+        xor_mask_into(frame.mask_key, slice, mut out)
+    }
+}

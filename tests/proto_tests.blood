@@ -1,0 +1,158 @@
+namespace bcore
+
+test "rfc5869 hkdf-sha256 test case 1" {
+    let ikm: [u8; 22] = [0x0bu8; 22]
+    let salt: [u8; 13] = [0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8, 0x09u8, 0x0au8, 0x0bu8, 0x0cu8]
+    let info: [u8; 10] = [0xf0u8, 0xf1u8, 0xf2u8, 0xf3u8, 0xf4u8, 0xf5u8, 0xf6u8, 0xf7u8, 0xf8u8, 0xf9u8]
+    let prk = std.crypto.hkdf_sha256_extract(salt, ikm)
+    assert std.enc.hex_str(prk) == "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
+    let okm: [u8; 42] = [0u8; 42]
+    std.crypto.hkdf_sha256_expand_into(prk, info, mut okm)?
+    assert std.enc.hex_str(okm) == "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+}
+
+test "rfc7748 x25519 test vector" {
+    let alice_priv = std.enc.hex_decode_vec("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")?
+    let bob_pub = std.enc.hex_decode_vec("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")?
+    let a: [u8; 32] = [0u8; 32]
+    let b: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        a[i] = alice_priv[i]
+        b[i] = bob_pub[i]
+    }
+    let shared = std.crypto.x25519_shared(a, b)?
+    assert std.enc.hex_str(shared) == "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+}
+
+test "fips197 aes128 block and ieee crc32 vectors" {
+    let k_vec = std.enc.hex_decode_vec("2b7e151628aed2a6abf7158809cf4f3c")?
+    let p_vec = std.enc.hex_decode_vec("3243f6a8885a308d313198a2e0370734")?
+    let k: [u8; 16] = [0u8; 16]
+    let p: [u8; 16] = [0u8; 16]
+    for i in 0..16 {
+        k[i] = k_vec[i]
+        p[i] = p_vec[i]
+    }
+    let ct = aes128_encrypt_block(k, p)
+    assert std.enc.hex_str(ct) == "3925841d02dc09fbdc118597196a0b32"
+    let cstr = std.bytes.of_str("123456789")
+    assert crc32_ieee(cstr.view_of()) == 0xcbf43926u32
+}
+
+test "rfc6455 websocket accept, early-data, and frame roundtrip" {
+    assert ws_compute_accept("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    let ed = std.bytes.of_str("hello-early")
+    let req = build_ws_upgrade("example.com", "/", "dGhlIHNhbXBsZSBub25jZQ==", ed.view_of(), "Sec-WebSocket-Protocol")
+    let req_s = std.text.from_utf8_slice(req.view_of())?
+    assert req_s.contains("Sec-WebSocket-Protocol: ")
+    let resp = std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
+    assert parse_ws_upgrade_response(resp.view_of(), "dGhlIHNhbXBsZSBub25jZQ==")? == resp.len()
+    let wire = std.bytes.Bytes.with_capacity(64)
+    let payload = std.bytes.of_str("hello-ws")
+    encode_ws_client_frame(WS_OPCODE_BINARY, true, [0x37u8, 0xfau8, 0x21u8, 0x3du8], payload.view_of(), mut wire)
+    let frame = decode_ws_frame(wire.view_of(), 65536u64)?
+    assert frame.fin && frame.opcode == WS_OPCODE_BINARY && frame.masked && frame.payload_len == 8u64
+    let plain = std.bytes.Bytes.with_capacity(16)
+    unmask_ws_payload(wire.view_of(), frame, mut plain)
+    assert plain.to_str()? == "hello-ws"
+}
+
+test "vless request, vision framing, and anytls framing roundtrip" {
+    let uuid = parse_uuid("00010203-0405-0607-0809-0a0b0c0d0e0f")?
+    let addons = std.bytes.Bytes.with_capacity(32)
+    encode_vision_addons(mut addons)
+    let out = std.bytes.Bytes.with_capacity(64)
+    let target = TargetAddr { host: .Domain { name: "example.com" }, port: 443u16 }
+    encode_vless_request(uuid, VLESS_CMD_TCP, addons.view_of(), target, mut out)?
+    assert out.byte(0) == 0u8
+    let (rver, rlen) = decode_vless_response([0u8, 0u8])?
+    assert rver == 0u8 && rlen == 2u64
+
+    let vbuf = std.bytes.Bytes.with_capacity(64)
+    let body = std.bytes.of_str("tls-record")
+    encode_vision_chunk(uuid, true, VISION_CMD_CONTINUE, body.view_of(), [0u8, 0u8, 0u8], mut vbuf)?
+    let vc = decode_vision_chunk(vbuf.view_of(), .Some(uuid))?
+    assert vc.cmd == VISION_CMD_CONTINUE && vc.payload_len == 10u64
+
+    let abuf = std.bytes.Bytes.with_capacity(64)
+    encode_anytls_frame(ANYTLS_CMD_PSH, 42u32, body.view_of(), mut abuf)?
+    let af = decode_anytls_frame(abuf.view_of())?
+    assert af.cmd == ANYTLS_CMD_PSH && af.stream_id == 42u32 && af.data_len == 10u64
+}
+
+test "tls fingerprint chrome/ios/safari clienthello and reality session id" {
+    let cr: [u8; 32] = [0x11u8; 32]
+    let sid: [u8; 32] = [0x22u8; 32]
+    let ks: [u8; 32] = [0x33u8; 32]
+    let ch_chrome = build_client_hello(.Chrome, "example.com", ["h2", "http/1.1"], cr, sid, ks)
+    let ch_ios = build_client_hello(.Ios, "example.com", ["http/1.1"], cr, sid, ks)
+    assert ch_chrome[0] == 0x16u8 && ch_chrome[5] == 0x01u8
+    assert ch_ios[0] == 0x16u8 && ch_chrome.len() > ch_ios.len()
+
+    let eph_priv: [u8; 32] = [0x44u8; 32]
+    let srv_priv: [u8; 32] = [0x55u8; 32]
+    let srv_pub = std.crypto.x25519_public(srv_priv)
+    let key = reality_derive_auth_key(eph_priv, srv_pub, cr[0..20])?
+    let nonce: [u8; 12] = [0x66u8; 12]
+    let r_sid = reality_seal_session_id(key, nonce, ch_chrome.view_of(), 1u8, 8u8, 24u8, 1700000000u32, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8])?
+    assert r_sid.len == 32
+    let open_buf = std.bytes.Bytes.with_capacity(32)
+    std.crypto.aes_gcm_open(key, nonce, ch_chrome.view_of(), r_sid, mut open_buf)?
+    assert open_buf.len() == 16 && open_buf.byte(0) == 1u8 && open_buf.byte(1) == 8u8 && open_buf.byte(2) == 24u8
+}
+
+test "vmess aead nested kdf matches reference vectors and seals header" {
+    let ck: [u8; 16] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8]
+    let k_auth = vmess_kdf16(ck, ["AES Auth ID Encryption"])
+    assert std.enc.hex_str(k_auth) == "9fa4289c41650861a45b34aeab3879fe"
+    let p: Vec<Vec<u8>> = [std.bytes.of_str("VMess Header AEAD Key_Length"), [0x01u8, 0x02u8], [0x03u8, 0x04u8]]
+    let k_len = vmess_kdf16_bytes(ck, p.view_of())
+    assert std.enc.hex_str(k_len) == "cb118f85955293012479c7310dc3d68d"
+    let hdr = vmess_seal_aead_header(ck, [0x01u8, 0x02u8, 0x03u8, 0x04u8], 1700000000u64, 0x12345678u32, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8])?
+    assert hdr.len() == 16u64 + 18u64 + 8u64 + 20u64
+}
+
+test "rfc9000 varint, hy2 udp message, and salamander obfs roundtrip" {
+    let vb = std.bytes.Bytes.with_capacity(32)
+    quic_encode_varint(37u64, mut vb)?
+    quic_encode_varint(15293u64, mut vb)?
+    quic_encode_varint(494878333u64, mut vb)?
+    let vv = vb.view_of()
+    let (v1, l1) = quic_decode_varint(vv, 0u64)?
+    let (v2, l2) = quic_decode_varint(vv, l1)?
+    let (v3, l3) = quic_decode_varint(vv, l1 + l2)?
+    assert v1 == 37u64 && l1 == 1u64
+    assert v2 == 15293u64 && l2 == 2u64
+    assert v3 == 494878333u64 && l3 == 4u64
+
+    let mb = std.bytes.Bytes.with_capacity(64)
+    let pay = std.bytes.of_str("ping")
+    encode_hy2_udp_message(7u32, 99u16, 0u8, 1u8, "1.1.1.1:53", pay.view_of(), mut mb)?
+    let hdr = decode_hy2_udp_message(mb.view_of())?
+    assert hdr.session_id == 7u32 && hdr.packet_id == 99u16 && hdr.addr == "1.1.1.1:53" && hdr.payload_len == 4u64
+
+    let ob1 = std.bytes.Bytes.with_capacity(32)
+    let ob2 = std.bytes.Bytes.with_capacity(32)
+    salamander_obfs("secret", [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8], pay.view_of(), mut ob1)
+    let ov = ob1.view_of()
+    salamander_obfs("secret", [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8], ov[8..ov.len], mut ob2)
+    let o2v = ob2.view_of()
+    assert std.text.from_utf8_slice(o2v[8..o2v.len])? == "ping"
+}
+
+test "rfc8439 chacha20-poly1305 aead vector" {
+    let key_v = std.enc.hex_decode_vec("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")?
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0..32 { key[i] = key_v[i] }
+    let nonce: [u8; 12] = [0x07u8, 0x00u8, 0x00u8, 0x00u8, 0x40u8, 0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8, 0x47u8]
+    let aad: [u8; 12] = [0x50u8, 0x51u8, 0x52u8, 0x53u8, 0xc0u8, 0xc1u8, 0xc2u8, 0xc3u8, 0xc4u8, 0xc5u8, 0xc6u8, 0xc7u8]
+    let pt = std.bytes.of_str("Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.")
+    let sealed = std.bytes.Bytes.with_capacity(pt.len() + 16)
+    std.crypto.chacha20_poly1305_seal(key, nonce, aad, pt.view_of(), mut sealed)?
+    let sv = sealed.view_of()
+    let tag = sv[sv.len - 16..sv.len]
+    assert std.enc.hex_str(tag) == "1ae10b594f09e26a7e902ecbd0600691"
+    let opened = std.bytes.Bytes.with_capacity(pt.len())
+    std.crypto.chacha20_poly1305_open(key, nonce, aad, sv, mut opened)?
+    assert opened.to_str()? == "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+}

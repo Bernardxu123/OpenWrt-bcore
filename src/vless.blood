@@ -1,0 +1,248 @@
+namespace bcore
+
+pub const VLESS_VERSION: u8 = 0u8
+pub const VLESS_CMD_TCP: u8 = 1u8
+pub const VLESS_CMD_UDP: u8 = 2u8
+pub const VLESS_ATYP_V4: u8 = 1u8
+pub const VLESS_ATYP_DOMAIN: u8 = 2u8
+pub const VLESS_ATYP_V6: u8 = 3u8
+
+pub const VISION_CMD_CONTINUE: u8 = 0u8
+pub const VISION_CMD_END: u8 = 1u8
+pub const VISION_CMD_DIRECT: u8 = 2u8
+
+@derive(Copy, Eq)
+pub enum VlessError {
+    BadUuid
+    Truncated
+    BadVersion
+    DomainTooLong
+    PayloadTooLarge
+}
+
+pub fn parse_uuid(s: str) -> [u8; 16] fails { VlessError } {
+    let hex_buf = std.bytes.Bytes.with_capacity(32)
+    let bs: [u8] = s
+    for i in 0..bs.len {
+        let ch = bs[i]
+        if ch != '-' {
+            hex_buf.push_byte(ch)
+        }
+    }
+    if hex_buf.len() != 32u64 {
+        fail .BadUuid
+    }
+    let out: [u8; 16] = [0u8; 16]
+    let hv = hex_buf.view_of()
+    for i in 0..16 {
+        let hi = std.enc.hex_nibble(hv[i * 2])
+        let lo = std.enc.hex_nibble(hv[i * 2 + 1])
+        match (hi, lo) {
+            (.Some(h), .Some(l)) => {
+                out[i] = (h << 4) | l
+            },
+            _ => fail .BadUuid,
+        }
+    }
+    out
+}
+
+pub fn encode_vless_request(uuid: [u8; 16], cmd: u8, addons: [u8], target: TargetAddr, mut out: std.bytes.Bytes) fails { VlessError } {
+    out.push_byte(VLESS_VERSION)
+    out.push_bytes(uuid)
+    out.push_byte(addons.len.to_u8())
+    if addons.len > 0u64 {
+        out.push_bytes(addons)
+    }
+    out.push_byte(cmd)
+    out.push_u16_be(target.port)
+    match target.host {
+        .V4 { addr } => {
+            out.push_byte(VLESS_ATYP_V4)
+            out.push_bytes(addr.octets())
+        },
+        .Domain { name } => {
+            let nb: [u8] = name
+            if nb.len == 0u64 || nb.len > 255u64 {
+                fail .DomainTooLong
+            }
+            out.push_byte(VLESS_ATYP_DOMAIN)
+            out.push_byte(nb.len.to_u8())
+            out.push_bytes(nb)
+        },
+        .V6 { addr } => {
+            out.push_byte(VLESS_ATYP_V6)
+            out.push_bytes(addr.octets())
+        },
+    }
+}
+
+pub fn decode_vless_response(buf: [u8]) -> (u8, u64) fails { VlessError } {
+    if buf.len < 2u64 {
+        fail .Truncated
+    }
+    let ver = buf[0]
+    if ver != VLESS_VERSION {
+        fail .BadVersion
+    }
+    let addon_len = buf[1].to_u64()
+    let total = 2u64 + addon_len
+    if buf.len < total {
+        fail .Truncated
+    }
+    (ver, total)
+}
+
+pub fn encode_vision_addons(mut out: std.bytes.Bytes) {
+    out.push_byte(0x0au8)
+    let flow = "xtls-rprx-vision"
+    out.push_byte(flow.len().to_u8())
+    out.push_str(flow)
+}
+
+pub fn encode_vision_chunk(uuid: [u8; 16], first: bool, cmd: u8, payload: [u8], padding: [u8], mut out: std.bytes.Bytes) fails { VlessError } {
+    if payload.len > 65535u64 || padding.len > 65535u64 {
+        fail .PayloadTooLarge
+    }
+    if first {
+        out.push_bytes(uuid)
+    }
+    out.push_byte(cmd)
+    out.push_u16_be(payload.len.to_u16())
+    out.push_u16_be(padding.len.to_u16())
+    if payload.len > 0u64 {
+        out.push_bytes(payload)
+    }
+    if padding.len > 0u64 {
+        out.push_bytes(padding)
+    }
+}
+
+pub struct VisionChunk {
+    pub cmd: u8
+    pub payload_off: u64
+    pub payload_len: u64
+    pub consumed: u64
+}
+
+pub fn decode_vision_chunk(buf: [u8], expect_uuid: Option<[u8; 16]>) -> VisionChunk fails { VlessError } {
+    let off: u64 = 0u64
+    if expect_uuid is .Some(u) {
+        if buf.len < 16u64 {
+            fail .Truncated
+        }
+        for i in 0..16 {
+            if buf[i] != u[i] {
+                fail .BadUuid
+            }
+        }
+        off = 16u64
+    }
+    if buf.len < off + 5u64 {
+        fail .Truncated
+    }
+    let cmd = buf[off]
+    let plen = std.bytes.load_u16_be(buf, off + 1).to_u64()
+    let pad_len = std.bytes.load_u16_be(buf, off + 3).to_u64()
+    let total = off + 5u64 + plen + pad_len
+    if buf.len < total {
+        fail .Truncated
+    }
+    VisionChunk { cmd: cmd, payload_off: off + 5u64, payload_len: plen, consumed: total }
+}
+
+pub struct VisionState {
+    pub uuid: [u8; 16]
+    pub first_tx: bool
+    pub first_rx: bool
+    pub tx_direct: bool
+    pub rx_direct: bool
+    pub tx_end_sent: bool
+    pub rx_end: bool
+}
+
+pub fn VisionState.new(uuid: [u8; 16]) -> VisionState {
+    VisionState {
+        uuid: uuid,
+        first_tx: true,
+        first_rx: true,
+        tx_direct: false,
+        rx_direct: false,
+        tx_end_sent: false,
+        rx_end: false,
+    }
+}
+
+pub fn VisionState.encode_tx(mut vs: VisionState, payload: [u8], padding: [u8], mut out: std.bytes.Bytes) fails { VlessError } {
+    if vs.tx_direct || vs.tx_end_sent {
+        out.push_bytes(payload)
+        return
+    }
+    let first = vs.first_tx
+    let cmd: u8 = if first { VISION_CMD_CONTINUE } else { VISION_CMD_END }
+    loop (off: u64 = 0u64) {
+        if off >= payload.len && !vs.first_tx {
+            break
+        }
+        let rem = payload.len - off
+        let n = if rem > 65535u64 { 65535u64 } else { rem }
+        let is_first = vs.first_tx
+        let pad_slice: [u8] = if is_first { padding } else { [] }
+        let c = if off + n >= payload.len { cmd } else { VISION_CMD_CONTINUE }
+        encode_vision_chunk(vs.uuid, is_first, c, payload[off..off + n], pad_slice, mut out)?
+        vs.first_tx = false
+        if c == VISION_CMD_END {
+            vs.tx_end_sent = true
+        }
+        if off + n >= payload.len {
+            break
+        }
+        continue(off + n)
+    }
+}
+
+pub fn VisionState.decode_rx(mut vs: VisionState, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes) fails { VlessError } {
+    if vs.rx_direct || vs.rx_end {
+        if !rx.is_empty() {
+            out.push_bytes(rx.view_of())
+            rx.clear()
+        }
+        return
+    }
+    loop {
+        let rv = rx.view_of()
+        if rv.len == 0u64 {
+            break
+        }
+        let expect: Option<[u8; 16]> = if vs.first_rx { .Some(vs.uuid) } else { .None }
+        let ch_opt: Option<VisionChunk> = try {
+            .Some(decode_vision_chunk(rv, expect)?)
+        } catch {
+            VlessError.Truncated {} => .None,
+            err => fail err,
+        }
+        let .Some(ch) = ch_opt else { break }
+        vs.first_rx = false
+        if ch.payload_len > 0u64 {
+            out.push_bytes(rv[ch.payload_off..ch.payload_off + ch.payload_len])
+        }
+        rx.consume(ch.consumed)
+        if ch.cmd == VISION_CMD_DIRECT {
+            vs.rx_direct = true
+            if !rx.is_empty() {
+                out.push_bytes(rx.view_of())
+                rx.clear()
+            }
+            break
+        }
+        if ch.cmd == VISION_CMD_END {
+            vs.rx_end = true
+            if !rx.is_empty() {
+                out.push_bytes(rx.view_of())
+                rx.clear()
+            }
+            break
+        }
+        continue
+    }
+}

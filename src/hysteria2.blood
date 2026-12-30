@@ -1,0 +1,520 @@
+namespace bcore
+
+@derive(Copy, Eq)
+pub enum Hy2Error {
+    Truncated
+    BadVarInt
+    PayloadTooLarge
+}
+
+pub fn quic_encode_varint(v: u64, mut out: std.bytes.Bytes) fails { Hy2Error } {
+    if v <= 63u64 {
+        out.push_byte(v.to_u8())
+    } else if v <= 16383u64 {
+        out.push_u16_be(0x4000u16 | v.to_u16())
+    } else if v <= 1073741823u64 {
+        out.push_u32_be(0x80000000u32 | v.to_u32())
+    } else if v <= 4611686018427387903u64 {
+        out.push_u64_be(0xc0000000_00000000u64 | v)
+    } else {
+        fail .BadVarInt
+    }
+}
+
+pub fn quic_decode_varint(buf: [u8], off: u64) -> (u64, u64) fails { Hy2Error } {
+    if off >= buf.len {
+        fail .Truncated
+    }
+    let first = buf[off]
+    let tag = first >> 6
+    if tag == 0u8 {
+        ((first & 0x3fu8).to_u64(), 1u64)
+    } else if tag == 1u8 {
+        if off + 2u64 > buf.len { fail .Truncated }
+        let v = std.bytes.load_u16_be(buf, off) & 0x3fffu16
+        (v.to_u64(), 2u64)
+    } else if tag == 2u8 {
+        if off + 4u64 > buf.len { fail .Truncated }
+        let v = std.bytes.load_u32_be(buf, off) & 0x3fffffffu32
+        (v.to_u64(), 4u64)
+    } else {
+        if off + 8u64 > buf.len { fail .Truncated }
+        let v = std.bytes.load_u64_be(buf, off) & 0x3fffffff_ffffffffu64
+        (v, 8u64)
+    }
+}
+
+pub struct Hy2UdpHeader {
+    pub session_id: u32
+    pub packet_id: u16
+    pub frag_id: u8
+    pub frag_count: u8
+    pub addr: str
+    pub payload_off: u64
+    pub payload_len: u64
+}
+
+pub fn encode_hy2_udp_message(session_id: u32, packet_id: u16, frag_id: u8, frag_count: u8, addr: str, payload: [u8], mut out: std.bytes.Bytes) fails { Hy2Error } {
+    out.push_u32_be(session_id)
+    out.push_u16_be(packet_id)
+    out.push_byte(frag_id)
+    out.push_byte(frag_count)
+    let ab: [u8] = addr
+    quic_encode_varint(ab.len, mut out)?
+    out.push_bytes(ab)
+    out.push_bytes(payload)
+}
+
+pub fn decode_hy2_udp_message(buf: [u8]) -> Hy2UdpHeader fails { Hy2Error } {
+    if buf.len < 9u64 {
+        fail .Truncated
+    }
+    let sid = std.bytes.load_u32_be(buf, 0)
+    let pid = std.bytes.load_u16_be(buf, 4)
+    let fid = buf[6]
+    let fcnt = buf[7]
+    let (alen, vlen) = quic_decode_varint(buf, 8u64)?
+    let addr_off = 8u64 + vlen
+    if addr_off + alen > buf.len {
+        fail .Truncated
+    }
+    let addr = try { std.text.from_utf8_slice(buf[addr_off..addr_off + alen])? } catch { std.Malformed { at: _ } => fail .BadVarInt }
+    let pay_off = addr_off + alen
+    Hy2UdpHeader {
+        session_id: sid,
+        packet_id: pid,
+        frag_id: fid,
+        frag_count: fcnt,
+        addr: move addr,
+        payload_off: pay_off,
+        payload_len: buf.len - pay_off,
+    }
+}
+
+priv fn xor_with_key32(src: [u8], key: [u8; 32], mut out: std.bytes.Bytes) {
+    let w0 = std.bytes.load_u64_le(key, 0u64)
+    let w1 = std.bytes.load_u64_le(key, 8u64)
+    let w2 = std.bytes.load_u64_le(key, 16u64)
+    let w3 = std.bytes.load_u64_le(key, 24u64)
+    let n = src.len
+    let chunks = n / 8u64
+    for c in 0..chunks {
+        let off = c * 8u64
+        let kw = match c & 3u64 {
+            0u64 => w0,
+            1u64 => w1,
+            2u64 => w2,
+            _ => w3,
+        }
+        out.push_u64_le(std.bytes.load_u64_le(src, off) ^ kw)
+    }
+    let tail_start = chunks * 8u64
+    for i in tail_start..n {
+        out.push_byte(src[i] ^ key[i & 31u64])
+    }
+}
+
+pub fn salamander_obfs(password: str, salt8: [u8; 8], packet: [u8], mut out: std.bytes.Bytes) {
+    let pb: [u8] = password
+    let h_in = std.bytes.Bytes.with_capacity(pb.len + 8)
+    h_in.push_bytes(pb)
+    h_in.push_bytes(salt8)
+    let key = blake2b_256(h_in.view_of())
+    out.push_bytes(salt8)
+    xor_with_key32(packet, key, mut out)
+}
+
+pub fn blake2b_256(data: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    std.crypto.blake2b_into(data, mut out) catch {
+        std.crypto.Blake2bError.InvalidOutputLength {} => { assert false },
+        std.crypto.Blake2bError.InvalidKeyLength {} => { assert false },
+    }
+    out
+}
+
+pub fn hy2_auth_header_lines(password: str, rx_bps: u64, padding: str) -> str {
+    "POST /auth HTTP/3\r\nHost: hysteria\r\nHysteria-Auth: $password\r\nHysteria-CC-RX: $rx_bps\r\nHysteria-Padding: $padding\r\n\r\n"
+}
+
+pub fn salamander_deobfs(password: str, wire: [u8], mut out: std.bytes.Bytes) fails { Hy2Error } {
+    if wire.len < 8u64 {
+        fail .Truncated
+    }
+    let pb: [u8] = password
+    let h_in = std.bytes.Bytes.with_capacity(pb.len + 8)
+    h_in.push_bytes(pb)
+    h_in.push_bytes(wire[0..8])
+    let key = blake2b_256(h_in.view_of())
+    xor_with_key32(wire[8u64..wire.len], key, mut out)
+}
+
+pub fn gecko_encode_packet(password: str, msg_id: u8, min_size: u16, max_size: u16, pkt: [u8], rand_bytes: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if pkt.len == 0u64 {
+        return out
+    }
+    let salt8: [u8; 8] = [0u8; 8]
+    for i in 0..8 {
+        salt8[i] = if i < rand_bytes.len { rand_bytes[i] } else { (i.to_u8() ^ msg_id) }
+    }
+    if (pkt[0] & 0x80u8) == 0u8 {
+        let w = std.bytes.Bytes.with_capacity(8 + pkt.len)
+        salamander_obfs(password, salt8, pkt, mut w)
+        out.push(w.into_vec())
+        return out
+    }
+    let lo: u64 = if min_size >= 64u16 { min_size.to_u64() } else { 512u64 }
+    let hi_raw: u64 = if max_size > min_size { max_size.to_u64() } else { 1200u64 }
+    let hi: u64 = if hi_raw >= lo { hi_raw } else { lo }
+    let max_chunk: u64 = if hi > 64u64 { hi - 64u64 } else { 256u64 }
+    let n_chunks: u64 = (pkt.len + max_chunk - 1u64) / max_chunk
+    let min_chunks: u64 = if n_chunks < 2u64 { 2u64 } else if n_chunks > 8u64 { 8u64 } else { n_chunks }
+    let extra_chunks: u64 = if rand_bytes.len > 16u64 { (rand_bytes[16] % 3u8).to_u64() } else { 0u64 }
+    let total_chunks: u64 = if min_chunks + extra_chunks > 8u64 { 8u64 } else { min_chunks + extra_chunks }
+    let base_len = pkt.len / total_chunks
+    let rem = pkt.len % total_chunks
+    loop (idx: u64 = 0u64, off: u64 = 0u64) {
+        if idx >= total_chunks { break }
+        let clen = base_len + if idx < rem { 1u64 } else { 0u64 }
+        let min_t: u64 = if lo > 13u64 + clen { lo } else { 13u64 + clen }
+        let target_sz = if hi > min_t {
+            let span = hi - min_t + 1u64
+            let r0 = if idx + 8u64 < rand_bytes.len { rand_bytes[idx + 8u64].to_u64() } else { idx * 37u64 }
+            let r1 = if (idx * 2u64 + 17u64) < rand_bytes.len { rand_bytes[idx * 2u64 + 17u64].to_u64() } else { r0 }
+            let rb = (r0 << 8) | r1
+            min_t + (rb % span)
+        } else {
+            min_t
+        }
+        let pad_len = target_sz - (13u64 + clen)
+        let frame = std.bytes.Bytes.with_capacity(5u64 + pad_len + clen)
+        frame.push_byte(0x80u8)
+        frame.push_byte(msg_id)
+        frame.push_byte(((idx.to_u8()) << 4) | (total_chunks.to_u8()))
+        frame.push_u16_be(pad_len.to_u16())
+        for p in 0..pad_len {
+            let mix = ((p.wrapping_mul(31u64) + idx.wrapping_mul(17u64)) & 0xffu64).to_u8()
+            let pb = if rand_bytes.len > 0u64 { rand_bytes[(p + idx) % rand_bytes.len] ^ mix } else { 0xa5u8 ^ mix }
+            frame.push_byte(pb)
+        }
+        frame.push_bytes(pkt[off..off + clen])
+        let s8: [u8; 8] = [0u8; 8]
+        for j in 0..8 {
+            s8[j] = salt8[j] ^ ((idx + 1u64).to_u8().wrapping_mul(17u8))
+        }
+        let w = std.bytes.Bytes.with_capacity(8u64 + frame.len())
+        salamander_obfs(password, s8, frame.view_of(), mut w)
+        out.push(w.into_vec())
+        continue(idx + 1u64, off + clen)
+    }
+    out
+}
+
+pub struct GeckoPending {
+    pub total: u8
+    pub got_mask: u8
+    pub parts: Vec<Vec<u8>>
+}
+
+pub struct GeckoReassembler {
+    pub pending: Map<u8, GeckoPending>
+    pub raw_buf: std.bytes.Bytes
+}
+
+pub fn GeckoReassembler.new() -> GeckoReassembler {
+    GeckoReassembler {
+        pending: Map.new(),
+        raw_buf: std.bytes.Bytes.with_capacity(2048u64),
+    }
+}
+
+pub fn GeckoReassembler.ingest(mut r: GeckoReassembler, password: str, wire: [u8], mut out_pkt: std.bytes.Bytes) -> bool fails { Hy2Error } {
+    r.raw_buf.clear()
+    salamander_deobfs(password, wire, mut r.raw_buf)?
+    let rv = r.raw_buf.view_of()
+    if rv.len == 0u64 {
+        return false
+    }
+    if (rv[0] & 0x80u8) == 0u8 {
+        out_pkt.push_bytes(rv)
+        return true
+    }
+    if rv.len < 5u64 || rv[0] != 0x80u8 {
+        return false
+    }
+    let msg_id = rv[1]
+    let chunk_idx = rv[2] >> 4
+    let total = rv[2] & 0x0fu8
+    if total < 2u8 || total > 8u8 || chunk_idx >= total {
+        return false
+    }
+    let pad_len = std.bytes.load_u16_be(rv, 3u64).to_u64()
+    if 5u64 + pad_len > rv.len {
+        return false
+    }
+    let chunk = rv[5u64 + pad_len..rv.len].to_vec()
+    let gp = match r.pending.remove(msg_id) {
+        .Some(p) => if p.total == total { move p } else {
+            let empty: Vec<Vec<u8>> = []
+            for _ in 0..total.to_u64() { empty.push([]) }
+            GeckoPending { total: total, got_mask: 0u8, parts: move empty }
+        },
+        .None => {
+            let empty: Vec<Vec<u8>> = []
+            for _ in 0..total.to_u64() { empty.push([]) }
+            GeckoPending { total: total, got_mask: 0u8, parts: move empty }
+        },
+    }
+    let _ = Vec.replace(mut gp.parts, chunk_idx.to_u64(), move chunk) ?? []
+    gp.got_mask = gp.got_mask | (1u8 << chunk_idx)
+    let full_mask: u8 = ((1u16 << total.to_u16()) - 1u16).to_u8()
+    if gp.got_mask == full_mask {
+        for i in 0..total.to_u64() {
+            out_pkt.push_bytes(gp.parts[i].view_of())
+        }
+        return true
+    }
+    r.pending.insert(msg_id, move gp)
+    false
+}
+
+priv fn qpack_push_int(mut out: std.bytes.Bytes, prefix_bits: u8, high_bits: u8, val: u64) {
+    let max_first: u64 = ((1u64 << prefix_bits.to_u64()) - 1u64)
+    if val < max_first {
+        out.push_byte(high_bits | val.to_u8())
+        return
+    }
+    out.push_byte(high_bits | max_first.to_u8())
+    loop (rem: u64 = val - max_first) {
+        if rem >= 128u64 {
+            out.push_byte((rem & 0x7fu64).to_u8() | 0x80u8)
+            continue(rem >> 7)
+        }
+        out.push_byte(rem.to_u8())
+        break
+    }
+}
+
+priv fn qpack_push_str(mut out: std.bytes.Bytes, prefix_bits: u8, high_bits: u8, s: str) {
+    let bs = std.bytes.of_str(s)
+    qpack_push_int(mut out, prefix_bits, high_bits, bs.len())
+    out.push_bytes(bs.view_of())
+}
+
+priv fn qpack_push_literal(mut out: std.bytes.Bytes, name: str, value: str) {
+    qpack_push_str(mut out, 3u8, 0x20u8, name)
+    qpack_push_str(mut out, 7u8, 0x00u8, value)
+}
+
+pub fn hy2_encode_h3_auth_headers(password: str, rx_bps: u64, padding: str, mut out: std.bytes.Bytes) fails { Hy2Error } {
+    let blk = std.bytes.Bytes.with_capacity(256)
+    blk.push_byte(0x00u8)
+    blk.push_byte(0x00u8)
+    blk.push_byte(0xd4u8)
+    blk.push_byte(0xd7u8)
+    blk.push_byte(0x50u8)
+    qpack_push_str(mut blk, 7u8, 0x00u8, "hysteria")
+    blk.push_byte(0x51u8)
+    qpack_push_str(mut blk, 7u8, 0x00u8, "/auth")
+    qpack_push_literal(mut blk, "hysteria-auth", password)
+    qpack_push_literal(mut blk, "hysteria-cc-rx", "$rx_bps")
+    qpack_push_literal(mut blk, "hysteria-padding", padding)
+    quic_encode_varint(0x01u64, mut out)?
+    quic_encode_varint(blk.len(), mut out)?
+    out.push_bytes(blk.view_of())
+}
+
+priv fn qpack_decode_int(buf: [u8], pos: u64, prefix_bits: u8) -> Option<(u64, u64)> {
+    if pos >= buf.len { return .None }
+    let mask = ((1u64 << prefix_bits.to_u64()) - 1u64).to_u8()
+    let val = (buf[pos] & mask).to_u64()
+    if val < mask.to_u64() {
+        return .Some((val, pos + 1u64))
+    }
+    loop (cur: u64 = pos + 1u64, acc: u64 = val, shift: u64 = 0u64) {
+        if cur >= buf.len || shift > 56u64 { break .None }
+        let b = buf[cur]
+        let next = acc + ((b & 0x7fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            break .Some((next, cur + 1u64))
+        }
+        continue(cur + 1u64, next, shift + 7u64)
+    }
+}
+
+priv fn parse_status_u16(s: [u8]) -> Option<u16> {
+    let txt = std.text.from_utf8_slice(s) catch { std.Malformed { at: _ } => return .None }
+    let n = std.num.parse_u64(txt) catch { std.Malformed { at: _ } => return .None, std.Overflow {} => return .None }
+    if n < 100u64 || n > 599u64 { return .None }
+    .Some(n.to_u16())
+}
+
+priv fn qpack_huff_decode_digits(src: [u8]) -> Option<u16> {
+    let val: u32 = 0u32
+    let bits: u64 = 0u64
+    let digits: u64 = 0u64
+    let acc: u32 = 0u32
+    for i in 0..src.len {
+        acc = (acc << 8) | src[i].to_u32()
+        bits += 8u64
+        loop {
+            if bits >= 5u64 {
+                let top5 = (acc >> (bits - 5u64).to_u32()) & 0x1fu32
+                if top5 <= 2u32 {
+                    val = val * 10u32 + top5
+                    digits += 1u64
+                    bits -= 5u64
+                    if digits > 3u64 { return .None }
+                    continue
+                }
+            }
+            if bits >= 6u64 {
+                let top6 = (acc >> (bits - 6u64).to_u32()) & 0x3fu32
+                if top6 >= 0x19u32 && top6 <= 0x1fu32 {
+                    val = val * 10u32 + (top6 - 0x19u32 + 3u32)
+                    digits += 1u64
+                    bits -= 6u64
+                    if digits > 3u64 { return .None }
+                    continue
+                }
+            }
+            break
+        }
+    }
+    if bits >= 8u64 || digits != 3u64 {
+        return .None
+    }
+    let pad_mask = (1u32 << bits.to_u32()) - 1u32
+    if (acc & pad_mask) != pad_mask {
+        return .None
+    }
+    if val < 100u32 || val > 599u32 {
+        return .None
+    }
+    .Some(val.to_u16())
+}
+
+priv fn qpack_decode_status_val(hdr: [u8], pos: u64) -> Option<u16> {
+    if pos >= hdr.len { return .None }
+    let is_huff = (hdr[pos] & 0x80u8) != 0u8
+    let .Some((vlen, v0)) = qpack_decode_int(hdr, pos, 7u8) else { return .None }
+    if v0 + vlen > hdr.len { return .None }
+    let raw = hdr[v0..v0 + vlen]
+    if is_huff {
+        qpack_huff_decode_digits(raw)
+    } else {
+        parse_status_u16(raw)
+    }
+}
+
+priv fn qpack_is_status_name(b2: u8, name_bytes: [u8]) -> bool {
+    let is_huff = (b2 & 0x08u8) != 0u8
+    if is_huff {
+        let h_status: [u8; 5] = [0xb8u8, 0x84u8, 0x8du8, 0x36u8, 0xa3u8]
+        std.bytes.eq(name_bytes, h_status)
+    } else {
+        std.bytes.eq(name_bytes, std.bytes.of_str(":status").view_of())
+    }
+}
+
+pub fn hy2_h3_header_hex(buf: [u8]) -> str {
+    let limit = if buf.len > 24u64 { 24u64 } else { buf.len }
+    std.enc.hex_str(buf[0..limit])
+}
+
+pub fn hy2_decode_h3_auth_status(buf: [u8]) -> Option<u16> fails { Hy2Error } {
+    if buf.len < 4u64 {
+        return .None
+    }
+    let (ftype, l1) = quic_decode_varint(buf, 0u64)?
+    let (flen, l2) = quic_decode_varint(buf, l1)?
+    let start = l1 + l2
+    if start + flen > buf.len {
+        return .None
+    }
+    if ftype != 0x01u64 {
+        return .None
+    }
+    let hdr = buf[start..start + flen]
+    if hdr.len < 3u64 {
+        return .None
+    }
+    let b2 = hdr[2]
+    if (b2 & 0x80u8) != 0u8 {
+        let .Some((idx, _)) = qpack_decode_int(hdr, 2u64, 6u8) else { return .None }
+        let is_static = (b2 & 0x40u8) != 0u8
+        if !is_static { return .Some(0u16) }
+        return match idx {
+            24u64 => .Some(103u16),
+            25u64 => .Some(200u16),
+            26u64 => .Some(304u16),
+            27u64 => .Some(404u16),
+            28u64 => .Some(503u16),
+            63u64 => .Some(100u16),
+            64u64 => .Some(204u16),
+            65u64 => .Some(206u16),
+            66u64 => .Some(302u16),
+            67u64 => .Some(400u16),
+            68u64 => .Some(403u16),
+            69u64 => .Some(421u16),
+            70u64 => .Some(425u16),
+            71u64 => .Some(500u16),
+            _ => .Some(0u16),
+        }
+    }
+    if (b2 & 0xc0u8) == 0x40u8 {
+        let .Some((idx, next)) = qpack_decode_int(hdr, 2u64, 4u8) else { return .None }
+        let is_static = (b2 & 0x10u8) != 0u8
+        if (is_static && idx >= 24u64 && idx <= 28u64) || (is_static && idx >= 63u64 && idx <= 71u64) {
+            if qpack_decode_status_val(hdr, next) is .Some(code) {
+                return .Some(code)
+            }
+        }
+    }
+    if (b2 & 0xe0u8) == 0x20u8 {
+        let .Some((nlen, n0)) = qpack_decode_int(hdr, 2u64, 3u8) else { return .None }
+        let name_end = n0 + nlen
+        if name_end < hdr.len && qpack_is_status_name(b2, hdr[n0..name_end]) {
+            if qpack_decode_status_val(hdr, name_end) is .Some(code) {
+                return .Some(code)
+            }
+        }
+    }
+    if hdr.len >= 6u64 && b2 == 0x58u8 {
+        if qpack_decode_status_val(hdr, 3u64) is .Some(code) {
+            return .Some(code)
+        }
+    }
+    .Some(0u16)
+}
+
+pub fn hy2_encode_tcp_request(addr: str, padding: [u8], mut out: std.bytes.Bytes) fails { Hy2Error } {
+    quic_encode_varint(0x401u64, mut out)?
+    let ab = std.bytes.of_str(addr)
+    quic_encode_varint(ab.len(), mut out)?
+    out.push_bytes(ab.view_of())
+    quic_encode_varint(padding.len, mut out)?
+    if padding.len > 0u64 {
+        out.push_bytes(padding)
+    }
+}
+
+pub fn hy2_decode_tcp_response(buf: [u8]) -> Option<(u8, str, u64)> fails { Hy2Error } {
+    if buf.len < 3u64 {
+        return .None
+    }
+    let status = buf[0]
+    let (mlen, l1) = quic_decode_varint(buf, 1u64)?
+    let moff = 1u64 + l1
+    if moff + mlen >= buf.len {
+        return .None
+    }
+    let msg = std.text.from_utf8_slice(buf[moff..moff + mlen]) catch { std.Malformed { at: _ } => "non-utf8" }
+    let (plen, l2) = quic_decode_varint(buf, moff + mlen)?
+    let total = moff + mlen + l2 + plen
+    if total > buf.len {
+        return .None
+    }
+    .Some((status, move msg, total))
+}

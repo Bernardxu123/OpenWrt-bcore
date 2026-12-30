@@ -1,0 +1,1741 @@
+namespace bcore
+
+pub const QUIC_VERSION_1: u32 = 0x00000001u32
+pub const QUIC_INITIAL_SALT_V1: [u8; 20] = [
+    0x38u8, 0x76u8, 0x2cu8, 0xf7u8, 0xf5u8, 0x59u8, 0x34u8, 0xb3u8, 0x4du8, 0x17u8,
+    0x9au8, 0xe6u8, 0xa4u8, 0xc8u8, 0x0cu8, 0xadu8, 0xccu8, 0xbbu8, 0x7fu8, 0x0au8,
+]
+pub const QUIC_INIT_MAX_DATA: u64 = 6_291_456u64
+pub const QUIC_INIT_MAX_STREAM_DATA: u64 = 3_145_728u64
+pub const QUIC_MAX_OOO_SEGS: u64 = 3072u64
+pub const QUIC_MAX_UDP_PAYLOAD: u64 = 1252u64
+pub const QUIC_MAX_UNACKED: u64 = 64u64
+pub const QUIC_MAX_ACK_RANGES: u64 = 64u64
+pub const QUIC_BASE_PTO_NS: u64 = 500_000_000u64
+
+@derive(Copy, Eq)
+pub struct QuicAckRange {
+    pub lo: u64
+    pub hi: u64
+}
+
+pub struct QuicAckTracker {
+    pub ranges: Vec<QuicAckRange>
+}
+
+pub fn QuicAckTracker.new() -> QuicAckTracker {
+    QuicAckTracker { ranges: [] }
+}
+
+pub fn QuicAckTracker.record(mut t: QuicAckTracker, pn: u64) {
+    let nlo = pn
+    let nhi = pn
+    let merged: Vec<QuicAckRange> = []
+    let inserted = false
+    for i in 0..t.ranges.len() {
+        let r = t.ranges[i]
+        let adj_hi = if r.hi == std.u64.MAX { std.u64.MAX } else { r.hi + 1u64 }
+        let adj_nhi = if nhi == std.u64.MAX { std.u64.MAX } else { nhi + 1u64 }
+        if r.lo <= adj_nhi && nlo <= adj_hi {
+            if r.lo < nlo { nlo = r.lo }
+            if r.hi > nhi { nhi = r.hi }
+            continue
+        }
+        if !inserted && nhi > r.hi {
+            merged.push(QuicAckRange { lo: nlo, hi: nhi })
+            inserted = true
+        }
+        merged.push(r)
+    }
+    if !inserted {
+        merged.push(QuicAckRange { lo: nlo, hi: nhi })
+    }
+    while merged.len() > QUIC_MAX_ACK_RANGES {
+        let _ = merged.pop() catch { std.NotFound {} => break }
+    }
+    t.ranges = move merged
+}
+
+@derive(Copy, Eq)
+pub enum QuicPhase {
+    Connecting
+    Handshaking
+    H3Auth
+    TcpOpening
+    Ready
+    Closed
+}
+
+@derive(Copy, Eq)
+pub enum QuicCipher {
+    Aes128Gcm
+    Aes256Gcm
+    ChaCha20Poly1305
+}
+
+pub struct QuicKeys {
+    pub cipher: QuicCipher
+    pub key: [u8; 32]
+    pub key_len: u64
+    pub iv: [u8; 12]
+    pub hp: [u8; 32]
+    pub hp_len: u64
+    pub aead: Option<std.crypto.AesGcmKey>
+    pub valid: bool
+}
+
+pub fn QuicKeys.empty() -> QuicKeys {
+    QuicKeys {
+        cipher: .Aes128Gcm,
+        key: [0u8; 32],
+        key_len: 16u64,
+        iv: [0u8; 12],
+        hp: [0u8; 32],
+        hp_len: 16u64,
+        aead: .None,
+        valid: false,
+    }
+}
+
+pub fn QuicKeys.wipe(mut k: QuicKeys) {
+    for i in 0..32 { k.key[i] = 0u8; k.hp[i] = 0u8 }
+    for i in 0..12 { k.iv[i] = 0u8 }
+    if std.mem.replace(mut k.aead, .None) is .Some(ak) {
+        ak.wipe()
+    }
+    k.valid = false
+}
+
+priv fn hkdf_expand_label_hash(hash: tls.HashAlg, secret: [u8], label: str, out_len: u64, mut out: [u8]) {
+    let lbl = std.bytes.Bytes.with_capacity(6 + label.len())
+    lbl.push_str("tls13 ")
+    lbl.push_str(label)
+    let info = std.bytes.Bytes.with_capacity(4 + lbl.len())
+    info.push_u16_be(out_len.to_u16())
+    info.push_byte(lbl.len().to_u8())
+    info.push_bytes(lbl.view_of())
+    info.push_byte(0u8)
+    match hash {
+        .Sha256 | .Sha512 => {
+            std.crypto.hkdf_sha256_expand_into(secret, info.view_of(), mut out[0..out_len]) catch {
+                std.crypto.HkdfError.OutputTooLong {} => { assert false },
+            }
+        },
+        .Sha384 => {
+            std.crypto.hkdf_sha384_expand_into(secret, info.view_of(), mut out[0..out_len]) catch {
+                std.crypto.HkdfError.OutputTooLong {} => { assert false },
+            }
+        },
+    }
+}
+
+pub fn quic_derive_keys_with_hp(suite: tls.CipherSuite, secret: [u8], hp_override: [u8; 32], hp_len_override: u64, use_hp_override: bool) -> QuicKeys {
+    let hash = suite.hash()
+    let (qc, klen, hlen) = match suite {
+        .Aes128GcmSha256 => (QuicCipher.Aes128Gcm, 16u64, 16u64),
+        .Aes256GcmSha384 => (QuicCipher.Aes256Gcm, 32u64, 32u64),
+        .ChaCha20Poly1305Sha256 => (QuicCipher.ChaCha20Poly1305, 32u64, 32u64),
+    }
+    let key: [u8; 32] = [0u8; 32]
+    let iv: [u8; 12] = [0u8; 12]
+    let hp: [u8; 32] = [0u8; 32]
+    hkdf_expand_label_hash(hash, secret, "quic key", klen, mut key)
+    hkdf_expand_label_hash(hash, secret, "quic iv", 12u64, mut iv)
+    let final_hlen = if use_hp_override {
+        for i in 0..32 { hp[i] = hp_override[i] }
+        hp_len_override
+    } else {
+        hkdf_expand_label_hash(hash, secret, "quic hp", hlen, mut hp)
+        hlen
+    }
+    let aead: Option<std.crypto.AesGcmKey> = match qc {
+        .Aes128Gcm | .Aes256Gcm => {
+            let ak_opt: Option<std.crypto.AesGcmKey> = try {
+                .Some(std.crypto.AesGcmKey.new(key[0..klen])?)
+            } catch {
+                std.crypto.AeadError.BadTag {} => .None,
+                std.crypto.AeadError.InvalidKeyLength {} => .None,
+                std.crypto.AeadError.InvalidNonceLength {} => .None,
+                std.crypto.AeadError.InputTooLong {} => .None,
+            }
+            move ak_opt
+        },
+        .ChaCha20Poly1305 => .None,
+    }
+    QuicKeys {
+        cipher: qc,
+        key: key,
+        key_len: klen,
+        iv: iv,
+        hp: hp,
+        hp_len: final_hlen,
+        aead: move aead,
+        valid: true,
+    }
+}
+
+pub fn quic_derive_keys_from_secret(suite: tls.CipherSuite, secret: [u8]) -> QuicKeys {
+    quic_derive_keys_with_hp(suite, secret, [0u8; 32], 16u64, false)
+}
+
+pub fn quic_key_update_next(suite: tls.CipherSuite, secret: [u8; 48], slen: u64, hp: [u8; 32], hp_len: u64) -> ([u8; 48], QuicKeys) {
+    let next_sec: [u8; 48] = [0u8; 48]
+    hkdf_expand_label_hash(suite.hash(), secret[0..slen], "quic ku", slen, mut next_sec)
+    let next_keys = quic_derive_keys_with_hp(suite, next_sec[0..slen], hp, hp_len, true)
+    (next_sec, move next_keys)
+}
+
+pub fn quic_derive_initial_keys(dcid: [u8]) -> (QuicKeys, QuicKeys) {
+    let initial_secret = std.crypto.hkdf_sha256_extract(QUIC_INITIAL_SALT_V1, dcid)
+    let c_sec: [u8; 32] = [0u8; 32]
+    let s_sec: [u8; 32] = [0u8; 32]
+    hkdf_expand_label_hash(.Sha256, initial_secret, "client in", 32u64, mut c_sec)
+    hkdf_expand_label_hash(.Sha256, initial_secret, "server in", 32u64, mut s_sec)
+    (
+        quic_derive_keys_from_secret(.Aes128GcmSha256, c_sec),
+        quic_derive_keys_from_secret(.Aes128GcmSha256, s_sec),
+    )
+}
+
+priv fn quic_hp_mask(keys: QuicKeys, sample: [u8]) -> [u8; 5] {
+    let out: [u8; 5] = [0u8; 5]
+    if sample.len < 16u64 {
+        return out
+    }
+    match keys.cipher {
+        .Aes128Gcm => {
+            let k16: [u8; 16] = [0u8; 16]
+            let blk: [u8; 16] = [0u8; 16]
+            for i in 0..16 { k16[i] = keys.hp[i]; blk[i] = sample[i] }
+            let enc = aes128_encrypt_block(k16, blk)
+            for i in 0..5 { out[i] = enc[i] }
+        },
+        .Aes256Gcm => {
+            let blk: [u8; 16] = [0u8; 16]
+            for i in 0..16 { blk[i] = sample[i] }
+            let enc = aes256_encrypt_block(keys.hp, blk)
+            for i in 0..5 { out[i] = enc[i] }
+        },
+        .ChaCha20Poly1305 => {
+            let counter = std.bytes.load_u32_le(sample, 0u64)
+            let nonce: [u8; 12] = [0u8; 12]
+            for i in 0..12 { nonce[i] = sample[4 + i] }
+            let blk: [u8; 64] = [0u8; 64]
+            std.crypto.chacha20_block(keys.hp, counter, nonce, mut blk)
+            for i in 0..5 { out[i] = blk[i] }
+        },
+    }
+    out
+}
+
+priv fn quic_nonce(iv: [u8; 12], pn: u64) -> [u8; 12] {
+    let n: [u8; 12] = iv
+    for i in 0..8 {
+        let shift = (7 - i) * 8
+        n[4 + i] = n[4 + i] ^ ((pn >> shift) & 0xffu64).to_u8()
+    }
+    n
+}
+
+pub fn quic_decode_pn(largest_pn: u64, truncated_pn: u64, pn_nbits: u64) -> u64 {
+    let expected = largest_pn + 1u64
+    let pn_win = 1u64 << pn_nbits
+    let pn_hwin = pn_win >> 1u64
+    let pn_mask = pn_win - 1u64
+    let cand = (expected & (0xffffffffffffffffu64 ^ pn_mask)) | truncated_pn
+    if cand + pn_hwin <= expected && cand < (1u64 << 62u64) - pn_win {
+        cand + pn_win
+    } else if cand > expected + pn_hwin && cand >= pn_win {
+        cand - pn_win
+    } else {
+        cand
+    }
+}
+
+priv fn quic_aead_seal(keys: QuicKeys, pn: u64, aad: [u8], plain: [u8], mut out: std.bytes.Bytes) fails { Hy2Error } {
+    let nonce = quic_nonce(keys.iv, pn)
+    match keys.cipher {
+        .Aes128Gcm | .Aes256Gcm => {
+            if keys.aead is .Some(ak) {
+                ak.seal(nonce, aad, plain, mut out) catch {
+                    std.crypto.AeadError.BadTag {} => fail .PayloadTooLarge,
+                    std.crypto.AeadError.InvalidKeyLength {} => fail .PayloadTooLarge,
+                    std.crypto.AeadError.InvalidNonceLength {} => fail .PayloadTooLarge,
+                    std.crypto.AeadError.InputTooLong {} => fail .PayloadTooLarge,
+                }
+            } else {
+                std.crypto.aes_gcm_seal(keys.key[0..keys.key_len], nonce, aad, plain, mut out) catch {
+                    std.crypto.AeadError.BadTag {} => fail .PayloadTooLarge,
+                    std.crypto.AeadError.InvalidKeyLength {} => fail .PayloadTooLarge,
+                    std.crypto.AeadError.InvalidNonceLength {} => fail .PayloadTooLarge,
+                    std.crypto.AeadError.InputTooLong {} => fail .PayloadTooLarge,
+                }
+            }
+        },
+        .ChaCha20Poly1305 => {
+            std.crypto.chacha20_poly1305_seal(keys.key, nonce, aad, plain, mut out) catch {
+                std.crypto.AeadSealError.InputTooLong {} => fail .PayloadTooLarge,
+            }
+        },
+    }
+}
+
+priv fn quic_aead_open(keys: QuicKeys, pn: u64, aad: [u8], sealed: [u8], mut out: std.bytes.Bytes) -> bool {
+    let nonce = quic_nonce(keys.iv, pn)
+    match keys.cipher {
+        .Aes128Gcm | .Aes256Gcm => {
+            if keys.aead is .Some(ak) {
+                try {
+                    ak.open(nonce, aad, sealed, mut out)?
+                    true
+                } catch {
+                    std.crypto.AeadError.BadTag {} => false,
+                    std.crypto.AeadError.InvalidKeyLength {} => false,
+                    std.crypto.AeadError.InvalidNonceLength {} => false,
+                    std.crypto.AeadError.InputTooLong {} => false,
+                }
+            } else {
+                try {
+                    std.crypto.aes_gcm_open(keys.key[0..keys.key_len], nonce, aad, sealed, mut out)?
+                    true
+                } catch {
+                    std.crypto.AeadError.BadTag {} => false,
+                    std.crypto.AeadError.InvalidKeyLength {} => false,
+                    std.crypto.AeadError.InvalidNonceLength {} => false,
+                    std.crypto.AeadError.InputTooLong {} => false,
+                }
+            }
+        },
+        .ChaCha20Poly1305 => {
+            try {
+                std.crypto.chacha20_poly1305_open(keys.key, nonce, aad, sealed, mut out)?
+                true
+            } catch {
+                std.crypto.AeadOpenError.BadTag {} => false,
+                std.crypto.AeadOpenError.InputTooLong {} => false,
+            }
+        },
+    }
+}
+
+pub struct QuicOooSeg {
+    pub off: u64
+    pub data: Vec<u8>
+}
+
+pub struct QuicStreamReasm {
+    pub next_off: u64
+    pub min_ooo_off: u64
+    pub ready: std.bytes.Bytes
+    pub ooo: Vec<QuicOooSeg>
+}
+
+pub fn QuicStreamReasm.new(cap: u64) -> QuicStreamReasm {
+    QuicStreamReasm {
+        next_off: 0u64,
+        min_ooo_off: std.u64.MAX,
+        ready: std.bytes.Bytes.with_capacity(cap),
+        ooo: [],
+    }
+}
+
+pub fn QuicStreamReasm.push(mut r: QuicStreamReasm, off: u64, seg: [u8]) -> (u64, bool) {
+    if seg.len == 0u64 {
+        return (0u64, true)
+    }
+    let end = off + seg.len
+    if end <= r.next_off {
+        return (0u64, true)
+    }
+    if off > r.next_off {
+        if r.ooo.len() >= QUIC_MAX_OOO_SEGS {
+            return (0u64, false)
+        }
+        r.ooo.push(QuicOooSeg { off: off, data: seg.to_vec() })
+        if off < r.min_ooo_off {
+            r.min_ooo_off = off
+        }
+        return (0u64, true)
+    }
+    let skip = r.next_off - off
+    let n = seg.len - skip
+    r.ready.push_bytes(seg[skip..seg.len])
+    r.next_off += n
+    let added = n
+    if !r.ooo.is_empty() && r.min_ooo_off <= r.next_off {
+        let old = std.mem.replace(mut r.ooo, [])
+        old.sort_by { a, b =>
+            if a.off > b.off { .Less } else if a.off < b.off { .Greater } else { .Equal }
+        }
+        loop {
+            if old.is_empty() { break }
+            let last_off = old[old.len() - 1u64].off
+            if last_off > r.next_off { break }
+            let seg = old.pop() catch { std.NotFound {} => break }
+            let s_end = seg.off + seg.data.len()
+            if s_end > r.next_off {
+                let sskip = r.next_off - seg.off
+                let sn = seg.data.len() - sskip
+                r.ready.push_bytes(seg.data.view_of()[sskip..seg.data.len()])
+                r.next_off += sn
+                added += sn
+            }
+            continue
+        }
+        r.min_ooo_off = if old.is_empty() { std.u64.MAX } else { old[old.len() - 1u64].off }
+        r.ooo = move old
+    }
+    (added, true)
+}
+
+pub struct QuicSentPkt {
+    pub level: u8
+    pub pns: Vec<u64>
+    pub sent_ns: u64
+    pub retries: u8
+    pub frames: Vec<u8>
+}
+
+priv fn quic_tp_push(mut out: std.bytes.Bytes, id: u64, val: [u8]) fails { Hy2Error } {
+    quic_encode_varint(id, mut out)?
+    quic_encode_varint(val.len, mut out)?
+    out.push_bytes(val)
+}
+
+priv fn quic_tp_push_varint(mut out: std.bytes.Bytes, id: u64, num: u64) fails { Hy2Error } {
+    let vb = std.bytes.Bytes.with_capacity(8)
+    quic_encode_varint(num, mut vb)?
+    quic_tp_push(mut out, id, vb.view_of())?
+}
+
+pub fn build_quic_tp_extension(scid: [u8]) -> Vec<u8> fails { Hy2Error } {
+    let tp = std.bytes.Bytes.with_capacity(144)
+    quic_tp_push_varint(mut tp, 0x01u64, 30000u64)?
+    quic_tp_push_varint(mut tp, 0x03u64, QUIC_MAX_UDP_PAYLOAD)?
+    quic_tp_push_varint(mut tp, 0x04u64, QUIC_INIT_MAX_DATA)?
+    quic_tp_push_varint(mut tp, 0x05u64, QUIC_INIT_MAX_STREAM_DATA)?
+    quic_tp_push_varint(mut tp, 0x06u64, QUIC_INIT_MAX_STREAM_DATA)?
+    quic_tp_push_varint(mut tp, 0x07u64, 1_048_576u64)?
+    quic_tp_push_varint(mut tp, 0x08u64, 16u64)?
+    quic_tp_push_varint(mut tp, 0x09u64, 16u64)?
+    quic_tp_push_varint(mut tp, 0x20u64, 1500u64)?
+    quic_tp_push(mut tp, 0x0fu64, scid)?
+    let ext = std.bytes.Bytes.with_capacity(4 + tp.len())
+    ext.push_u16_be(0x0039u16)
+    ext.push_u16_be(tp.len().to_u16())
+    ext.push_bytes(tp.view_of())
+    ext.into_vec()
+}
+
+priv fn seal_long_packet(pkt_type_byte: u8, dcid: [u8], scid: [u8], is_initial: bool, keys: QuicKeys, pn: u64, payload: [u8], pad_to_min: u64, mut out: std.bytes.Bytes) fails { Hy2Error } {
+    let hdr = std.bytes.Bytes.with_capacity(64)
+    hdr.push_byte(pkt_type_byte | 0x01u8)
+    hdr.push_u32_be(QUIC_VERSION_1)
+    hdr.push_byte(dcid.len.to_u8())
+    hdr.push_bytes(dcid)
+    hdr.push_byte(scid.len.to_u8())
+    hdr.push_bytes(scid)
+    if is_initial {
+        hdr.push_byte(0u8)
+    }
+    let body = std.bytes.Bytes.with_capacity(1280)
+    body.push_bytes(payload)
+    while body.len() < 4u64 || hdr.len() + 2u64 + 2u64 + body.len() + 16u64 < pad_to_min {
+        body.push_byte(0u8)
+    }
+    let len_val = 2u64 + body.len() + 16u64
+    quic_encode_varint(len_val, mut hdr)?
+    let pn_off = hdr.len()
+    hdr.push_u16_be((pn & 0xffffu64).to_u16())
+    let sealed = std.bytes.Bytes.with_capacity(body.len() + 16u64)
+    quic_aead_seal(keys, pn, hdr.view_of(), body.view_of(), mut sealed)?
+    let start_out = out.len()
+    out.push_bytes(hdr.view_of())
+    out.push_bytes(sealed.view_of())
+    let sample_off = start_out + pn_off + 4u64
+    let mask = quic_hp_mask(keys, out.view_of()[sample_off..sample_off + 16u64])
+    let s = out.slice_mut(start_out, out.len())
+    s[0] = s[0] ^ (mask[0] & 0x0fu8)
+    s[pn_off] = s[pn_off] ^ mask[1]
+    s[pn_off + 1u64] = s[pn_off + 1u64] ^ mask[2]
+}
+
+pub fn seal_short_packet(dcid: [u8], keys: QuicKeys, pn: u64, key_phase: u8, payload: [u8], mut out: std.bytes.Bytes) fails { Hy2Error } {
+    let hdr = std.bytes.Bytes.with_capacity(32)
+    let first_plain: u8 = 0x41u8 | if (key_phase & 1u8) != 0u8 { 0x04u8 } else { 0x00u8 }
+    hdr.push_byte(first_plain)
+    hdr.push_bytes(dcid)
+    let pn_off = hdr.len()
+    hdr.push_u16_be((pn & 0xffffu64).to_u16())
+    let body = std.bytes.Bytes.with_capacity(payload.len + 16u64)
+    body.push_bytes(payload)
+    while body.len() < 4u64 {
+        body.push_byte(0u8)
+    }
+    let sealed = std.bytes.Bytes.with_capacity(body.len() + 16u64)
+    quic_aead_seal(keys, pn, hdr.view_of(), body.view_of(), mut sealed)?
+    let start_out = out.len()
+    out.push_bytes(hdr.view_of())
+    out.push_bytes(sealed.view_of())
+    let sample_off = start_out + pn_off + 4u64
+    let mask = quic_hp_mask(keys, out.view_of()[sample_off..sample_off + 16u64])
+    let s = out.slice_mut(start_out, out.len())
+    s[0] = s[0] ^ (mask[0] & 0x1fu8)
+    s[pn_off] = s[pn_off] ^ mask[1]
+    s[pn_off + 1u64] = s[pn_off + 1u64] ^ mask[2]
+}
+
+priv fn unprotect_and_open_long(pkt: [u8], off: u64, keys: QuicKeys, is_initial: bool, largest_pn: u64, mut out_plain: std.bytes.Bytes) -> Option<(u64, u64, Vec<u8>)> {
+    if off + 7u64 > pkt.len { return .None }
+    let dlen = pkt[off + 5u64].to_u64()
+    let sp = off + 6u64 + dlen
+    if sp + 1u64 > pkt.len { return .None }
+    let slen = pkt[sp].to_u64()
+    let scid = pkt[sp + 1u64..sp + 1u64 + slen].to_vec()
+    let cur = sp + 1u64 + slen
+    if is_initial {
+        let (tlen, tl) = quic_decode_varint(pkt, cur) catch { Hy2Error.Truncated {} => return .None, Hy2Error.BadVarInt {} => return .None, Hy2Error.PayloadTooLarge {} => return .None }
+        cur = cur + tl + tlen
+    }
+    let (plen, pl) = quic_decode_varint(pkt, cur) catch { Hy2Error.Truncated {} => return .None, Hy2Error.BadVarInt {} => return .None, Hy2Error.PayloadTooLarge {} => return .None }
+    let pn_off = cur + pl
+    let end = pn_off + plen
+    if end > pkt.len || plen < 20u64 { return .None }
+    let sample_off = pn_off + 4u64
+    if sample_off + 16u64 > end { return .None }
+    let mask = quic_hp_mask(keys, pkt[sample_off..sample_off + 16u64])
+    let first = pkt[off] ^ (mask[0] & 0x0fu8)
+    let pn_len = ((first & 0x03u8) + 1u8).to_u64()
+    if pn_off + pn_len + 16u64 > end { return .None }
+    let trunc_pn: u64 = 0u64
+    let hdr = std.bytes.Bytes.with_capacity(pn_off - off + pn_len)
+    hdr.push_byte(first)
+    hdr.push_bytes(pkt[off + 1u64..pn_off])
+    for i in 0..pn_len {
+        let b = pkt[pn_off + i] ^ mask[1u64 + i]
+        hdr.push_byte(b)
+        trunc_pn = (trunc_pn << 8) | b.to_u64()
+    }
+    let pn_val = if largest_pn == 0u64 { trunc_pn } else { quic_decode_pn(largest_pn, trunc_pn, pn_len * 8u64) }
+    let ok = quic_aead_open(keys, pn_val, hdr.view_of(), pkt[pn_off + pn_len..end], mut out_plain)
+    if !ok { return .None }
+    .Some((pn_val, end, move scid))
+}
+
+@derive(Copy, Eq)
+pub struct QuicUnprotectResult {
+    pub pn: u64
+    pub first: u8
+}
+
+priv fn unprotect_and_open_short_ku(mut q: QuicClient, pkt: [u8], mut out_plain: std.bytes.Bytes) -> (Option<QuicUnprotectResult>, u8) {
+    let dcid_len = q.scid.len()
+    let pn_off = 1u64 + dcid_len
+    if pn_off + 20u64 > pkt.len { return (.None, 0u8) }
+    let sample_off = pn_off + 4u64
+    if sample_off + 16u64 > pkt.len { return (.None, 0u8) }
+    let mask = quic_hp_mask(q.s_ap, pkt[sample_off..sample_off + 16u64])
+    let first = pkt[0] ^ (mask[0] & 0x1fu8)
+    let pn_len = ((first & 0x03u8) + 1u8).to_u64()
+    if pn_off + pn_len + 16u64 > pkt.len { return (.None, first) }
+    let trunc_pn: u64 = 0u64
+    let hdr = std.bytes.Bytes.with_capacity(pn_off + pn_len)
+    hdr.push_byte(first)
+    hdr.push_bytes(pkt[1u64..pn_off])
+    for i in 0..pn_len {
+        let b = pkt[pn_off + i] ^ mask[1u64 + i]
+        hdr.push_byte(b)
+        trunc_pn = (trunc_pn << 8) | b.to_u64()
+    }
+    let pn_val = if q.largest_rx_ap == 0u64 { trunc_pn } else { quic_decode_pn(q.largest_rx_ap, trunc_pn, pn_len * 8u64) }
+    let ct = pkt[pn_off + pn_len..pkt.len]
+    let kp_bit = (first >> 2) & 0x01u8
+    if kp_bit == q.s_ap_phase {
+        if quic_aead_open(q.s_ap, pn_val, hdr.view_of(), ct, mut out_plain) {
+            return (.Some(QuicUnprotectResult { pn: pn_val, first: first }), first)
+        }
+        return (.None, first)
+    }
+    if q.s_ap_prev.valid && pn_val < q.s_ap_phase_first_pn {
+        if quic_aead_open(q.s_ap_prev, pn_val, hdr.view_of(), ct, mut out_plain) {
+            return (.Some(QuicUnprotectResult { pn: pn_val, first: first }), first)
+        }
+    }
+    if q.ap_secret_len == 0u64 {
+        return (.None, first)
+    }
+    let (next_s_sec, next_s_keys) = quic_key_update_next(q.ap_suite, q.s_ap_secret, q.ap_secret_len, q.s_ap.hp, q.s_ap.hp_len)
+    if !quic_aead_open(next_s_keys, pn_val, hdr.view_of(), ct, mut out_plain) {
+        next_s_keys.wipe()
+        return (.None, first)
+    }
+    q.s_ap_prev.wipe()
+    let old_s = std.mem.replace(mut q.s_ap, move next_s_keys)
+    q.s_ap_prev = move old_s
+    q.s_ap_secret = next_s_sec
+    q.s_ap_phase = kp_bit
+    q.s_ap_phase_first_pn = pn_val
+    q.ku_cnt += 1u32
+    if q.c_ap_phase != kp_bit {
+        let (next_c_sec, next_c_keys) = quic_key_update_next(q.ap_suite, q.c_ap_secret, q.ap_secret_len, q.c_ap.hp, q.c_ap.hp_len)
+        q.c_ap.wipe()
+        q.c_ap = move next_c_keys
+        q.c_ap_secret = next_c_sec
+        q.c_ap_phase = kp_bit
+    }
+    (.Some(QuicUnprotectResult { pn: pn_val, first: first }), first)
+}
+
+pub fn push_ack_ranges_frame(t: QuicAckTracker, mut out: std.bytes.Bytes) fails { Hy2Error } {
+    if t.ranges.is_empty() {
+        return
+    }
+    let first = t.ranges[0]
+    let rcnt = t.ranges.len() - 1u64
+    out.push_byte(0x02u8)
+    quic_encode_varint(first.hi, mut out)?
+    quic_encode_varint(0u64, mut out)?
+    quic_encode_varint(rcnt, mut out)?
+    quic_encode_varint(first.hi - first.lo, mut out)?
+    for i in 1..t.ranges.len() {
+        let prev_lo = t.ranges[i - 1u64].lo
+        let cur = t.ranges[i]
+        let gap = prev_lo - cur.hi - 2u64
+        quic_encode_varint(gap, mut out)?
+        quic_encode_varint(cur.hi - cur.lo, mut out)?
+    }
+}
+
+priv fn push_max_data_frame(limit: u64, mut out: std.bytes.Bytes) fails { Hy2Error } {
+    out.push_byte(0x10u8)
+    quic_encode_varint(limit, mut out)?
+}
+
+priv fn push_max_stream_data_frame(sid: u64, limit: u64, mut out: std.bytes.Bytes) fails { Hy2Error } {
+    out.push_byte(0x11u8)
+    quic_encode_varint(sid, mut out)?
+    quic_encode_varint(limit, mut out)?
+}
+
+priv fn push_crypto_frame(off: u64, data: [u8], mut out: std.bytes.Bytes) fails { Hy2Error } {
+    out.push_byte(0x06u8)
+    quic_encode_varint(off, mut out)?
+    quic_encode_varint(data.len, mut out)?
+    out.push_bytes(data)
+}
+
+priv fn push_stream_frame(sid: u64, off: u64, data: [u8], fin: bool, mut out: std.bytes.Bytes) fails { Hy2Error } {
+    let ftype: u8 = 0x08u8 | 0x04u8 | 0x02u8 | if fin { 0x01u8 } else { 0x00u8 }
+    out.push_byte(ftype)
+    quic_encode_varint(sid, mut out)?
+    quic_encode_varint(off, mut out)?
+    quic_encode_varint(data.len, mut out)?
+    if data.len > 0u64 {
+        out.push_bytes(data)
+    }
+}
+
+priv fn push_datagram_frame(data: [u8], mut out: std.bytes.Bytes) fails { Hy2Error } {
+    out.push_byte(0x31u8)
+    quic_encode_varint(data.len, mut out)?
+    out.push_bytes(data)
+}
+
+pub struct QuicClient {
+    pub phase: QuicPhase
+    pub dcid: Vec<u8>
+    pub scid: Vec<u8>
+    pub c_init: QuicKeys
+    pub s_init: QuicKeys
+    pub c_hs: QuicKeys
+    pub s_hs: QuicKeys
+    pub c_ap: QuicKeys
+    pub s_ap: QuicKeys
+    pub s_ap_prev: QuicKeys
+    pub c_ap_secret: [u8; 48]
+    pub s_ap_secret: [u8; 48]
+    pub ap_secret_len: u64
+    pub ap_suite: tls.CipherSuite
+    pub c_ap_phase: u8
+    pub s_ap_phase: u8
+    pub s_ap_phase_first_pn: u64
+    pub ku_cnt: u32
+    pub hs_probe_ns: u64
+    pub hs_probes: u8
+    pub pn_init: u64
+    pub pn_hs: u64
+    pub pn_ap: u64
+    pub largest_rx_init: u64
+    pub largest_rx_hs: u64
+    pub largest_rx_ap: u64
+    pub rx_ack_init: QuicAckTracker
+    pub rx_ack_hs: QuicAckTracker
+    pub rx_ack_ap: QuicAckTracker
+    pub tls_handle: u64
+    pub auth_password: str
+    pub obfs_mode: str
+    pub obfs_password: str
+    pub obfs_min: u16
+    pub obfs_max: u16
+    pub gecko_msg_id: u8
+    pub gecko_rx: GeckoReassembler
+    pub crypto_init: QuicStreamReasm
+    pub crypto_hs: QuicStreamReasm
+    pub auth_rx: QuicStreamReasm
+    pub app_rx: QuicStreamReasm
+    pub udp_rx: Vec<Vec<u8>>
+    pub rx_data_limit: u64
+    pub rx_data_consumed: u64
+    pub rx_s4_limit: u64
+    pub rx_s4_consumed: u64
+    pub unacked: Vec<QuicSentPkt>
+    pub data_tx_off: u64
+    pub auth_tx_off: u64
+    pub ctrl_sent: bool
+    pub target_addr_str: str
+    pub failed_msg: str
+    pub peer_addr: std.sys.SocketAddr
+    pub pending_path_resp: Vec<[u8; 8]>
+    pub rx_ack_cnt: u32
+    pub last_ack_lg: u64
+    pub last_ack_fr: u64
+    pub last_ack_rc: u64
+    pub rx_drop_short: u32
+    pub last_drop_b0: u8
+    pub last_drop_len: u64
+    pub rx_kp_flip: u32
+    pub rx_unk_ft: u8
+    pub rx_parse_err: u32
+    pub pto_tx: u32
+    pub rst4_seen: bool
+    pub rst4_err: u64
+    pub rx_init_cnt: u32
+    pub rx_hs_cnt: u32
+    pub rx_ap_since_ack: u32
+    pub pkt_dropped_frame: bool
+    pub rx_ooo_drop: u32
+    pub remind_tx: u32
+    pub dp_min_off: u64
+    pub dp_max_off: u64
+    pub rx_s4_cnt: u32
+    pub rx_s4_fin: bool
+    pub pause_n: u32
+    pub max_rx_wire: u64
+    pub ms4_tx: u32
+    pub rx_raw: std.bytes.Bytes
+    pub rx_dec: std.bytes.Bytes
+}
+
+pub fn QuicClient.drop_tls(mut q: QuicClient) {
+    if q.tls_handle != 0u64 {
+        tls13_box_drop(q.tls_handle)
+        q.tls_handle = 0u64
+    }
+    q.c_init.wipe()
+    q.s_init.wipe()
+    q.c_hs.wipe()
+    q.s_hs.wipe()
+    q.c_ap.wipe()
+    q.s_ap.wipe()
+    q.s_ap_prev.wipe()
+    for i in 0..48 { q.c_ap_secret[i] = 0u8; q.s_ap_secret[i] = 0u8 }
+    q.ap_secret_len = 0u64
+}
+
+pub fn quic_box_new(move q: QuicClient) -> u64 fails { Hy2Error } {
+    match std.hot.try_box_new(move q) {
+        .Ok(h) => h,
+        .Err(orig) => {
+            orig.drop_tls()
+            fail .PayloadTooLarge
+        },
+    }
+}
+
+pub fn quic_box_take(h: u64) -> Option<QuicClient> {
+    if h == 0u64 { return .None }
+    std.hot.try_box_take(h)
+}
+
+pub fn quic_box_put(h: u64, move q: QuicClient) {
+    if std.hot.try_box_put(h, move q) is .Some(old) {
+        old.drop_tls()
+    }
+}
+
+pub fn quic_box_drop(h: u64) {
+    if h == 0u64 { return }
+    if std.hot.try_box_into_inner<QuicClient>(h) is .Some(q) {
+        q.drop_tls()
+    }
+}
+
+priv fn quic_wrap_dgram(mut q: QuicClient, raw_pkt: [u8], rand_bytes: [u8], mut out_dgrams: Vec<Vec<u8>>) {
+    if q.obfs_mode == "salamander" {
+        let salt8: [u8; 8] = [0u8; 8]
+        for i in 0..8 { salt8[i] = if i < rand_bytes.len { rand_bytes[i] } else { (i.to_u8() ^ q.gecko_msg_id) } }
+        q.gecko_msg_id = q.gecko_msg_id.wrapping_add(1u8)
+        let w = std.bytes.Bytes.with_capacity(8u64 + raw_pkt.len)
+        salamander_obfs(q.obfs_password, salt8, raw_pkt, mut w)
+        out_dgrams.push(w.into_vec())
+    } else if q.obfs_mode == "gecko" {
+        let mid = q.gecko_msg_id
+        q.gecko_msg_id = q.gecko_msg_id.wrapping_add(1u8)
+        let parts = gecko_encode_packet(q.obfs_password, mid, q.obfs_min, q.obfs_max, raw_pkt, rand_bytes)
+        for i in 0..parts.len() {
+            out_dgrams.push(parts[i].clone())
+        }
+    } else {
+        out_dgrams.push(raw_pkt.to_vec())
+    }
+}
+
+priv fn record_unacked(mut q: QuicClient, level: u8, pn: u64, now_ns: u64, frames: [u8]) {
+    if q.unacked.len() >= QUIC_MAX_UNACKED {
+        return
+    }
+    let pns: Vec<u64> = [pn]
+    q.unacked.push(QuicSentPkt { level: level, pns: move pns, sent_ns: now_ns, retries: 0u8, frames: frames.to_vec() })
+}
+
+priv fn drop_acked_range(mut q: QuicClient, level: u8, largest: u64, first_range: u64) {
+    let low = if largest >= first_range { largest - first_range } else { 0u64 }
+    let keep: Vec<QuicSentPkt> = []
+    for i in 0..q.unacked.len() {
+        let p = q.unacked[i]
+        let hit = false
+        if p.level == level {
+            for j in 0..p.pns.len() {
+                let pv = p.pns[j]
+                if pv >= low && pv <= largest {
+                    hit = true
+                    break
+                }
+            }
+        }
+        if hit {
+            continue
+        }
+        keep.push(p.clone())
+    }
+    q.unacked = move keep
+}
+
+priv fn drop_level_unacked(mut q: QuicClient, level: u8) {
+    let keep: Vec<QuicSentPkt> = []
+    for i in 0..q.unacked.len() {
+        if q.unacked[i].level != level {
+            keep.push(q.unacked[i].clone())
+        }
+    }
+    q.unacked = move keep
+}
+
+pub fn quic_poll_retransmit(mut q: QuicClient, now_ns: u64, rand_bytes: [u8]) -> Vec<Vec<u8>> {
+    let resend: Vec<Vec<u8>> = []
+    if q.phase == .Closed {
+        return resend
+    }
+    if q.unacked.is_empty() {
+        if q.phase == .Handshaking && q.c_hs.valid && !q.c_ap.valid && q.hs_probes < 5u8 {
+            if q.hs_probe_ns == 0u64 {
+                q.hs_probe_ns = now_ns
+                return resend
+            }
+            let shift: u64 = if q.hs_probes > 4u8 { 4u64 } else { q.hs_probes.to_u64() }
+            let pto_ns = QUIC_BASE_PTO_NS << shift
+            if now_ns > q.hs_probe_ns && now_ns - q.hs_probe_ns >= pto_ns {
+                let fb = std.bytes.Bytes.with_capacity(64)
+                let _ack_ok = try {
+                    push_ack_ranges_frame(q.rx_ack_hs, mut fb)?
+                    true
+                } catch {
+                    Hy2Error.Truncated {} => false,
+                    Hy2Error.BadVarInt {} => false,
+                    Hy2Error.PayloadTooLarge {} => false,
+                }
+                fb.push_byte(0x01u8)
+                let pkt = std.bytes.Bytes.with_capacity(1280)
+                let npn = q.pn_hs
+                let ok = try {
+                    seal_long_packet(0xe0u8, q.dcid.view_of(), q.scid.view_of(), false, q.c_hs, npn, fb.view_of(), 0u64, mut pkt)?
+                    true
+                } catch {
+                    Hy2Error.Truncated {} => false,
+                    Hy2Error.BadVarInt {} => false,
+                    Hy2Error.PayloadTooLarge {} => false,
+                }
+                if ok {
+                    q.pn_hs += 1u64
+                    q.hs_probes += 1u8
+                    q.hs_probe_ns = now_ns
+                    q.pto_tx += 1u32
+                    quic_wrap_dgram(mut q, pkt.view_of(), rand_bytes, mut resend)
+                }
+            }
+        }
+        return resend
+    }
+    let updated: Vec<QuicSentPkt> = []
+    for i in 0..q.unacked.len() {
+        let p = q.unacked[i]
+        let shift: u64 = if p.retries > 4u8 { 4u64 } else { p.retries.to_u64() }
+        let pto_ns = QUIC_BASE_PTO_NS << shift
+        if now_ns > p.sent_ns && now_ns - p.sent_ns >= pto_ns {
+            if p.retries >= 5u8 {
+                q.failed_msg = "quic pto exhausted"
+                q.phase = .Closed
+                return []
+            }
+            let next_pns = p.pns.clone()
+            let pkt = std.bytes.Bytes.with_capacity(1280)
+            let sealed_ok = if p.level == 0u8 && q.c_init.valid {
+                let npn = q.pn_init
+                let ok = try {
+                    seal_long_packet(0xc0u8, q.dcid.view_of(), q.scid.view_of(), true, q.c_init, npn, p.frames.view_of(), 1200u64, mut pkt)?
+                    true
+                } catch {
+                    Hy2Error.Truncated {} => false,
+                    Hy2Error.BadVarInt {} => false,
+                    Hy2Error.PayloadTooLarge {} => false,
+                }
+                if ok {
+                    q.pn_init += 1u64
+                    next_pns.push(npn)
+                }
+                ok
+            } else if p.level == 1u8 && q.c_hs.valid {
+                let npn = q.pn_hs
+                let ok = try {
+                    seal_long_packet(0xe0u8, q.dcid.view_of(), q.scid.view_of(), false, q.c_hs, npn, p.frames.view_of(), 0u64, mut pkt)?
+                    true
+                } catch {
+                    Hy2Error.Truncated {} => false,
+                    Hy2Error.BadVarInt {} => false,
+                    Hy2Error.PayloadTooLarge {} => false,
+                }
+                if ok {
+                    q.pn_hs += 1u64
+                    next_pns.push(npn)
+                }
+                ok
+            } else if p.level == 2u8 && q.c_ap.valid {
+                let npn = q.pn_ap
+                let ok = try {
+                    seal_short_packet(q.dcid.view_of(), q.c_ap, npn, q.c_ap_phase, p.frames.view_of(), mut pkt)?
+                    true
+                } catch {
+                    Hy2Error.Truncated {} => false,
+                    Hy2Error.BadVarInt {} => false,
+                    Hy2Error.PayloadTooLarge {} => false,
+                }
+                if ok {
+                    q.pn_ap += 1u64
+                    next_pns.push(npn)
+                }
+                ok
+            } else {
+                false
+            }
+            if sealed_ok {
+                q.pto_tx += 1u32
+                let one: Vec<Vec<u8>> = []
+                quic_wrap_dgram(mut q, pkt.view_of(), rand_bytes, mut one)
+                for j in 0..one.len() {
+                    resend.push(one[j].clone())
+                }
+            }
+            updated.push(QuicSentPkt {
+                level: p.level,
+                pns: move next_pns,
+                sent_ns: now_ns,
+                retries: p.retries + 1u8,
+                frames: p.frames.clone(),
+            })
+        } else {
+            updated.push(p.clone())
+        }
+    }
+    q.unacked = move updated
+    resend
+}
+
+pub fn quic_client_start(params: TlsClientParams, move roots: tls.TrustStore, seed: [u8; 32], now: std.time.Timestamp, peer_addr: std.sys.SocketAddr, auth_pw: str, obfs_mode: str, obfs_pw: str, obfs_min: u16, obfs_max: u16, target_addr_str: str) -> (QuicClient, Vec<Vec<u8>>) fails { Tls13Error } {
+    quic_client_start_at(params, move roots, seed, now, 0u64, peer_addr, auth_pw, obfs_mode, obfs_pw, obfs_min, obfs_max, target_addr_str)?
+}
+
+pub fn quic_client_start_at(params: TlsClientParams, move roots: tls.TrustStore, seed: [u8; 32], now: std.time.Timestamp, now_ns: u64, peer_addr: std.sys.SocketAddr, auth_pw: str, obfs_mode: str, obfs_pw: str, obfs_min: u16, obfs_max: u16, target_addr_str: str) -> (QuicClient, Vec<Vec<u8>>) fails { Tls13Error } {
+    let dcid: Vec<u8> = Vec.with_capacity(8)
+    let scid: Vec<u8> = Vec.with_capacity(8)
+    for i in 0..8 {
+        dcid.push(seed[i] ^ 0xa1u8)
+        scid.push(seed[8 + i] ^ 0x5bu8)
+    }
+    let tp_ext = build_quic_tp_extension(scid.view_of()) catch {
+        Hy2Error.Truncated {} => fail .Protocol { msg: "quic tp failed" },
+        Hy2Error.BadVarInt {} => fail .Protocol { msg: "quic tp varint" },
+        Hy2Error.PayloadTooLarge {} => fail .Protocol { msg: "quic tp too large" },
+    }
+    let ch_hs = std.bytes.Bytes.with_capacity(512)
+    let tls_c = tls13_quic_start(params, move roots, seed, now, tp_ext.view_of(), mut ch_hs)?
+    let th = tls13_box_new(move tls_c)?
+    let (c_init, s_init) = quic_derive_initial_keys(dcid.view_of())
+    let payload = std.bytes.Bytes.with_capacity(ch_hs.len() + 16)
+    push_crypto_frame(0u64, ch_hs.view_of(), mut payload) catch {
+        Hy2Error.Truncated {} => { tls13_box_drop(th); fail .Protocol { msg: "quic crypto frame" } },
+        Hy2Error.BadVarInt {} => { tls13_box_drop(th); fail .Protocol { msg: "quic crypto varint" } },
+        Hy2Error.PayloadTooLarge {} => { tls13_box_drop(th); fail .Protocol { msg: "quic crypto size" } },
+    }
+    let pkt = std.bytes.Bytes.with_capacity(1280)
+    seal_long_packet(0xc0u8, dcid.view_of(), scid.view_of(), true, c_init, 0u64, payload.view_of(), 1200u64, mut pkt) catch {
+        Hy2Error.Truncated {} => { tls13_box_drop(th); fail .Protocol { msg: "quic seal initial" } },
+        Hy2Error.BadVarInt {} => { tls13_box_drop(th); fail .Protocol { msg: "quic seal initial varint" } },
+        Hy2Error.PayloadTooLarge {} => { tls13_box_drop(th); fail .Protocol { msg: "quic seal initial aead" } },
+    }
+    let q = QuicClient {
+        phase: .Handshaking,
+        dcid: move dcid,
+        scid: move scid,
+        c_init: move c_init,
+        s_init: move s_init,
+        c_hs: QuicKeys.empty(),
+        s_hs: QuicKeys.empty(),
+        c_ap: QuicKeys.empty(),
+        s_ap: QuicKeys.empty(),
+        s_ap_prev: QuicKeys.empty(),
+        c_ap_secret: [0u8; 48],
+        s_ap_secret: [0u8; 48],
+        ap_secret_len: 0u64,
+        ap_suite: .Aes128GcmSha256,
+        c_ap_phase: 0u8,
+        s_ap_phase: 0u8,
+        s_ap_phase_first_pn: 0u64,
+        ku_cnt: 0u32,
+        hs_probe_ns: 0u64,
+        hs_probes: 0u8,
+        pn_init: 1u64,
+        pn_hs: 0u64,
+        pn_ap: 0u64,
+        largest_rx_init: 0u64,
+        largest_rx_hs: 0u64,
+        largest_rx_ap: 0u64,
+        rx_ack_init: QuicAckTracker.new(),
+        rx_ack_hs: QuicAckTracker.new(),
+        rx_ack_ap: QuicAckTracker.new(),
+        tls_handle: th,
+        auth_password: auth_pw.clone(),
+        obfs_mode: std.text.ascii_lower_str(obfs_mode),
+        obfs_password: obfs_pw.clone(),
+        obfs_min: obfs_min,
+        obfs_max: obfs_max,
+        gecko_msg_id: seed[16],
+        gecko_rx: GeckoReassembler.new(),
+        crypto_init: QuicStreamReasm.new(512u64),
+        crypto_hs: QuicStreamReasm.new(4096u64),
+        auth_rx: QuicStreamReasm.new(512u64),
+        app_rx: QuicStreamReasm.new(16384u64),
+        udp_rx: [],
+        rx_data_limit: QUIC_INIT_MAX_DATA,
+        rx_data_consumed: 0u64,
+        rx_s4_limit: QUIC_INIT_MAX_STREAM_DATA,
+        rx_s4_consumed: 0u64,
+        unacked: [],
+        data_tx_off: 0u64,
+        auth_tx_off: 0u64,
+        ctrl_sent: false,
+        target_addr_str: target_addr_str.clone(),
+        failed_msg: "",
+        peer_addr: peer_addr,
+        pending_path_resp: [],
+        rx_ack_cnt: 0u32,
+        last_ack_lg: 0u64,
+        last_ack_fr: 0u64,
+        last_ack_rc: 0u64,
+        rx_drop_short: 0u32,
+        last_drop_b0: 0u8,
+        last_drop_len: 0u64,
+        rx_kp_flip: 0u32,
+        rx_unk_ft: 0u8,
+        rx_parse_err: 0u32,
+        pto_tx: 0u32,
+        rst4_seen: false,
+        rst4_err: 0u64,
+        rx_init_cnt: 0u32,
+        rx_hs_cnt: 0u32,
+        rx_ap_since_ack: 0u32,
+        pkt_dropped_frame: false,
+        rx_ooo_drop: 0u32,
+        remind_tx: 0u32,
+        dp_min_off: std.u64.MAX,
+        dp_max_off: 0u64,
+        rx_s4_cnt: 0u32,
+        rx_s4_fin: false,
+        pause_n: 0u32,
+        max_rx_wire: 0u64,
+        ms4_tx: 0u32,
+        rx_raw: std.bytes.Bytes.with_capacity(2048u64),
+        rx_dec: std.bytes.Bytes.with_capacity(2048u64),
+    }
+    let dgrams: Vec<Vec<u8>> = []
+    quic_wrap_dgram(mut q, pkt.view_of(), seed[0..24], mut dgrams)
+    record_unacked(mut q, 0u8, 0u64, now_ns, payload.view_of())
+    (move q, move dgrams)
+}
+
+priv fn process_quic_frames(mut q: QuicClient, level: u8, plain: [u8]) -> bool fails { Hy2Error } {
+    loop (pos: u64 = 0u64) {
+        if pos >= plain.len { break true }
+        let ftype = plain[pos]
+        if ftype == 0x00u8 || ftype == 0x01u8 {
+            continue(pos + 1u64)
+        }
+        if ftype == 0x02u8 || ftype == 0x03u8 {
+            let (largest, l1) = quic_decode_varint(plain, pos + 1u64)?
+            let (_, l2) = quic_decode_varint(plain, pos + 1u64 + l1)?
+            let (rcnt, l3) = quic_decode_varint(plain, pos + 1u64 + l1 + l2)?
+            let (first_r, l4) = quic_decode_varint(plain, pos + 1u64 + l1 + l2 + l3)?
+            if level == 2u8 {
+                q.rx_ack_cnt += 1u32
+                q.last_ack_lg = largest
+                q.last_ack_fr = first_r
+                q.last_ack_rc = rcnt
+            }
+            drop_acked_range(mut q, level, largest, first_r)
+            let cur = pos + 1u64 + l1 + l2 + l3 + l4
+            let next_smallest = if largest >= first_r { largest - first_r } else { 0u64 }
+            for _ in 0..rcnt {
+                let (gap, lg) = quic_decode_varint(plain, cur)?
+                let (alen, lr) = quic_decode_varint(plain, cur + lg)?
+                cur = cur + lg + lr
+                if next_smallest >= gap + 2u64 {
+                    let r_hi = next_smallest - gap - 2u64
+                    drop_acked_range(mut q, level, r_hi, alen)
+                    next_smallest = if r_hi >= alen { r_hi - alen } else { 0u64 }
+                }
+            }
+            if ftype == 0x03u8 {
+                let (_, la) = quic_decode_varint(plain, cur)?
+                let (_, lb) = quic_decode_varint(plain, cur + la)?
+                let (_, lc) = quic_decode_varint(plain, cur + la + lb)?
+                cur = cur + la + lb + lc
+            }
+            continue(cur)
+        }
+        if ftype == 0x04u8 {
+            let (sid, l1) = quic_decode_varint(plain, pos + 1u64)?
+            let (err_code, l2) = quic_decode_varint(plain, pos + 1u64 + l1)?
+            let (_, l3) = quic_decode_varint(plain, pos + 1u64 + l1 + l2)?
+            if sid == 4u64 {
+                q.rst4_seen = true
+                q.rst4_err = err_code
+            }
+            continue(pos + 1u64 + l1 + l2 + l3)
+        }
+        if ftype == 0x07u8 {
+            let (tlen, lt) = quic_decode_varint(plain, pos + 1u64)?
+            let end = pos + 1u64 + lt + tlen
+            if end > plain.len { break false }
+            continue(end)
+        }
+        if ftype == 0x06u8 {
+            let (off, l1) = quic_decode_varint(plain, pos + 1u64)?
+            let (len, l2) = quic_decode_varint(plain, pos + 1u64 + l1)?
+            let start = pos + 1u64 + l1 + l2
+            if start + len > plain.len { break false }
+            let seg = plain[start..start + len]
+            if level == 0u8 {
+                let (_, ok) = q.crypto_init.push(off, seg)
+                if !ok { q.pkt_dropped_frame = true }
+            } else if level == 1u8 {
+                let (_, ok) = q.crypto_hs.push(off, seg)
+                if !ok { q.pkt_dropped_frame = true }
+            }
+            continue(start + len)
+        }
+        if ftype >= 0x08u8 && ftype <= 0x0fu8 {
+            let has_off = (ftype & 0x04u8) != 0u8
+            let has_len = (ftype & 0x02u8) != 0u8
+            let has_fin = (ftype & 0x01u8) != 0u8
+            let (sid, l1) = quic_decode_varint(plain, pos + 1u64)?
+            let cur = pos + 1u64 + l1
+            let off: u64 = if has_off {
+                let (o, lo) = quic_decode_varint(plain, cur)?
+                cur += lo
+                o
+            } else {
+                0u64
+            }
+            let dlen = if has_len {
+                let (dl, ll) = quic_decode_varint(plain, cur)?
+                cur += ll
+                dl
+            } else {
+                plain.len - cur
+            }
+            if cur + dlen > plain.len { break false }
+            let data = plain[cur..cur + dlen]
+            if sid == 0u64 {
+                let (added, ok) = q.auth_rx.push(off, data)
+                if ok {
+                    q.rx_data_consumed += added
+                } else {
+                    q.pkt_dropped_frame = true
+                }
+            } else if sid == 4u64 {
+                q.rx_s4_cnt += 1u32
+                if has_fin { q.rx_s4_fin = true }
+                let (added, ok) = q.app_rx.push(off, data)
+                if ok {
+                    q.rx_s4_consumed += added
+                    q.rx_data_consumed += added
+                    if has_fin && q.phase == .Ready {
+                        q.phase = .Closed
+                    }
+                } else {
+                    q.pkt_dropped_frame = true
+                    if off < q.dp_min_off { q.dp_min_off = off }
+                    if off + dlen > q.dp_max_off { q.dp_max_off = off + dlen }
+                }
+            }
+            continue(cur + dlen)
+        }
+        if ftype == 0x30u8 || ftype == 0x31u8 {
+            let cur = pos + 1u64
+            let dlen = if ftype == 0x31u8 {
+                let (dl, ll) = quic_decode_varint(plain, cur)?
+                cur += ll
+                dl
+            } else {
+                plain.len - cur
+            }
+            if cur + dlen > plain.len { break false }
+            let msg = plain[cur..cur + dlen]
+            let uh = decode_hy2_udp_message(msg)?
+            let p_end = uh.payload_off + uh.payload_len
+            if p_end <= msg.len && q.udp_rx.len() < 128u64 {
+                q.udp_rx.push(msg[uh.payload_off..p_end].to_vec())
+            }
+            continue(cur + dlen)
+        }
+        if ftype == 0x10u8 || ftype == 0x12u8 || ftype == 0x13u8 || ftype == 0x14u8 || ftype == 0x16u8 || ftype == 0x17u8 {
+            let (_, l1) = quic_decode_varint(plain, pos + 1u64)?
+            continue(pos + 1u64 + l1)
+        }
+        if ftype == 0x15u8 {
+            let (_, l1) = quic_decode_varint(plain, pos + 1u64)?
+            let (_, l2) = quic_decode_varint(plain, pos + 1u64 + l1)?
+            continue(pos + 1u64 + l1 + l2)
+        }
+        if ftype == 0x11u8 {
+            let (_, l1) = quic_decode_varint(plain, pos + 1u64)?
+            let (_, l2) = quic_decode_varint(plain, pos + 1u64 + l1)?
+            continue(pos + 1u64 + l1 + l2)
+        }
+        if ftype == 0x18u8 {
+            let (_, l1) = quic_decode_varint(plain, pos + 1u64)?
+            let (_, l2) = quic_decode_varint(plain, pos + 1u64 + l1)?
+            let cur = pos + 1u64 + l1 + l2
+            if cur >= plain.len { break false }
+            let cid_len = plain[cur].to_u64()
+            continue(cur + 1u64 + cid_len + 16u64)
+        }
+        if ftype == 0x19u8 {
+            let (_, l1) = quic_decode_varint(plain, pos + 1u64)?
+            continue(pos + 1u64 + l1)
+        }
+        if ftype == 0x1au8 {
+            if pos + 9u64 > plain.len { break false }
+            let ch: [u8; 8] = [0u8; 8]
+            for i in 0..8 { ch[i] = plain[pos + 1u64 + i] }
+            if q.pending_path_resp.len() < 4u64 {
+                q.pending_path_resp.push(ch)
+            }
+            continue(pos + 9u64)
+        }
+        if ftype == 0x1bu8 {
+            if pos + 9u64 > plain.len { break false }
+            continue(pos + 9u64)
+        }
+        if ftype == 0x1cu8 || ftype == 0x1du8 {
+            let (err_code, l1) = quic_decode_varint(plain, pos + 1u64)?
+            let cur = pos + 1u64 + l1
+            if ftype == 0x1cu8 {
+                let (_, lf) = quic_decode_varint(plain, cur)?
+                cur += lf
+            }
+            let (rlen, lr) = quic_decode_varint(plain, cur)?
+            cur += lr
+            let reason = if cur + rlen <= plain.len {
+                std.text.from_utf8_slice(plain[cur..cur + rlen]) catch { std.Malformed { at: _ } => "non-utf8" }
+            } else { "closed" }
+            q.failed_msg = "quic close $err_code: $reason"
+            q.phase = .Closed
+            break false
+        }
+        if ftype == 0x1eu8 {
+            drop_level_unacked(mut q, 1u8)
+            continue(pos + 1u64)
+        }
+        if ftype == 0x05u8 {
+            let (_, l1) = quic_decode_varint(plain, pos + 1u64)?
+            let (_, l2) = quic_decode_varint(plain, pos + 1u64 + l1)?
+            continue(pos + 1u64 + l1 + l2)
+        }
+        q.rx_unk_ft = ftype
+        break true
+    }
+}
+
+pub fn quic_send_app_data(mut q: QuicClient, data: [u8], rand_bytes: [u8]) -> Vec<Vec<u8>> fails { Hy2Error } {
+    quic_send_app_data_at(mut q, data, rand_bytes, 0u64)?
+}
+
+pub fn quic_send_app_data_at(mut q: QuicClient, data: [u8], rand_bytes: [u8], now_ns: u64) -> Vec<Vec<u8>> fails { Hy2Error } {
+    let out: Vec<Vec<u8>> = []
+    if q.phase != .Ready || !q.c_ap.valid {
+        return out
+    }
+    loop (off: u64 = 0u64) {
+        if off >= data.len { break }
+        let rem = data.len - off
+        let n = if rem > 1100u64 { 1100u64 } else { rem }
+        let frames = std.bytes.Bytes.with_capacity(n + 32)
+        push_stream_frame(4u64, q.data_tx_off, data[off..off + n], false, mut frames)?
+        q.data_tx_off += n
+        let pkt = std.bytes.Bytes.with_capacity(1280)
+        let pn = q.pn_ap
+        seal_short_packet(q.dcid.view_of(), q.c_ap, pn, q.c_ap_phase, frames.view_of(), mut pkt)?
+        q.pn_ap += 1u64
+        let one: Vec<Vec<u8>> = []
+        quic_wrap_dgram(mut q, pkt.view_of(), rand_bytes, mut one)
+        if now_ns > 0u64 {
+            record_unacked(mut q, 2u8, pn, now_ns, frames.view_of())
+        }
+        for i in 0..one.len() { out.push(one[i].clone()) }
+        continue(off + n)
+    }
+    out
+}
+
+pub fn quic_send_hy2_udp(mut q: QuicClient, session_id: u32, packet_id: u16, addr: str, payload: [u8], rand_bytes: [u8]) -> Vec<Vec<u8>> fails { Hy2Error } {
+    let out: Vec<Vec<u8>> = []
+    if q.phase != .Ready || !q.c_ap.valid {
+        return out
+    }
+    let msg = std.bytes.Bytes.with_capacity(payload.len + addr.len() + 16)
+    encode_hy2_udp_message(session_id, packet_id, 0u8, 1u8, addr, payload, mut msg)?
+    let fb = std.bytes.Bytes.with_capacity(msg.len() + 8)
+    push_datagram_frame(msg.view_of(), mut fb)?
+    let pkt = std.bytes.Bytes.with_capacity(1280)
+    seal_short_packet(q.dcid.view_of(), q.c_ap, q.pn_ap, q.c_ap_phase, fb.view_of(), mut pkt)?
+    q.pn_ap += 1u64
+    quic_wrap_dgram(mut q, pkt.view_of(), rand_bytes, mut out)
+    out
+}
+
+pub fn quic_on_datagram(mut q: QuicClient, wire: [u8], rand_bytes: [u8], mut out_app: std.bytes.Bytes) -> Vec<Vec<u8>> fails { Tls13Error } {
+    quic_on_datagram_at(mut q, wire, rand_bytes, 0u64, mut out_app)?
+}
+
+priv fn maybe_step_init_hs(mut q: QuicClient) fails { Tls13Error } {
+    if !q.crypto_init.ready.is_empty() && !q.c_hs.valid {
+        if tls13_box_take(q.tls_handle) is .Some(tls_c) {
+            let dummy = std.bytes.Bytes.with_capacity(16)
+            let res: Result<TlsStep, Tls13Error> = try {
+                .Ok(tls13_quic_step(mut tls_c, 0u8, q.crypto_init.ready.view_of(), mut dummy)?)
+            } catch {
+                err => .Err(err),
+            }
+            q.crypto_init.ready.clear()
+            match res {
+                .Err(e) => {
+                    tls_c.wipe()
+                    q.tls_handle = 0u64
+                    fail e
+                },
+                .Ok(_) => {
+                    if tls_c.hs_secrets_ready {
+                        let hl = tls_c.hs_len
+                        q.c_hs.wipe()
+                        q.s_hs.wipe()
+                        q.c_hs = quic_derive_keys_from_secret(tls_c.suite, tls_c.c_hs_traffic[0..hl])
+                        q.s_hs = quic_derive_keys_from_secret(tls_c.suite, tls_c.s_hs_traffic[0..hl])
+                        drop_level_unacked(mut q, 0u8)
+                    }
+                    tls13_box_put(q.tls_handle, move tls_c)
+                },
+            }
+        }
+    }
+}
+
+pub fn quic_on_datagram_at(mut q: QuicClient, wire: [u8], rand_bytes: [u8], now_ns: u64, mut out_app: std.bytes.Bytes) -> Vec<Vec<u8>> fails { Tls13Error } {
+    if wire.len > q.max_rx_wire { q.max_rx_wire = wire.len }
+    let raw = std.mem.replace(mut q.rx_raw, std.bytes.Bytes.new())
+    let dec = std.mem.replace(mut q.rx_dec, std.bytes.Bytes.new())
+    raw.clear()
+    let prep_ok = if q.obfs_mode == "salamander" {
+        salamander_deobfs(q.obfs_password, wire, mut raw) catch {
+            Hy2Error.Truncated {} => { q.rx_raw = move raw; q.rx_dec = move dec; return [] },
+            Hy2Error.BadVarInt {} => { q.rx_raw = move raw; q.rx_dec = move dec; return [] },
+            Hy2Error.PayloadTooLarge {} => { q.rx_raw = move raw; q.rx_dec = move dec; return [] },
+        }
+        true
+    } else if q.obfs_mode == "gecko" {
+        q.gecko_rx.ingest(q.obfs_password, wire, mut raw) catch {
+            Hy2Error.Truncated {} => { q.rx_raw = move raw; q.rx_dec = move dec; return [] },
+            Hy2Error.BadVarInt {} => { q.rx_raw = move raw; q.rx_dec = move dec; return [] },
+            Hy2Error.PayloadTooLarge {} => { q.rx_raw = move raw; q.rx_dec = move dec; return [] },
+        }
+    } else {
+        raw.push_bytes(wire)
+        true
+    }
+    if !prep_ok {
+        q.rx_raw = move raw
+        q.rx_dec = move dec
+        return []
+    }
+    let res: Result<Vec<Vec<u8>>, Tls13Error> = try {
+        .Ok(quic_on_datagram_inner(mut q, raw.view_of(), mut dec, rand_bytes, now_ns, mut out_app)?)
+    } catch {
+        err => .Err(err),
+    }
+    q.rx_raw = move raw
+    q.rx_dec = move dec
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn quic_on_datagram_inner(mut q: QuicClient, rv: [u8], mut dec: std.bytes.Bytes, rand_bytes: [u8], now_ns: u64, mut out_app: std.bytes.Bytes) -> Vec<Vec<u8>> fails { Tls13Error } {
+    let out_dgrams: Vec<Vec<u8>> = []
+    let got_init_pn = false
+    let got_hs_pn = false
+    let got_ap_pn = false
+    let remind_ack = false
+
+    loop (off: u64 = 0u64) {
+        if off >= rv.len { break }
+        let b0 = rv[off]
+        if (b0 & 0x80u8) != 0u8 {
+            let ptype = (b0 >> 4) & 0x03u8
+            if ptype == 0u8 {
+                dec.clear()
+                if unprotect_and_open_long(rv, off, q.s_init, true, q.largest_rx_init, mut dec) is .Some((pn, next_off, new_scid)) {
+                    if pn > q.largest_rx_init { q.largest_rx_init = pn }
+                    q.rx_init_cnt += 1u32
+                    q.rx_ack_init.record(pn)
+                    if !new_scid.is_empty() && q.phase == .Handshaking && !q.c_hs.valid {
+                        q.dcid = move new_scid
+                    }
+                    got_init_pn = true
+                    let _ = process_quic_frames(mut q, 0u8, dec.view_of()) catch {
+                        Hy2Error.Truncated {} => { q.rx_parse_err += 1u32; false },
+                        Hy2Error.BadVarInt {} => { q.rx_parse_err += 1u32; false },
+                        Hy2Error.PayloadTooLarge {} => { q.rx_parse_err += 1u32; false },
+                    }
+                    maybe_step_init_hs(mut q)?
+                    continue(next_off)
+                }
+                break
+            } else if ptype == 2u8 && q.s_hs.valid {
+                dec.clear()
+                if unprotect_and_open_long(rv, off, q.s_hs, false, q.largest_rx_hs, mut dec) is .Some((pn, next_off, _)) {
+                    if pn > q.largest_rx_hs { q.largest_rx_hs = pn }
+                    q.rx_hs_cnt += 1u32
+                    q.rx_ack_hs.record(pn)
+                    got_hs_pn = true
+                    let _ = process_quic_frames(mut q, 1u8, dec.view_of()) catch {
+                        Hy2Error.Truncated {} => { q.rx_parse_err += 1u32; false },
+                        Hy2Error.BadVarInt {} => { q.rx_parse_err += 1u32; false },
+                        Hy2Error.PayloadTooLarge {} => { q.rx_parse_err += 1u32; false },
+                    }
+                    continue(next_off)
+                }
+                break
+            }
+            break
+        } else {
+            if !q.s_ap.valid { break }
+            dec.clear()
+            let (open_res, first_b) = unprotect_and_open_short_ku(mut q, rv[off..rv.len], mut dec)
+            if (first_b & 0x04u8) != 0u8 {
+                q.rx_kp_flip += 1u32
+            }
+            if open_res is .Some(ur) {
+                let pn = ur.pn
+                if pn > q.largest_rx_ap { q.largest_rx_ap = pn }
+                drop_level_unacked(mut q, 1u8)
+                q.pkt_dropped_frame = false
+                let _ = process_quic_frames(mut q, 2u8, dec.view_of()) catch {
+                    Hy2Error.Truncated {} => { q.rx_parse_err += 1u32; false },
+                    Hy2Error.BadVarInt {} => { q.rx_parse_err += 1u32; false },
+                    Hy2Error.PayloadTooLarge {} => { q.rx_parse_err += 1u32; false },
+                }
+                if !q.pkt_dropped_frame {
+                    q.rx_ack_ap.record(pn)
+                    q.rx_ap_since_ack += 1u32
+                    got_ap_pn = true
+                } else {
+                    q.rx_ooo_drop += 1u32
+                    if (q.rx_ooo_drop & 15u32) == 1u32 && !q.rx_ack_ap.ranges.is_empty() {
+                        remind_ack = true
+                    }
+                }
+            } else {
+                q.rx_drop_short += 1u32
+                q.last_drop_b0 = first_b
+                q.last_drop_len = rv.len - off
+            }
+            break
+        }
+    }
+
+    if q.phase == .Closed {
+        fail .Protocol { msg: if q.failed_msg.is_empty() { "quic closed" } else { q.failed_msg.clone() } }
+    }
+
+    maybe_step_init_hs(mut q)?
+
+    let client_fin = std.bytes.Bytes.with_capacity(128)
+    if !q.crypto_hs.ready.is_empty() && q.c_hs.valid && !q.c_ap.valid {
+        if tls13_box_take(q.tls_handle) is .Some(tls_c) {
+            let res: Result<TlsStep, Tls13Error> = try {
+                .Ok(tls13_quic_step(mut tls_c, 1u8, q.crypto_hs.ready.view_of(), mut client_fin)?)
+            } catch {
+                err => .Err(err),
+            }
+            q.crypto_hs.ready.clear()
+            match res {
+                .Err(e) => {
+                    tls_c.wipe()
+                    q.tls_handle = 0u64
+                    fail e
+                },
+                .Ok(step) => {
+                    if step is .Established {
+                        let hl = tls_c.hs_len
+                        q.c_ap.wipe()
+                        q.s_ap.wipe()
+                        q.s_ap_prev.wipe()
+                        q.c_ap = quic_derive_keys_from_secret(tls_c.suite, tls_c.c_ap_traffic[0..hl])
+                        q.s_ap = quic_derive_keys_from_secret(tls_c.suite, tls_c.s_ap_traffic[0..hl])
+                        for i in 0..48 {
+                            q.c_ap_secret[i] = tls_c.c_ap_traffic[i]
+                            q.s_ap_secret[i] = tls_c.s_ap_traffic[i]
+                        }
+                        q.ap_secret_len = hl
+                        q.ap_suite = tls_c.suite
+                        q.c_ap_phase = 0u8
+                        q.s_ap_phase = 0u8
+                        q.s_ap_phase_first_pn = 0u64
+                        drop_level_unacked(mut q, 1u8)
+                        q.phase = .H3Auth
+                    }
+                    tls13_box_put(q.tls_handle, move tls_c)
+                },
+            }
+        }
+    }
+
+    if got_init_pn && !q.c_ap.valid {
+        let fb = std.bytes.Bytes.with_capacity(64)
+        push_ack_ranges_frame(q.rx_ack_init, mut fb) catch { Hy2Error.Truncated {} => fail .Protocol { msg: "ack init" }, Hy2Error.BadVarInt {} => fail .Protocol { msg: "ack init" }, Hy2Error.PayloadTooLarge {} => fail .Protocol { msg: "ack init" } }
+        let pkt = std.bytes.Bytes.with_capacity(1280)
+        seal_long_packet(0xc0u8, q.dcid.view_of(), q.scid.view_of(), true, q.c_init, q.pn_init, fb.view_of(), 0u64, mut pkt) catch { Hy2Error.Truncated {} => fail .Protocol { msg: "ack init" }, Hy2Error.BadVarInt {} => fail .Protocol { msg: "ack init" }, Hy2Error.PayloadTooLarge {} => fail .Protocol { msg: "ack init" } }
+        q.pn_init += 1u64
+        quic_wrap_dgram(mut q, pkt.view_of(), rand_bytes, mut out_dgrams)
+    }
+
+    if (got_hs_pn || !client_fin.is_empty()) && q.c_hs.valid {
+        let fb = std.bytes.Bytes.with_capacity(160)
+        if got_hs_pn {
+            push_ack_ranges_frame(q.rx_ack_hs, mut fb) catch { Hy2Error.Truncated {} => fail .Protocol { msg: "ack hs" }, Hy2Error.BadVarInt {} => fail .Protocol { msg: "ack hs" }, Hy2Error.PayloadTooLarge {} => fail .Protocol { msg: "ack hs" } }
+        }
+        let fin_fb = std.bytes.Bytes.with_capacity(128)
+        if !client_fin.is_empty() {
+            push_crypto_frame(0u64, client_fin.view_of(), mut fin_fb) catch { Hy2Error.Truncated {} => fail .Protocol { msg: "fin" }, Hy2Error.BadVarInt {} => fail .Protocol { msg: "fin" }, Hy2Error.PayloadTooLarge {} => fail .Protocol { msg: "fin" } }
+            fb.push_bytes(fin_fb.view_of())
+        }
+        let pkt = std.bytes.Bytes.with_capacity(1280)
+        let pn = q.pn_hs
+        seal_long_packet(0xe0u8, q.dcid.view_of(), q.scid.view_of(), false, q.c_hs, pn, fb.view_of(), 0u64, mut pkt) catch { Hy2Error.Truncated {} => fail .Protocol { msg: "seal hs" }, Hy2Error.BadVarInt {} => fail .Protocol { msg: "seal hs" }, Hy2Error.PayloadTooLarge {} => fail .Protocol { msg: "seal hs" } }
+        q.pn_hs += 1u64
+        let one: Vec<Vec<u8>> = []
+        quic_wrap_dgram(mut q, pkt.view_of(), rand_bytes, mut one)
+        if !client_fin.is_empty() && now_ns > 0u64 {
+            record_unacked(mut q, 1u8, pn, now_ns, fin_fb.view_of())
+        }
+        for i in 0..one.len() { out_dgrams.push(one[i].clone()) }
+    }
+
+    if q.phase == .H3Auth && !q.ctrl_sent && q.c_ap.valid {
+        q.ctrl_sent = true
+        let ctrl_buf = std.bytes.Bytes.with_capacity(32)
+        ctrl_buf.push_byte(0x00u8)
+        ctrl_buf.push_byte(0x04u8)
+        ctrl_buf.push_byte(0x00u8)
+        let auth_hdr = std.bytes.Bytes.with_capacity(256)
+        hy2_encode_h3_auth_headers(q.auth_password, 0u64, "bcore-pad", mut auth_hdr) catch {
+            Hy2Error.Truncated {} => fail .Protocol { msg: "h3 auth encode" },
+            Hy2Error.BadVarInt {} => fail .Protocol { msg: "h3 auth varint" },
+            Hy2Error.PayloadTooLarge {} => fail .Protocol { msg: "h3 auth size" },
+        }
+        let fb = std.bytes.Bytes.with_capacity(320)
+        push_stream_frame(2u64, 0u64, ctrl_buf.view_of(), false, mut fb) catch { Hy2Error.Truncated {} => fail .Protocol { msg: "ctrl" }, Hy2Error.BadVarInt {} => fail .Protocol { msg: "ctrl" }, Hy2Error.PayloadTooLarge {} => fail .Protocol { msg: "ctrl" } }
+        push_stream_frame(0u64, q.auth_tx_off, auth_hdr.view_of(), true, mut fb) catch { Hy2Error.Truncated {} => fail .Protocol { msg: "auth" }, Hy2Error.BadVarInt {} => fail .Protocol { msg: "auth" }, Hy2Error.PayloadTooLarge {} => fail .Protocol { msg: "auth" } }
+        q.auth_tx_off += auth_hdr.len()
+        let pkt = std.bytes.Bytes.with_capacity(1280)
+        let pn = q.pn_ap
+        seal_short_packet(q.dcid.view_of(), q.c_ap, pn, q.c_ap_phase, fb.view_of(), mut pkt) catch { Hy2Error.Truncated {} => fail .Protocol { msg: "seal h3" }, Hy2Error.BadVarInt {} => fail .Protocol { msg: "seal h3" }, Hy2Error.PayloadTooLarge {} => fail .Protocol { msg: "seal h3" } }
+        q.pn_ap += 1u64
+        let one: Vec<Vec<u8>> = []
+        quic_wrap_dgram(mut q, pkt.view_of(), rand_bytes, mut one)
+        if now_ns > 0u64 {
+            record_unacked(mut q, 2u8, pn, now_ns, fb.view_of())
+        }
+        for i in 0..one.len() { out_dgrams.push(one[i].clone()) }
+    }
+
+    if q.phase == .H3Auth && !q.auth_rx.ready.is_empty() {
+        let st_opt = hy2_decode_h3_auth_status(q.auth_rx.ready.view_of()) catch {
+            Hy2Error.Truncated {} => .None,
+            Hy2Error.BadVarInt {} => fail .Protocol { msg: "hy2 bad auth response" },
+            Hy2Error.PayloadTooLarge {} => fail .Protocol { msg: "hy2 auth overflow" },
+        }
+        if st_opt is .Some(code) {
+            if code != 233u16 {
+                let hx = hy2_h3_header_hex(q.auth_rx.ready.view_of())
+                q.phase = .Closed
+                fail .Protocol { msg: "hy2 auth rejected: $code (hdr=$hx)" }
+            }
+            if q.target_addr_str.is_empty() {
+                q.phase = .Ready
+            } else {
+                let req = std.bytes.Bytes.with_capacity(128)
+                hy2_encode_tcp_request(q.target_addr_str, [], mut req) catch {
+                    Hy2Error.Truncated {} => fail .Protocol { msg: "hy2 req encode" },
+                    Hy2Error.BadVarInt {} => fail .Protocol { msg: "hy2 req varint" },
+                    Hy2Error.PayloadTooLarge {} => fail .Protocol { msg: "hy2 req size" },
+                }
+                let fb = std.bytes.Bytes.with_capacity(200)
+                push_stream_frame(4u64, q.data_tx_off, req.view_of(), false, mut fb) catch { Hy2Error.Truncated {} => fail .Protocol { msg: "hy2 tcp" }, Hy2Error.BadVarInt {} => fail .Protocol { msg: "hy2 tcp" }, Hy2Error.PayloadTooLarge {} => fail .Protocol { msg: "hy2 tcp" } }
+                q.data_tx_off += req.len()
+                let pkt = std.bytes.Bytes.with_capacity(1280)
+                let pn = q.pn_ap
+                seal_short_packet(q.dcid.view_of(), q.c_ap, pn, q.c_ap_phase, fb.view_of(), mut pkt) catch { Hy2Error.Truncated {} => fail .Protocol { msg: "seal tcp" }, Hy2Error.BadVarInt {} => fail .Protocol { msg: "seal tcp" }, Hy2Error.PayloadTooLarge {} => fail .Protocol { msg: "seal tcp" } }
+                q.pn_ap += 1u64
+                let one: Vec<Vec<u8>> = []
+                quic_wrap_dgram(mut q, pkt.view_of(), rand_bytes, mut one)
+                if now_ns > 0u64 {
+                    record_unacked(mut q, 2u8, pn, now_ns, fb.view_of())
+                }
+                for i in 0..one.len() { out_dgrams.push(one[i].clone()) }
+                q.phase = .TcpOpening
+            }
+        }
+    }
+
+    if q.phase == .TcpOpening && !q.app_rx.ready.is_empty() {
+        let resp_opt = hy2_decode_tcp_response(q.app_rx.ready.view_of()) catch {
+            Hy2Error.Truncated {} => .None,
+            Hy2Error.BadVarInt {} => fail .Protocol { msg: "hy2 bad tcp resp" },
+            Hy2Error.PayloadTooLarge {} => fail .Protocol { msg: "hy2 tcp resp overflow" },
+        }
+        if resp_opt is .Some((st_code, msg, consumed)) {
+            if st_code != 0u8 {
+                q.phase = .Closed
+                fail .Protocol { msg: "hy2 tcp refused: $msg" }
+            }
+            q.app_rx.ready.consume(consumed)
+            q.phase = .Ready
+        }
+    }
+
+    if q.phase == .Ready && !q.app_rx.ready.is_empty() {
+        out_app.push_bytes(q.app_rx.ready.view_of())
+        q.app_rx.ready.clear()
+    }
+
+    let need_path_resp = !q.pending_path_resp.is_empty()
+    let need_max_data = q.rx_data_consumed + QUIC_INIT_MAX_DATA / 2u64 >= q.rx_data_limit
+    let need_max_s4 = q.rx_s4_consumed + QUIC_INIT_MAX_STREAM_DATA / 2u64 >= q.rx_s4_limit
+    let batch_ack_due = remind_ack || (got_ap_pn && out_dgrams.is_empty() && (q.rx_ap_since_ack >= 4u32 || q.largest_rx_ap <= 8u64 || q.phase != .Ready))
+    if q.c_ap.valid && (batch_ack_due || need_path_resp || need_max_data || need_max_s4) {
+        let fb = std.bytes.Bytes.with_capacity(320)
+        if q.rx_ap_since_ack > 0u32 || remind_ack {
+            if remind_ack && q.rx_ap_since_ack == 0u32 { q.remind_tx += 1u32 }
+            push_ack_ranges_frame(q.rx_ack_ap, mut fb) catch { Hy2Error.Truncated {} => fail .Protocol { msg: "ack ap" }, Hy2Error.BadVarInt {} => fail .Protocol { msg: "ack ap" }, Hy2Error.PayloadTooLarge {} => fail .Protocol { msg: "ack ap" } }
+            q.rx_ap_since_ack = 0u32
+        }
+        if need_path_resp {
+            let resps = std.mem.replace(mut q.pending_path_resp, [])
+            for i in 0..resps.len() {
+                fb.push_byte(0x1bu8)
+                fb.push_bytes(resps[i])
+            }
+        }
+        let flow_fb = std.bytes.Bytes.with_capacity(32)
+        if need_max_data {
+            q.rx_data_limit = q.rx_data_consumed + QUIC_INIT_MAX_DATA
+            push_max_data_frame(q.rx_data_limit, mut flow_fb) catch { Hy2Error.Truncated {} => fail .Protocol { msg: "max_data" }, Hy2Error.BadVarInt {} => fail .Protocol { msg: "max_data" }, Hy2Error.PayloadTooLarge {} => fail .Protocol { msg: "max_data" } }
+        }
+        if need_max_s4 {
+            q.rx_s4_limit = q.rx_s4_consumed + QUIC_INIT_MAX_STREAM_DATA
+            q.ms4_tx += 1u32
+            push_max_stream_data_frame(4u64, q.rx_s4_limit, mut flow_fb) catch { Hy2Error.Truncated {} => fail .Protocol { msg: "max_s4" }, Hy2Error.BadVarInt {} => fail .Protocol { msg: "max_s4" }, Hy2Error.PayloadTooLarge {} => fail .Protocol { msg: "max_s4" } }
+        }
+        if !flow_fb.is_empty() {
+            fb.push_bytes(flow_fb.view_of())
+        }
+        let pkt = std.bytes.Bytes.with_capacity(1280)
+        let pn = q.pn_ap
+        seal_short_packet(q.dcid.view_of(), q.c_ap, pn, q.c_ap_phase, fb.view_of(), mut pkt) catch { Hy2Error.Truncated {} => fail .Protocol { msg: "seal ap ack" }, Hy2Error.BadVarInt {} => fail .Protocol { msg: "seal ap ack" }, Hy2Error.PayloadTooLarge {} => fail .Protocol { msg: "seal ap ack" } }
+        q.pn_ap += 1u64
+        let one: Vec<Vec<u8>> = []
+        quic_wrap_dgram(mut q, pkt.view_of(), rand_bytes, mut one)
+        if !flow_fb.is_empty() && now_ns > 0u64 {
+            record_unacked(mut q, 2u8, pn, now_ns, flow_fb.view_of())
+        }
+        for i in 0..one.len() { out_dgrams.push(one[i].clone()) }
+    }
+
+    out_dgrams
+}
+
+pub fn quic_flush_ack(mut q: QuicClient, rand_bytes: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if q.phase == .Closed || !q.c_ap.valid || q.rx_ap_since_ack == 0u32 {
+        return out
+    }
+    let fb = std.bytes.Bytes.with_capacity(96)
+    let ok = try {
+        push_ack_ranges_frame(q.rx_ack_ap, mut fb)?
+        true
+    } catch {
+        Hy2Error.Truncated {} => false,
+        Hy2Error.BadVarInt {} => false,
+        Hy2Error.PayloadTooLarge {} => false,
+    }
+    if !ok || fb.is_empty() {
+        return out
+    }
+    let pkt = std.bytes.Bytes.with_capacity(1280)
+    let s_ok = try {
+        seal_short_packet(q.dcid.view_of(), q.c_ap, q.pn_ap, q.c_ap_phase, fb.view_of(), mut pkt)?
+        true
+    } catch {
+        Hy2Error.Truncated {} => false,
+        Hy2Error.BadVarInt {} => false,
+        Hy2Error.PayloadTooLarge {} => false,
+    }
+    if !s_ok {
+        return out
+    }
+    q.pn_ap += 1u64
+    q.rx_ap_since_ack = 0u32
+    quic_wrap_dgram(mut q, pkt.view_of(), rand_bytes, mut out)
+    out
+}

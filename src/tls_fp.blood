@@ -1,0 +1,344 @@
+namespace bcore
+
+@derive(Copy, Eq)
+pub enum TlsFp {
+    Chrome
+    Ios
+    Safari
+}
+
+pub enum RealityError {
+    BadPublicKey
+    BadShortId
+    CryptoFailed
+}
+
+pub fn reality_derive_auth_key(eph_priv: [u8; 32], server_pub: [u8; 32], client_random_prefix: [u8]) -> [u8; 32] fails { RealityError } {
+    let shared = try {
+        std.crypto.x25519_shared(eph_priv, server_pub)?
+    } catch {
+        std.crypto.X25519Error.LowOrderPoint {} => fail .BadPublicKey,
+    }
+    let prk = std.crypto.hkdf_sha256_extract(client_random_prefix, shared)
+    let okm: [u8; 32] = [0u8; 32]
+    let info = std.bytes.of_str("REALITY")
+    try {
+        std.crypto.hkdf_sha256_expand_into(prk, info.view_of(), mut okm)?
+    } catch {
+        std.crypto.HkdfError.OutputTooLong {} => fail .CryptoFailed,
+    }
+    okm
+}
+
+pub fn reality_seal_session_id(auth_key: [u8; 32], nonce12: [u8; 12], aad_hello: [u8], ver_major: u8, ver_minor: u8, ver_patch: u8, timestamp_s: u32, short_id: [u8; 8]) -> [u8; 32] fails { RealityError } {
+    let plain = std.bytes.Bytes.with_capacity(16)
+    plain.push_byte(ver_major)
+    plain.push_byte(ver_minor)
+    plain.push_byte(ver_patch)
+    plain.push_byte(0u8)
+    plain.push_u32_be(timestamp_s)
+    plain.push_bytes(short_id)
+    let sealed = std.bytes.Bytes.with_capacity(32)
+    try {
+        std.crypto.aes_gcm_seal(auth_key, nonce12, aad_hello, plain.view_of(), mut sealed)?
+    } catch {
+        std.crypto.AeadError.BadTag {} => fail .CryptoFailed,
+        std.crypto.AeadError.InvalidKeyLength {} => fail .CryptoFailed,
+        std.crypto.AeadError.InvalidNonceLength {} => fail .CryptoFailed,
+        std.crypto.AeadError.InputTooLong {} => fail .CryptoFailed,
+    }
+    if sealed.len() != 32u64 {
+        fail .CryptoFailed
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = sealed.byte(i)
+    }
+    out
+}
+
+pub fn parse_reality_pubkey(s: str) -> [u8; 32] fails { RealityError } {
+    let t = s.trim()
+    let bs = std.bytes.of_str(t)
+    let v_opt: Option<Vec<u8>> = try {
+        .Some(std.enc.base64_decode_vec(bs.view_of(), std.enc.Base64.UrlNoPad)?)
+    } catch {
+        std.Malformed { at: _ } => .None,
+    }
+    let raw = match move v_opt {
+        .Some(v) => move v,
+        .None => try {
+            std.enc.base64_decode_vec(bs.view_of(), std.enc.Base64.Standard)?
+        } catch {
+            std.Malformed { at: _ } => fail .BadPublicKey,
+        },
+    }
+    if raw.len() != 32u64 {
+        fail .BadPublicKey
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 { out[i] = raw[i] }
+    out
+}
+
+pub fn parse_reality_short_id(s: str) -> [u8; 8] fails { RealityError } {
+    let t = s.trim()
+    if t.is_empty() {
+        return [0u8; 8]
+    }
+    let raw = try {
+        std.enc.hex_decode_vec(t)?
+    } catch {
+        std.Malformed { at: _ } => fail .BadShortId,
+    }
+    if raw.len() > 8u64 {
+        fail .BadShortId
+    }
+    let out: [u8; 8] = [0u8; 8]
+    for i in 0..raw.len() { out[i] = raw[i] }
+    out
+}
+
+priv fn der_read_tlv(buf: [u8], pos: u64) -> Option<(u8, u64, u64, u64)> {
+    if pos + 2u64 > buf.len {
+        return .None
+    }
+    let tag = buf[pos]
+    let l0 = buf[pos + 1u64]
+    if l0 < 0x80u8 {
+        let len = l0.to_u64()
+        let v0 = pos + 2u64
+        if v0 + len > buf.len { return .None }
+        return .Some((tag, v0, len, v0 + len))
+    }
+    let nbytes = (l0 & 0x7fu8).to_u64()
+    if nbytes == 0u64 || nbytes > 4u64 || pos + 2u64 + nbytes > buf.len {
+        return .None
+    }
+    let len: u64 = 0u64
+    for i in 0..nbytes {
+        len = (len << 8) | buf[pos + 2u64 + i].to_u64()
+    }
+    let v0 = pos + 2u64 + nbytes
+    if v0 + len > buf.len {
+        return .None
+    }
+    .Some((tag, v0, len, v0 + len))
+}
+
+priv fn eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn reality_verify_and_extract_ed25519(auth_key: [u8; 32], leaf_der: [u8]) -> Option<[u8; 32]> {
+    let .Some((t0, v0, l0, _)) = der_read_tlv(leaf_der, 0u64) else { return .None }
+    if t0 != 0x30u8 { return .None }
+    let cert_end = v0 + l0
+    let .Some((tt, tv, tl, t_next)) = der_read_tlv(leaf_der, v0) else { return .None }
+    if tt != 0x30u8 { return .None }
+    let .Some((ta, _, _, a_next)) = der_read_tlv(leaf_der, t_next) else { return .None }
+    if ta != 0x30u8 || a_next >= cert_end { return .None }
+    let .Some((ts, sv, sl, _)) = der_read_tlv(leaf_der, a_next) else { return .None }
+    if ts != 0x03u8 || sl != 65u64 || leaf_der[sv] != 0u8 { return .None }
+    let cert_sig = leaf_der[sv + 1u64..sv + 65u64]
+
+    let tbs_end = tv + tl
+    let ed_oid: [u8; 3] = [0x2bu8, 0x65u8, 0x70u8]
+    let pub_opt: Option<[u8; 32]> = loop (p: u64 = tv, idx: u64 = 0u64) {
+        if p >= tbs_end { break .None }
+        let .Some((tag, ev, el, nxt)) = der_read_tlv(leaf_der, p) else { break .None }
+        if tag == 0x30u8 && idx >= 5u64 {
+            if der_read_tlv(leaf_der, ev) is .Some((atag, av, _, anxt)) {
+                if atag == 0x30u8 {
+                    if der_read_tlv(leaf_der, av) is .Some((ot, ov, ol, _)) {
+                        if ot == 0x06u8 && eq_bytes(leaf_der[ov..ov + ol], ed_oid) {
+                            if der_read_tlv(leaf_der, anxt) is .Some((bt, bv, bl, _)) {
+                                if bt == 0x03u8 && bl == 33u64 && leaf_der[bv] == 0u8 && anxt + 35u64 <= ev + el {
+                                    let pk: [u8; 32] = [0u8; 32]
+                                    for i in 0..32 { pk[i] = leaf_der[bv + 1u64 + i] }
+                                    break .Some(pk)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        continue(nxt, idx + 1u64)
+    }
+    let .Some(ed_pub) = pub_opt else { return .None }
+    if std.crypto.hmac_sha512_verify(auth_key, ed_pub, cert_sig) {
+        .Some(ed_pub)
+    } else {
+        .None
+    }
+}
+
+pub fn reality_verify_cert_hmac(auth_key: [u8; 32], leaf_der: [u8]) -> bool {
+    reality_verify_and_extract_ed25519(auth_key, leaf_der).is_some()
+}
+
+priv fn push_ext(mut out: std.bytes.Bytes, ext_type: u16, body: [u8]) {
+    out.push_u16_be(ext_type)
+    out.push_u16_be(body.len.to_u16())
+    out.push_bytes(body)
+}
+
+pub fn build_client_hello(fp: TlsFp, sni: str, alpn: [str], client_random: [u8; 32], session_id: [u8; 32], key_share_pub: [u8; 32]) -> Vec<u8> {
+    build_client_hello_ext(fp, sni, alpn, client_random, session_id, key_share_pub, [])
+}
+
+pub fn build_client_hello_quic(sni: str, alpn: [str], client_random: [u8; 32], key_share_pub: [u8; 32], extra_exts: [u8]) -> Vec<u8> {
+    build_client_hello_full(.Chrome, sni, alpn, client_random, [0u8; 32], key_share_pub, extra_exts, true)
+}
+
+pub fn build_client_hello_ext(fp: TlsFp, sni: str, alpn: [str], client_random: [u8; 32], session_id: [u8; 32], key_share_pub: [u8; 32], extra_exts: [u8]) -> Vec<u8> {
+    build_client_hello_full(fp, sni, alpn, client_random, session_id, key_share_pub, extra_exts, false)
+}
+
+priv fn build_client_hello_full(fp: TlsFp, sni: str, alpn: [str], client_random: [u8; 32], session_id: [u8; 32], key_share_pub: [u8; 32], extra_exts: [u8], raw_quic: bool) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(512)
+    body.push_u16_be(0x0303u16)
+    body.push_bytes(client_random)
+    if raw_quic {
+        body.push_byte(0u8)
+    } else {
+        body.push_byte(32u8)
+        body.push_bytes(session_id)
+    }
+
+    let ciphers = std.bytes.Bytes.with_capacity(36)
+    if raw_quic {
+        ciphers.push_u16_be(0x1301u16)
+        ciphers.push_u16_be(0x1302u16)
+        ciphers.push_u16_be(0x1303u16)
+    } else {
+        match fp {
+            .Chrome => {
+                ciphers.push_u16_be(0x2a2au16)
+                ciphers.push_u16_be(0x1301u16)
+                ciphers.push_u16_be(0x1302u16)
+                ciphers.push_u16_be(0x1303u16)
+                ciphers.push_u16_be(0xc02bu16)
+                ciphers.push_u16_be(0xc02fu16)
+                ciphers.push_u16_be(0xc02cu16)
+                ciphers.push_u16_be(0xc030u16)
+                ciphers.push_u16_be(0xcca9u16)
+                ciphers.push_u16_be(0xcca8u16)
+                ciphers.push_u16_be(0xc013u16)
+                ciphers.push_u16_be(0xc014u16)
+                ciphers.push_u16_be(0x009cu16)
+                ciphers.push_u16_be(0x009du16)
+                ciphers.push_u16_be(0x002fu16)
+                ciphers.push_u16_be(0x0035u16)
+            },
+            .Ios | .Safari => {
+                ciphers.push_u16_be(0x1a1au16)
+                ciphers.push_u16_be(0x1301u16)
+                ciphers.push_u16_be(0x1302u16)
+                ciphers.push_u16_be(0x1303u16)
+                ciphers.push_u16_be(0xc02cu16)
+                ciphers.push_u16_be(0xc02bu16)
+                ciphers.push_u16_be(0xcca9u16)
+                ciphers.push_u16_be(0xc030u16)
+                ciphers.push_u16_be(0xc02fu16)
+                ciphers.push_u16_be(0xcca8u16)
+                ciphers.push_u16_be(0xc00au16)
+                ciphers.push_u16_be(0xc009u16)
+                ciphers.push_u16_be(0xc014u16)
+                ciphers.push_u16_be(0xc013u16)
+            },
+        }
+    }
+    body.push_u16_be(ciphers.len().to_u16())
+    body.push_bytes(ciphers.view_of())
+    body.push_byte(1u8)
+    body.push_byte(0u8)
+
+    let exts = std.bytes.Bytes.with_capacity(384)
+    if !raw_quic && fp == .Chrome {
+        push_ext(mut exts, 0x0a0au16, [])
+    }
+    if !sni.is_empty() {
+        let sb: [u8] = sni
+        let sni_b = std.bytes.Bytes.with_capacity(sb.len + 5)
+        sni_b.push_u16_be((sb.len + 3).to_u16())
+        sni_b.push_byte(0u8)
+        sni_b.push_u16_be(sb.len.to_u16())
+        sni_b.push_bytes(sb)
+        push_ext(mut exts, 0x0000u16, sni_b.view_of())
+    }
+    if !raw_quic {
+        push_ext(mut exts, 0x0017u16, [])
+        push_ext(mut exts, 0xff01u16, [0u8])
+    }
+    let sg = std.bytes.Bytes.with_capacity(12)
+    sg.push_u16_be(8u16)
+    sg.push_u16_be(0x001du16)
+    sg.push_u16_be(0x0017u16)
+    sg.push_u16_be(0x0018u16)
+    sg.push_u16_be(0x0019u16)
+    push_ext(mut exts, 0x000au16, sg.view_of())
+    if !raw_quic {
+        push_ext(mut exts, 0x000bu16, [1u8, 0u8])
+    }
+    if alpn.len > 0u64 {
+        let ap = std.bytes.Bytes.with_capacity(32)
+        for i in 0..alpn.len {
+            let ab: [u8] = alpn[i]
+            ap.push_byte(ab.len.to_u8())
+            ap.push_bytes(ab)
+        }
+        let abuf = std.bytes.Bytes.with_capacity(ap.len() + 2)
+        abuf.push_u16_be(ap.len().to_u16())
+        abuf.push_bytes(ap.view_of())
+        push_ext(mut exts, 0x0010u16, abuf.view_of())
+    }
+    let sa = std.bytes.Bytes.with_capacity(24)
+    sa.push_u16_be(18u16)
+    sa.push_u16_be(0x0403u16)
+    sa.push_u16_be(0x0804u16)
+    sa.push_u16_be(0x0401u16)
+    sa.push_u16_be(0x0503u16)
+    sa.push_u16_be(0x0805u16)
+    sa.push_u16_be(0x0501u16)
+    sa.push_u16_be(0x0806u16)
+    sa.push_u16_be(0x0601u16)
+    sa.push_u16_be(0x0807u16)
+    push_ext(mut exts, 0x000du16, sa.view_of())
+    push_ext(mut exts, 0x002du16, [1u8, 1u8])
+    let sv = std.bytes.Bytes.with_capacity(8)
+    if raw_quic {
+        sv.push_byte(2u8)
+        sv.push_u16_be(0x0304u16)
+    } else {
+        sv.push_byte(4u8)
+        sv.push_u16_be(0x0304u16)
+        sv.push_u16_be(0x0303u16)
+    }
+    push_ext(mut exts, 0x002bu16, sv.view_of())
+    let ks = std.bytes.Bytes.with_capacity(40)
+    ks.push_u16_be(36u16)
+    ks.push_u16_be(0x001du16)
+    ks.push_u16_be(32u16)
+    ks.push_bytes(key_share_pub)
+    push_ext(mut exts, 0x0033u16, ks.view_of())
+    if extra_exts.len > 0u64 {
+        exts.push_bytes(extra_exts)
+    }
+    body.push_u16_be(exts.len().to_u16())
+    body.push_bytes(exts.view_of())
+
+    let hs = std.bytes.Bytes.with_capacity(body.len() + 9)
+    hs.push_byte(0x16u8)
+    hs.push_u16_be(0x0301u16)
+    hs.push_u16_be((body.len() + 4).to_u16())
+    hs.push_byte(0x01u8)
+    hs.push_u24_be(body.len().to_u32())
+    hs.push_bytes(body.view_of())
+    hs.into_vec()
+}

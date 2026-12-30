@@ -1,0 +1,11 @@
+Package {
+    name: "bcore"
+    version: "0.1.0"
+    entry: "bcore.main"
+    caps: [.Fs, .Net, .Clock, .Env, .Stdio, .Random, .Scheduler]
+    ffi: Ffi {
+        symbols: ["bcore_tproxy_*"]
+        linux: Link { c_sources: ["src/tproxy_shim.c"] }
+    }
+    deps: [Dep { name: "yaml", source: .Blood }, Dep { name: "trie", source: .Blood }, Dep { name: "cache", source: .Blood }, Dep { name: "regex", source: .Blood }, Dep { name: "tls", source: .Blood, caps: [.Fs] }]
+}

@@ -1,0 +1,757 @@
+namespace bcore
+
+pub const CORE_VERSION: str = "bcore 0.1.0"
+
+pub struct ConnSummary {
+    pub id: u64
+    pub host: str
+    pub port: u16
+    pub network: str
+    pub rule: str
+    pub chain: str
+    pub upload: u64
+    pub download: u64
+}
+
+pub struct ProviderSummary {
+    pub name: str
+    pub kind: str
+    pub proxies: Vec<str>
+}
+
+pub struct ProxyLeafInfo {
+    pub name: str
+    pub kind: str
+}
+
+pub struct RuleProvSummary {
+    pub name: str
+    pub behavior: str
+    pub format: str
+}
+
+pub struct ApiState {
+    pub secret: str
+    pub cors_origins: Vec<str>
+    pub mode: str
+    pub allow_lan: bool
+    pub bind_address: str
+    pub ipv6: bool
+    pub unified_delay: bool
+    pub log_level: str
+    pub mixed_port: u16
+    pub redir_port: u16
+    pub tproxy_port: u16
+    pub groups: Vec<ProxyGroup>
+    pub proxy_leaves: Vec<ProxyLeafInfo>
+    pub health: Map<str, NodeHealth>
+    pub rules: Vec<RuleEntry>
+    pub providers: Vec<ProviderSummary>
+    pub rule_providers: Vec<RuleProvSummary>
+    pub active_conns: u64
+    pub total_conns: u64
+    pub total_up: u64
+    pub total_down: u64
+    pub conn_list: Vec<ConnSummary>
+    pub kill_ids: Vec<u64>
+    pub kill_all: bool
+    pub probe_requests: Vec<(str, str, u32)>
+}
+
+pub struct ApiResponse {
+    pub status: u16
+    pub body: str
+    pub origin_echo: str
+}
+
+priv fn json_esc(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte('"')
+    let bs: [u8] = s
+    for i in 0..bs.len {
+        let ch = bs[i]
+        if ch == '"' {
+            b.push_str("\\\"")
+        } else if ch == '\\' {
+            b.push_str("\\\\")
+        } else if ch == '\n' {
+            b.push_str("\\n")
+        } else if ch == '\r' {
+            b.push_str("\\r")
+        } else if ch == '\t' {
+            b.push_str("\\t")
+        } else if ch < 0x20u8 {
+            b.push_str("\\u00")
+            b.push_byte(std.enc.hex_digit_lower((ch >> 4).to_u64()))
+            b.push_byte(std.enc.hex_digit_lower((ch & 0x0fu8).to_u64()))
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.push_byte('"')
+}
+
+priv fn group_kind_str(k: GroupKind) -> str {
+    match k {
+        .Select => "Selector",
+        .UrlTest => "URLTest",
+        .Fallback => "Fallback",
+    }
+}
+
+priv fn leaf_kind_str(k: str) -> str {
+    let low = std.text.ascii_lower_str(k)
+    if low == "vless" {
+        "Vless"
+    } else if low == "vmess" {
+        "Vmess"
+    } else if low == "anytls" {
+        "AnyTLS"
+    } else if low == "hysteria2" {
+        "Hysteria2"
+    } else if low == "direct" {
+        "Direct"
+    } else if low == "reject" {
+        "Reject"
+    } else {
+        k.clone()
+    }
+}
+
+priv fn push_health_history(mut b: std.bytes.Bytes, health: Map<str, NodeHealth>, name: str, now_ns: u64) {
+    b.push_str(",\"alive\":")
+    let alive = match health.get_view(name) {
+        .Some(hv) => hv.is_available(now_ns),
+        .None => true,
+    }
+    b.push_str(if alive { "true" } else { "false" })
+    b.push_str(",\"history\":")
+    match health.get_view(name) {
+        .Some(hv) => {
+            if hv.last_delay_ms > 0u32 {
+                b.push_str("[{\"delay\":")
+                b.push_u64(hv.last_delay_ms.to_u64())
+                b.push_str("}]")
+            } else {
+                b.push_str("[]")
+            }
+        },
+        .None => b.push_str("[]"),
+    }
+}
+
+priv fn format_group_json(mut b: std.bytes.Bytes, g: ProxyGroup, health: Map<str, NodeHealth>, now_ns: u64) {
+    b.push_str("{\"name\":")
+    json_esc(mut b, g.name)
+    b.push_str(",\"type\":")
+    json_esc(mut b, group_kind_str(g.kind))
+    b.push_str(",\"hidden\":")
+    b.push_str(if g.hidden { "true" } else { "false" })
+    b.push_str(",\"alive\":true,\"history\":[]")
+    b.push_str(",\"now\":")
+    let cur = g.pick(health, now_ns) ?? ""
+    json_esc(mut b, cur)
+    if g.fixed is .Some(pin) {
+        b.push_str(",\"fixed\":")
+        json_esc(mut b, pin)
+    }
+    b.push_str(",\"all\":[")
+    for i in 0..g.members.len() {
+        if i > 0 { b.push_byte(',') }
+        json_esc(mut b, g.members[i])
+    }
+    b.push_str("]}")
+}
+
+priv fn find_group_idx(groups: [ProxyGroup], name: str) -> Option<u64> {
+    for i in 0..groups.len {
+        if groups[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn pct_decode(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    loop (i: u64 = 0) {
+        if i >= bs.len {
+            break
+        }
+        if bs[i] == '%' && i + 2 < bs.len {
+            let hi = std.enc.hex_nibble(bs[i + 1])
+            let lo = std.enc.hex_nibble(bs[i + 2])
+            if hi is .Some(h) {
+                if lo is .Some(l) {
+                    out.push_byte((h << 4) | l)
+                    continue(i + 3)
+                }
+            }
+        }
+        out.push_byte(bs[i])
+        continue(i + 1)
+    }
+    try { out.into_str()? } catch { std.Malformed { at: _ } => s.clone() }
+}
+
+pub fn split_path_query(raw: str) -> (str, str) {
+    let q_opt: Option<u64> = try { .Some(raw.find("?")?) } catch { std.NotFound {} => .None }
+    match q_opt {
+        .Some(qi) => (raw[0..qi].clone(), raw[qi + 1..raw.len()].clone()),
+        .None => (raw.clone(), ""),
+    }
+}
+
+pub fn query_param(query: str, key: str) -> str {
+    if query.is_empty() || key.is_empty() {
+        return ""
+    }
+    let parts = query.split("&")
+    for i in 0..parts.len() {
+        let p = parts[i]
+        let eq_opt: Option<u64> = try { .Some(p.find("=")?) } catch { std.NotFound {} => .None }
+        if eq_opt is .Some(eq) {
+            if p[0..eq] == key {
+                return pct_decode(p[eq + 1..p.len()].clone())
+            }
+        }
+    }
+    ""
+}
+
+pub fn api_auth_ok(secret: str, auth_header: str, query: str) -> bool {
+    if secret.is_empty() {
+        return true
+    }
+    if auth_header == "Bearer $secret" {
+        return true
+    }
+    let tok = query_param(query, "token")
+    !tok.is_empty() && tok == secret
+}
+
+pub fn sanitize_ui_rel_path(raw_path: str) -> Option<str> {
+    let (clean, _) = split_path_query(raw_path)
+    if !clean.starts_with("/ui/") {
+        return .None
+    }
+    let raw_rel = clean[4..clean.len()].clone()
+    let rel = pct_decode(raw_rel)
+    if rel.is_empty() {
+        return .Some("index.html")
+    }
+    if rel.starts_with("/") || rel.contains("..") || rel.contains("\\") || rel.contains(":") {
+        return .None
+    }
+    let bs: [u8] = rel
+    for i in 0..bs.len {
+        if bs[i] == 0u8 { return .None }
+    }
+    .Some(move rel)
+}
+
+pub fn mime_type_for_path(p: str) -> str {
+    let low = std.text.ascii_lower_str(p)
+    if low.ends_with(".html") || low.ends_with(".htm") {
+        "text/html; charset=utf-8"
+    } else if low.ends_with(".js") || low.ends_with(".mjs") {
+        "application/javascript; charset=utf-8"
+    } else if low.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if low.ends_with(".json") || low.ends_with(".webmanifest") {
+        "application/json; charset=utf-8"
+    } else if low.ends_with(".svg") {
+        "image/svg+xml"
+    } else if low.ends_with(".png") {
+        "image/png"
+    } else if low.ends_with(".jpg") || low.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if low.ends_with(".webp") {
+        "image/webp"
+    } else if low.ends_with(".ico") {
+        "image/x-icon"
+    } else if low.ends_with(".woff2") {
+        "font/woff2"
+    } else if low.ends_with(".ttf") {
+        "font/ttf"
+    } else if low.ends_with(".txt") || low.ends_with(".md") {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+pub fn ws_encode_server_text_frame(payload: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte(0x81u8)
+    let n = payload.len
+    if n <= 125u64 {
+        out.push_byte(n.to_u8())
+    } else if n <= 65535u64 {
+        out.push_byte(126u8)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(127u8)
+        out.push_u64_be(n)
+    }
+    out.push_bytes(payload)
+}
+
+pub fn ws_build_101_response(sec_ws_key: str) -> Vec<u8> {
+    let accept = ws_compute_accept(sec_ws_key)
+    let out = std.bytes.Bytes.with_capacity(160)
+    out.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    out.push_str(accept)
+    out.push_str("\r\n\r\n")
+    out.into_vec()
+}
+
+pub fn format_traffic_json(up: u64, down: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_str("{\"up\":")
+    b.push_u64(up)
+    b.push_str(",\"down\":")
+    b.push_u64(down)
+    b.push_byte('}')
+    try { b.into_str()? } catch { std.Malformed { at: _ } => "{\"up\":0,\"down\":0}" }
+}
+
+pub fn format_memory_json(inuse: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_str("{\"inuse\":")
+    b.push_u64(inuse)
+    b.push_str(",\"oslimit\":0}")
+    try { b.into_str()? } catch { std.Malformed { at: _ } => "{\"inuse\":0,\"oslimit\":0}" }
+}
+
+pub fn parse_probe_url(raw_url: str) -> (str, u16, str) {
+    let u = raw_url.trim()
+    if u.is_empty() {
+        return ("www.gstatic.com", 80u16, "/generate_204")
+    }
+    let rest = if u.starts_with("http://") {
+        u[7..u.len()].clone()
+    } else if u.starts_with("https://") {
+        u[8..u.len()].clone()
+    } else {
+        u.clone()
+    }
+    let slash_opt: Option<u64> = try { .Some(rest.find("/")?) } catch { std.NotFound {} => .None }
+    let (hostport, path) = match slash_opt {
+        .Some(si) => (rest[0..si].clone(), rest[si..rest.len()].clone()),
+        .None => (rest, "/generate_204"),
+    }
+    let col_opt: Option<u64> = try { .Some(hostport.find(":")?) } catch { std.NotFound {} => .None }
+    let (host, port) = match col_opt {
+        .Some(ci) => {
+            let h = hostport[0..ci].clone()
+            let ps = hostport[ci + 1..hostport.len()].clone()
+            let p_n = try { std.num.parse_u64(ps)? } catch { std.Malformed { at: _ } => 80u64, std.Overflow {} => 80u64 }
+            let final_p = if u.starts_with("https://") && p_n == 443u64 { 80u64 } else if p_n == 0u64 || p_n > 65535u64 { 80u64 } else { p_n }
+            (h, final_p.to_u16())
+        },
+        .None => (hostport, 80u16),
+    }
+    if host.is_empty() {
+        ("www.gstatic.com", 80u16, "/generate_204")
+    } else {
+        (move host, port, if path.is_empty() { "/" } else { move path })
+    }
+}
+
+pub fn parse_http_status_code(resp: [u8]) -> Option<u16> {
+    if resp.len < 12u64 {
+        return .None
+    }
+    if resp[0] != 'H' || resp[1] != 'T' || resp[2] != 'T' || resp[3] != 'P' || resp[4] != '/' {
+        return .None
+    }
+    let sp = std.bytes.find_byte(resp, 0u64, resp.len, ' ')
+    if sp + 4u64 > resp.len {
+        return .None
+    }
+    let d0 = resp[sp + 1u64]
+    let d1 = resp[sp + 2u64]
+    let d2 = resp[sp + 3u64]
+    if d0 < '0' || d0 > '9' || d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9' {
+        return .None
+    }
+    let code = (d0 - '0').to_u16() * 100u16 + (d1 - '0').to_u16() * 10u16 + (d2 - '0').to_u16()
+    .Some(code)
+}
+
+pub fn format_group_delay_json(done: Map<str, u32>) -> str {
+    let b = std.bytes.Bytes.with_capacity(256)
+    b.push_byte('{')
+    let keys = done.keys_view()
+    let wrote = 0u64
+    for i in 0..keys.len {
+        if done.get_view(keys[i]) is .Some(dv) {
+            if wrote > 0u64 { b.push_byte(',') }
+            json_esc(mut b, keys[i])
+            b.push_byte(':')
+            b.push_u64(dv.to_u64())
+            wrote += 1u64
+        }
+    }
+    b.push_byte('}')
+    try { b.into_str()? } catch { std.Malformed { at: _ } => "{}" }
+}
+
+pub fn format_connections_json(st: ApiState, mem_inuse: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(256)
+    b.push_str("{\"uploadTotal\":")
+    b.push_u64(st.total_up)
+    b.push_str(",\"downloadTotal\":")
+    b.push_u64(st.total_down)
+    b.push_str(",\"memory\":")
+    b.push_u64(mem_inuse)
+    b.push_str(",\"active\":")
+    b.push_u64(st.active_conns)
+    b.push_str(",\"total\":")
+    b.push_u64(st.total_conns)
+    b.push_str(",\"connections\":[")
+    for i in 0..st.conn_list.len() {
+        if i > 0 { b.push_byte(',') }
+        let cs = st.conn_list[i]
+        b.push_str("{\"id\":")
+        json_esc(mut b, "${cs.id}")
+        b.push_str(",\"metadata\":{\"network\":")
+        json_esc(mut b, cs.network)
+        b.push_str(",\"type\":\"Proxy\",\"sourceIP\":\"\",\"destinationIP\":\"\",\"host\":")
+        json_esc(mut b, cs.host)
+        b.push_str(",\"destinationPort\":")
+        json_esc(mut b, "${cs.port}")
+        b.push_str("},\"upload\":")
+        b.push_u64(cs.upload)
+        b.push_str(",\"download\":")
+        b.push_u64(cs.download)
+        b.push_str(",\"start\":\"\",\"chains\":[")
+        json_esc(mut b, cs.chain)
+        b.push_str("],\"rule\":")
+        json_esc(mut b, cs.rule)
+        b.push_str(",\"rulePayload\":\"\"}")
+    }
+    b.push_str("]}")
+    try { b.into_str()? } catch { std.Malformed { at: _ } => "{}" }
+}
+
+pub fn check_cors(origin: str, allowed: [str]) -> str {
+    if origin.is_empty() {
+        return ""
+    }
+    for i in 0..allowed.len {
+        if allowed[i] == "*" || allowed[i] == origin {
+            return origin.clone()
+        }
+    }
+    ""
+}
+
+priv fn extract_json_name(body: str) -> Option<str> {
+    let bytes = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let name_cur = try { cur.field("name")? } catch { std.json.Bad { .. } => return .None }
+    try { .Some(name_cur.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn handle_api_request(mut st: ApiState, method: str, raw_path: str, auth_header: str, origin: str, body: str, now_ns: u64) -> ApiResponse {
+    let echo = check_cors(origin, st.cors_origins.view_of())
+    let (path, query) = split_path_query(raw_path)
+    if method == "OPTIONS" {
+        return ApiResponse { status: 204u16, body: "", origin_echo: move echo }
+    }
+    if !api_auth_ok(st.secret, auth_header, query) {
+        return ApiResponse { status: 401u16, body: "{\"message\":\"Unauthorized\"}", origin_echo: move echo }
+    }
+    if method == "GET" && path == "/version" {
+        let b = std.bytes.Bytes.with_capacity(64)
+        b.push_str("{\"meta\":true,\"version\":")
+        json_esc(mut b, CORE_VERSION)
+        b.push_byte('}')
+        let s = try { b.into_str()? } catch { std.Malformed { at: _ } => "{}" }
+        return ApiResponse { status: 200u16, body: move s, origin_echo: move echo }
+    }
+    if method == "GET" && path == "/configs" {
+        let b = std.bytes.Bytes.with_capacity(256)
+        b.push_str("{\"mixed-port\":")
+        b.push_u64(st.mixed_port.to_u64())
+        b.push_str(",\"redir-port\":")
+        b.push_u64(st.redir_port.to_u64())
+        b.push_str(",\"tproxy-port\":")
+        b.push_u64(st.tproxy_port.to_u64())
+        b.push_str(",\"allow-lan\":")
+        b.push_str(if st.allow_lan { "true" } else { "false" })
+        b.push_str(",\"bind-address\":")
+        json_esc(mut b, if st.bind_address.is_empty() { "*" } else { st.bind_address })
+        b.push_str(",\"ipv6\":")
+        b.push_str(if st.ipv6 { "true" } else { "false" })
+        b.push_str(",\"unified-delay\":")
+        b.push_str(if st.unified_delay { "true" } else { "false" })
+        b.push_str(",\"mode\":")
+        json_esc(mut b, st.mode)
+        b.push_str(",\"log-level\":")
+        json_esc(mut b, st.log_level)
+        b.push_str(",\"tun\":{\"enable\":false}}")
+        let s = try { b.into_str()? } catch { std.Malformed { at: _ } => "{}" }
+        return ApiResponse { status: 200u16, body: move s, origin_echo: move echo }
+    }
+    if method == "PATCH" && path == "/configs" {
+        let bytes = std.bytes.of_str(body)
+        let cur = std.json.Cursor.new(bytes.view_of())
+        let m_opt: Option<str> = try {
+            let mc = cur.field("mode")?
+            .Some(mc.as_str()?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if m_opt is .Some(nm) {
+            st.mode = std.text.ascii_lower_str(nm)
+        }
+        return ApiResponse { status: 204u16, body: "", origin_echo: move echo }
+    }
+    if method == "GET" && path == "/providers/proxies" {
+        let leaf_kinds: Map<str, str> = Map.new()
+        for k in 0..st.proxy_leaves.len() {
+            leaf_kinds.insert(st.proxy_leaves[k].name.clone(), st.proxy_leaves[k].kind.clone())
+        }
+        let b = std.bytes.Bytes.with_capacity(512)
+        b.push_str("{\"providers\":{")
+        for i in 0..st.providers.len() {
+            if i > 0 { b.push_byte(',') }
+            let pv = st.providers[i]
+            json_esc(mut b, pv.name)
+            b.push_str(":{\"name\":")
+            json_esc(mut b, pv.name)
+            b.push_str(",\"type\":\"Proxy\",\"vehicleType\":")
+            json_esc(mut b, pv.kind)
+            b.push_str(",\"proxies\":[")
+            for j in 0..pv.proxies.len() {
+                if j > 0 { b.push_byte(',') }
+                let pn = pv.proxies[j]
+                b.push_str("{\"name\":")
+                json_esc(mut b, pn)
+                b.push_str(",\"type\":")
+                let kt = match leaf_kinds.get_view(pn) {
+                    .Some(kv) => leaf_kind_str(kv.to_owned()),
+                    .None => "Unknown",
+                }
+                json_esc(mut b, kt)
+                push_health_history(mut b, st.health, pn, now_ns)
+                b.push_byte('}')
+            }
+            b.push_str("]}")
+        }
+        b.push_str("}}")
+        let s = try { b.into_str()? } catch { std.Malformed { at: _ } => "{}" }
+        return ApiResponse { status: 200u16, body: move s, origin_echo: move echo }
+    }
+    if method == "GET" && path == "/providers/rules" {
+        let b = std.bytes.Bytes.with_capacity(256)
+        b.push_str("{\"providers\":{")
+        for i in 0..st.rule_providers.len() {
+            if i > 0 { b.push_byte(',') }
+            let rp = st.rule_providers[i]
+            json_esc(mut b, rp.name)
+            b.push_str(":{\"name\":")
+            json_esc(mut b, rp.name)
+            b.push_str(",\"type\":\"Rule\",\"behavior\":")
+            json_esc(mut b, rp.behavior)
+            b.push_str(",\"format\":")
+            json_esc(mut b, rp.format)
+            b.push_str(",\"vehicleType\":\"File\",\"ruleCount\":0}")
+        }
+        b.push_str("}}")
+        let s = try { b.into_str()? } catch { std.Malformed { at: _ } => "{}" }
+        return ApiResponse { status: 200u16, body: move s, origin_echo: move echo }
+    }
+    if method == "GET" && path == "/traffic" {
+        return ApiResponse { status: 200u16, body: format_traffic_json(st.total_up, st.total_down), origin_echo: move echo }
+    }
+    if method == "GET" && path == "/memory" {
+        return ApiResponse { status: 200u16, body: format_memory_json(0u64), origin_echo: move echo }
+    }
+    if method == "GET" && path == "/logs" {
+        return ApiResponse { status: 200u16, body: "{\"logs\":[]}", origin_echo: move echo }
+    }
+    if method == "GET" && path == "/proxies" {
+        let seen: Set<str> = Set.new()
+        let _ = seen.insert("DIRECT")
+        let _ = seen.insert("REJECT")
+        let b = std.bytes.Bytes.with_capacity(1024)
+        b.push_str("{\"proxies\":{\"DIRECT\":{\"name\":\"DIRECT\",\"type\":\"Direct\",\"alive\":true,\"history\":[],\"all\":[]},\"REJECT\":{\"name\":\"REJECT\",\"type\":\"Reject\",\"alive\":true,\"history\":[],\"all\":[]}")
+        for i in 0..st.groups.len() {
+            let gn = st.groups[i].name
+            let _ = seen.insert(gn.clone())
+            b.push_byte(',')
+            json_esc(mut b, gn)
+            b.push_byte(':')
+            format_group_json(mut b, st.groups[i], st.health, now_ns)
+        }
+        for i in 0..st.proxy_leaves.len() {
+            let pl = st.proxy_leaves[i]
+            if seen.contains(pl.name) { continue }
+            let _ = seen.insert(pl.name.clone())
+            b.push_byte(',')
+            json_esc(mut b, pl.name)
+            b.push_str(":{\"name\":")
+            json_esc(mut b, pl.name)
+            b.push_str(",\"type\":")
+            json_esc(mut b, leaf_kind_str(pl.kind))
+            push_health_history(mut b, st.health, pl.name, now_ns)
+            b.push_byte('}')
+        }
+        b.push_str("}}")
+        let s = try { b.into_str()? } catch { std.Malformed { at: _ } => "{}" }
+        return ApiResponse { status: 200u16, body: move s, origin_echo: move echo }
+    }
+    if path.starts_with("/proxies/") {
+        let raw_no_q = path[9..path.len()].clone()
+        if raw_no_q.ends_with("/delay") && method == "GET" {
+            let p_name = pct_decode(raw_no_q[0..raw_no_q.len() - 6u64].clone())
+            let delay = match st.health.get_view(p_name) {
+                .Some(hv) => hv.last_delay_ms,
+                .None => 0u32,
+            }
+            if delay > 0u32 {
+                let b = std.bytes.Bytes.with_capacity(32)
+                b.push_str("{\"delay\":")
+                b.push_u64(delay.to_u64())
+                b.push_byte('}')
+                let s = try { b.into_str()? } catch { std.Malformed { at: _ } => "{}" }
+                return ApiResponse { status: 200u16, body: move s, origin_echo: move echo }
+            }
+            return ApiResponse { status: 503u16, body: "{\"message\":\"No delay sample yet\"}", origin_echo: move echo }
+        }
+        let name = pct_decode(raw_no_q)
+        let .Some(idx) = find_group_idx(st.groups.view_of(), name) else {
+            return ApiResponse { status: 404u16, body: "{\"message\":\"Proxy not found\"}", origin_echo: move echo }
+        }
+        if method == "GET" {
+            let b = std.bytes.Bytes.with_capacity(256)
+            format_group_json(mut b, st.groups[idx], st.health, now_ns)
+            let s = try { b.into_str()? } catch { std.Malformed { at: _ } => "{}" }
+            return ApiResponse { status: 200u16, body: move s, origin_echo: move echo }
+        }
+        if method == "PUT" {
+            let .Some(target) = extract_json_name(body) else {
+                return ApiResponse { status: 400u16, body: "{\"message\":\"Missing name\"}", origin_echo: move echo }
+            }
+            let g = st.groups.get_cloned(idx) ?? ProxyGroup.new("", .Select)
+            if !g.select_manual(target) {
+                return ApiResponse { status: 400u16, body: "{\"message\":\"Selector not found\"}", origin_echo: move echo }
+            }
+            try {
+                let _ = Vec.replace(mut st.groups, idx, move g)?
+            } catch {
+                std.NotFound {} => return ApiResponse { status: 500u16, body: "{\"message\":\"Group index missing\"}", origin_echo: move echo },
+            }
+            return ApiResponse { status: 204u16, body: "", origin_echo: move echo }
+        }
+        if method == "DELETE" {
+            let g = st.groups.get_cloned(idx) ?? ProxyGroup.new("", .Select)
+            g.clear_fixed()
+            try {
+                let _ = Vec.replace(mut st.groups, idx, move g)?
+            } catch {
+                std.NotFound {} => return ApiResponse { status: 500u16, body: "{\"message\":\"Group index missing\"}", origin_echo: move echo },
+            }
+            return ApiResponse { status: 204u16, body: "", origin_echo: move echo }
+        }
+    }
+    if method == "GET" && path == "/rules" {
+        let b = std.bytes.Bytes.with_capacity(512)
+        b.push_str("{\"rules\":[")
+        for i in 0..st.rules.len() {
+            if i > 0 { b.push_byte(',') }
+            b.push_str("{\"type\":\"Rule\",\"payload\":")
+            json_esc(mut b, st.rules[i].raw)
+            b.push_str(",\"proxy\":")
+            json_esc(mut b, st.rules[i].target)
+            b.push_str(",\"size\":0}")
+        }
+        b.push_str("]}")
+        let s = try { b.into_str()? } catch { std.Malformed { at: _ } => "{}" }
+        return ApiResponse { status: 200u16, body: move s, origin_echo: move echo }
+    }
+    if method == "GET" && path == "/connections" {
+        return ApiResponse { status: 200u16, body: format_connections_json(st, 0u64), origin_echo: move echo }
+    }
+    if method == "DELETE" && path == "/connections" {
+        st.kill_all = true
+        return ApiResponse { status: 204u16, body: "", origin_echo: move echo }
+    }
+    if method == "DELETE" && path.starts_with("/connections/") {
+        let id_s = path[13..path.len()].clone()
+        let id_opt: Option<u64> = try { .Some(std.num.parse_u64(id_s)?) } catch { std.Malformed { at: _ } => .None, std.Overflow {} => .None }
+        if id_opt is .Some(cid) {
+            st.kill_ids.push(cid)
+            return ApiResponse { status: 204u16, body: "", origin_echo: move echo }
+        }
+        return ApiResponse { status: 400u16, body: "{\"message\":\"Invalid connection id\"}", origin_echo: move echo }
+    }
+    ApiResponse { status: 404u16, body: "{\"message\":\"Not found\"}", origin_echo: move echo }
+}
+
+priv fn http_reason(status: u16) -> str {
+    if status == 200u16 {
+        "OK"
+    } else if status == 204u16 {
+        "No Content"
+    } else if status == 302u16 {
+        "Found"
+    } else if status == 400u16 {
+        "Bad Request"
+    } else if status == 401u16 {
+        "Unauthorized"
+    } else if status == 404u16 {
+        "Not Found"
+    } else if status == 503u16 {
+        "Service Unavailable"
+    } else if status == 504u16 {
+        "Gateway Timeout"
+    } else {
+        "Error"
+    }
+}
+
+pub fn render_http_response(resp: ApiResponse) -> Vec<u8> {
+    let reason = http_reason(resp.status)
+    let out = std.bytes.Bytes.with_capacity(resp.body.len() + 224)
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(resp.status.to_u64())
+    out.push_byte(' ')
+    out.push_str(reason)
+    out.push_str("\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ")
+    out.push_u64(resp.body.len())
+    if !resp.origin_echo.is_empty() {
+        out.push_str("\r\nAccess-Control-Allow-Origin: ")
+        out.push_str(resp.origin_echo)
+        out.push_str("\r\nAccess-Control-Allow-Methods: GET, PUT, PATCH, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nVary: Origin")
+    }
+    out.push_str("\r\n\r\n")
+    out.push_str(resp.body)
+    out.into_vec()
+}
+
+pub fn render_binary_http_response(status: u16, content_type: str, cache_control: str, location: str, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(body.len + 256)
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_byte(' ')
+    out.push_str(http_reason(status))
+    out.push_str("\r\nContent-Type: ")
+    out.push_str(content_type)
+    if !cache_control.is_empty() {
+        out.push_str("\r\nCache-Control: ")
+        out.push_str(cache_control)
+    }
+    if !location.is_empty() {
+        out.push_str("\r\nLocation: ")
+        out.push_str(location)
+    }
+    out.push_str("\r\nConnection: close\r\nContent-Length: ")
+    out.push_u64(body.len)
+    out.push_str("\r\n\r\n")
+    out.push_bytes(body)
+    out.into_vec()
+}

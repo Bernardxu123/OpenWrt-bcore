@@ -1,0 +1,273 @@
+namespace bcore
+
+@derive(Copy, Eq)
+pub enum BreakerState {
+    Closed
+    Open
+    HalfOpen
+}
+
+pub struct NodeHealth {
+    pub name: str
+    pub state: BreakerState
+    pub consec_fail: u32
+    pub consec_ok: u32
+    pub last_delay_ms: u32
+    pub open_until_ns: u64
+    pub backoff_s: u64
+}
+
+pub fn NodeHealth.new(name: str) -> NodeHealth {
+    NodeHealth {
+        name: name.clone(),
+        state: .Closed,
+        consec_fail: 0u32,
+        consec_ok: 0u32,
+        last_delay_ms: 0u32,
+        open_until_ns: 0u64,
+        backoff_s: 1u64,
+    }
+}
+
+pub fn NodeHealth.is_available(h: NodeHealth, now_ns: u64) -> bool {
+    match h.state {
+        .Closed => true,
+        .HalfOpen => true,
+        .Open => now_ns >= h.open_until_ns,
+    }
+}
+
+pub fn NodeHealth.record_ok(mut h: NodeHealth, delay_ms: u32) {
+    h.last_delay_ms = delay_ms
+    h.consec_fail = 0u32
+    h.consec_ok += 1u32
+    h.state = .Closed
+    h.backoff_s = 1u64
+    h.open_until_ns = 0u64
+}
+
+pub fn NodeHealth.record_fail(mut h: NodeHealth, max_failed: u32, now_ns: u64) {
+    h.last_delay_ms = 0u32
+    h.consec_ok = 0u32
+    h.consec_fail += 1u32
+    let threshold = if max_failed == 0u32 { 1u32 } else { max_failed }
+    if h.consec_fail >= threshold || h.state == .HalfOpen {
+        h.state = .Open
+        h.open_until_ns = now_ns + h.backoff_s * 1_000_000_000u64
+        let next = h.backoff_s * 2u64
+        h.backoff_s = if next > 30u64 { 30u64 } else { next }
+    }
+}
+
+pub fn NodeHealth.maybe_half_open(mut h: NodeHealth, now_ns: u64) -> bool {
+    match h.state {
+        .Open => {
+            if now_ns >= h.open_until_ns {
+                h.state = .HalfOpen
+                true
+            } else {
+                false
+            }
+        },
+        _ => false,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum GroupKind {
+    Select
+    UrlTest
+    Fallback
+}
+
+pub struct ProxyGroup {
+    pub name: str
+    pub kind: GroupKind
+    pub hidden: bool
+    pub lazy: bool
+    pub interval_s: u32
+    pub timeout_ms: u32
+    pub tolerance_ms: u32
+    pub expected_status: u16
+    pub max_failed_times: u32
+    pub url: str
+    pub members: Vec<str>
+    pub selected: str
+    pub fixed: Option<str>
+}
+
+pub fn ProxyGroup.new(name: str, kind: GroupKind) -> ProxyGroup {
+    ProxyGroup {
+        name: name.clone(),
+        kind: kind,
+        hidden: false,
+        lazy: true,
+        interval_s: 300u32,
+        timeout_ms: 3000u32,
+        tolerance_ms: 0u32,
+        expected_status: 204u16,
+        max_failed_times: 2u32,
+        url: "https://www.gstatic.com/generate_204",
+        members: [],
+        selected: "",
+        fixed: .None,
+    }
+}
+
+pub fn ProxyGroup.has_member(g: ProxyGroup, candidate: str) -> bool {
+    for i in 0..g.members.len() {
+        if g.members[i] == candidate {
+            return true
+        }
+    }
+    false
+}
+
+pub fn ProxyGroup.select_manual(mut g: ProxyGroup, candidate: str) -> bool {
+    if !g.has_member(candidate) {
+        return false
+    }
+    match g.kind {
+        .Select => {
+            g.selected = candidate.clone()
+            true
+        },
+        .Fallback => {
+            g.fixed = .Some(candidate.clone())
+            g.selected = candidate.clone()
+            true
+        },
+        .UrlTest => {
+            g.fixed = .Some(candidate.clone())
+            g.selected = candidate.clone()
+            true
+        },
+    }
+}
+
+pub fn ProxyGroup.clear_fixed(mut g: ProxyGroup) {
+    g.fixed = .None
+}
+
+pub fn ProxyGroup.pick(g: ProxyGroup, health: Map<str, NodeHealth>, now_ns: u64) -> Option<str> {
+    if g.members.is_empty() {
+        return .None
+    }
+    match g.kind {
+        .Select => {
+            if !g.selected.is_empty() {
+                .Some(g.selected.clone())
+            } else {
+                .Some(g.members[0].clone())
+            }
+        },
+        .Fallback => {
+            if g.fixed is .Some(pin) {
+                if g.has_member(pin) {
+                    return .Some(pin.clone())
+                }
+            }
+            for i in 0..g.members.len() {
+                let m = g.members[i]
+                let ok = match health.get_view(m) {
+                    .Some(h) => h.is_available(now_ns),
+                    .None => true,
+                }
+                if ok {
+                    return .Some(m.clone())
+                }
+            }
+            .Some(g.members[0].clone())
+        },
+        .UrlTest => {
+            if g.fixed is .Some(pin) {
+                if g.has_member(pin) {
+                    return .Some(pin.clone())
+                }
+            }
+            let best_name: str = ""
+            let best_delay: u32 = std.u32.MAX
+            let chosen = loop (i: u64 = 0, bn: str = best_name, bd: u32 = best_delay) {
+                if i >= g.members.len() {
+                    break (bn, bd)
+                }
+                let m = g.members[i]
+                match health.get_view(m) {
+                    .Some(h) => {
+                        if h.is_available(now_ns) && h.last_delay_ms > 0u32 && h.last_delay_ms < bd {
+                            continue(i + 1, m.clone(), h.last_delay_ms)
+                        } else {
+                            continue(i + 1, bn, bd)
+                        }
+                    },
+                    .None => continue(i + 1, bn, bd),
+                }
+            }
+            let (cand_name, cand_delay) = chosen
+            if cand_name.is_empty() {
+                for i in 0..g.members.len() {
+                    let m = g.members[i]
+                    let ok = match health.get_view(m) {
+                        .Some(h) => h.is_available(now_ns),
+                        .None => true,
+                    }
+                    if ok {
+                        return .Some(m.clone())
+                    }
+                }
+                return .Some(g.members[0].clone())
+            }
+            if !g.selected.is_empty() && g.has_member(g.selected) {
+                if health.get_view(g.selected) is .Some(cur_h) {
+                    if cur_h.is_available(now_ns) && cur_h.last_delay_ms > 0u32 && cand_delay + g.tolerance_ms >= cur_h.last_delay_ms {
+                        return .Some(g.selected.clone())
+                    }
+                }
+            }
+            .Some(cand_name)
+        },
+    }
+}
+
+pub fn record_node_ok(mut health: Map<str, NodeHealth>, name: str, delay_ms: u32) {
+    let h = health.remove(name.clone()) ?? NodeHealth.new(name)
+    h.record_ok(delay_ms)
+    health.insert(name.clone(), move h)
+}
+
+pub fn record_node_fail(mut health: Map<str, NodeHealth>, name: str, max_failed: u32, now_ns: u64) {
+    let h = health.remove(name.clone()) ?? NodeHealth.new(name)
+    h.record_fail(max_failed, now_ns)
+    health.insert(name.clone(), move h)
+}
+
+pub fn resolve_target_node(groups: [ProxyGroup], mut health: Map<str, NodeHealth>, start: str, now_ns: u64) -> str {
+    loop (cur: str = start.clone(), depth: u64 = 0u64) {
+        if depth >= 16u64 || cur == "DIRECT" || cur == "REJECT" {
+            break cur
+        }
+        let g_idx: Option<u64> = loop (i: u64 = 0u64) {
+            if i >= groups.len { break .None }
+            if groups[i].name == cur { break .Some(i) }
+            continue(i + 1u64)
+        }
+        let .Some(idx) = g_idx else { break cur }
+        let g = groups[idx]
+        for j in 0..g.members.len() {
+            let m = g.members[j]
+            if health.get_view(m) is .Some(hv) {
+                if hv.state == .Open && now_ns >= hv.open_until_ns {
+                    if health.remove(m.clone()) is .Some(h) {
+                        let _ = h.maybe_half_open(now_ns)
+                        health.insert(m.clone(), move h)
+                    }
+                }
+            }
+        }
+        let .Some(next) = g.pick(health, now_ns) else { break cur }
+        if next == cur {
+            break cur
+        }
+        continue(next, depth + 1u64)
+    }
+}

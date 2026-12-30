@@ -1,0 +1,813 @@
+namespace bcore
+
+pub struct ListenerConfig {
+    pub name: str
+    pub kind: str
+    pub listen: str
+    pub port: u16
+    pub proxy: str
+    pub users: Vec<ProxyUser>
+}
+
+pub struct ProxyNodeConfig {
+    pub name: str
+    pub kind: str
+    pub server: str
+    pub port: u16
+    pub uuid: str
+    pub password: str
+    pub tls: bool
+    pub sni: str
+    pub alpn: Vec<str>
+    pub network: str
+    pub flow: str
+    pub obfs: str
+    pub client_fp: str
+    pub reality: bool
+    pub skip_cert_verify: bool
+    pub ca_file: str
+    pub udp: bool
+    pub cipher: str
+    pub ws_path: str
+    pub ws_host: str
+    pub max_early_data: u32
+    pub early_data_header: str
+    pub alter_id: u32
+    pub reality_public_key: str
+    pub reality_short_id: str
+    pub obfs_password: str
+    pub obfs_min_size: u16
+    pub obfs_max_size: u16
+}
+
+pub struct ProxyNameReplace {
+    pub pattern: str
+    pub target: str
+}
+
+pub struct ProxyProviderConfig {
+    pub name: str
+    pub kind: str
+    pub path: str
+    pub url: str
+    pub filter: str
+    pub exclude_filter: str
+    pub interval_s: u32
+    pub override_prefix: str
+    pub override_suffix: str
+    pub name_replaces: Vec<ProxyNameReplace>
+    pub loaded_nodes: Vec<str>
+}
+
+pub struct GroupExpandSpec {
+    pub group_idx: u64
+    pub use_providers: Vec<str>
+    pub filter: str
+    pub exclude_filter: str
+    pub include_all: bool
+}
+
+pub struct RuleProviderConfig {
+    pub name: str
+    pub kind: str
+    pub behavior: str
+    pub format: str
+    pub path: str
+    pub inline_payload: Vec<str>
+}
+
+pub struct DnsConfig {
+    pub enable: bool
+    pub listen: str
+    pub ipv6: bool
+    pub enhanced_mode: str
+    pub fake_ip_range: str
+    pub fake_ip_ttl: u32
+    pub cache_max_size: u64
+    pub cache_algorithm: str
+    pub fake_ip_filters: Vec<str>
+    pub fake_ip_filter_rules: Vec<FakeIpFilterRule>
+    pub ns_policies: Vec<NameserverPolicyEntry>
+    pub nameservers: Vec<str>
+}
+
+pub struct CoreConfig {
+    pub mode: str
+    pub log_level: str
+    pub ipv6: bool
+    pub unified_delay: bool
+    pub mixed_port: u16
+    pub redir_port: u16
+    pub tproxy_port: u16
+    pub allow_lan: bool
+    pub bind_address: str
+    pub routing_mark: i32
+    pub keep_alive_idle: u32
+    pub keep_alive_interval: u32
+    pub external_controller: str
+    pub external_ui: str
+    pub secret: str
+    pub cors_origins: Vec<str>
+    pub hosts: Map<str, std.sys.Ipv4Addr>
+    pub dns: DnsConfig
+    pub proxies: Vec<ProxyNodeConfig>
+    pub proxy_providers: Vec<ProxyProviderConfig>
+    pub groups: Vec<ProxyGroup>
+    pub group_expands: Vec<GroupExpandSpec>
+    pub rule_providers: Vec<RuleProviderConfig>
+    pub rules: Vec<RuleEntry>
+    pub listeners: Vec<ListenerConfig>
+}
+
+pub struct ConfigReport {
+    pub ok: bool
+    pub errors: Vec<str>
+}
+
+priv fn doc_resolve(doc: yaml.Doc, id: yaml.NodeId) -> yaml.NodeId {
+    let mut_b: u64 = 64u64
+    doc.resolve_with_budget(id, mut mut_b) ?? id
+}
+
+priv fn doc_get(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<yaml.NodeId> {
+    let r = doc_resolve(doc, map_id)
+    let .Some(val) = doc.get(r, key) else { return .None }
+    .Some(doc_resolve(doc, val))
+}
+
+priv fn doc_str(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    let r = doc_resolve(doc, id)
+    doc.as_str(r) ?? ""
+}
+
+priv fn doc_bool(doc: yaml.Doc, id: yaml.NodeId, fallback: bool) -> bool {
+    let r = doc_resolve(doc, id)
+    doc.as_bool(r) ?? fallback
+}
+
+priv fn doc_u64(doc: yaml.Doc, id: yaml.NodeId, fallback: u64) -> u64 {
+    let r = doc_resolve(doc, id)
+    doc.as_u64(r) ?? fallback
+}
+
+priv fn doc_str_list(doc: yaml.Doc, id: yaml.NodeId) -> Vec<str> {
+    let r = doc_resolve(doc, id)
+    let out: Vec<str> = []
+    let n = doc.child_count(r)
+    for i in 0..n {
+        if doc.at(r, i) is .Some(item) {
+            let s = doc_str(doc, item)
+            if !s.is_empty() {
+                out.push(move s)
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_group_kind(s: str) -> GroupKind {
+    let low = std.text.ascii_lower_str(s)
+    if low == "url-test" {
+        .UrlTest
+    } else if low == "fallback" {
+        .Fallback
+    } else {
+        .Select
+    }
+}
+
+priv fn parse_fake_ip_filter_line(raw: str) -> Option<FakeIpFilterRule> {
+    let t = raw.trim()
+    if t.is_empty() {
+        return .None
+    }
+    if t.contains(",") {
+        let .Some(entry) = parse_rule_line(t) else { return .None }
+        let tgt = std.text.ascii_lower_str(entry.target)
+        let use_fake = tgt == "fake-ip"
+        return .Some(FakeIpFilterRule { cond: entry.cond, use_fake_ip: use_fake })
+    }
+    if t.starts_with("rule-set:") {
+        return .Some(FakeIpFilterRule {
+            cond: .RuleSetRef { name: t[9..t.len()].clone(), no_resolve: true },
+            use_fake_ip: false,
+        })
+    }
+    if t.starts_with("+.") || t.starts_with("*.") {
+        return .Some(FakeIpFilterRule {
+            cond: .DomainSuffix { value: std.text.ascii_lower_str(t[2..t.len()].clone()) },
+            use_fake_ip: false,
+        })
+    }
+    .Some(FakeIpFilterRule {
+        cond: .Domain { value: std.text.ascii_lower_str(t) },
+        use_fake_ip: false,
+    })
+}
+
+priv fn parse_dns_section(doc: yaml.Doc, root: yaml.NodeId) -> DnsConfig {
+    let cfg = DnsConfig {
+        enable: false,
+        listen: "[::]:1053",
+        ipv6: true,
+        enhanced_mode: "fake-ip",
+        fake_ip_range: "198.18.0.1/16",
+        fake_ip_ttl: 1u32,
+        cache_max_size: 8192u64,
+        cache_algorithm: "arc",
+        fake_ip_filters: [],
+        fake_ip_filter_rules: [],
+        ns_policies: [],
+        nameservers: [],
+    }
+    let .Some(dn) = doc_get(doc, root, "dns") else { return cfg }
+    if doc_get(doc, dn, "enable") is .Some(v) { cfg.enable = doc_bool(doc, v, false) }
+    if doc_get(doc, dn, "listen") is .Some(v) { cfg.listen = doc_str(doc, v) }
+    if doc_get(doc, dn, "ipv6") is .Some(v) { cfg.ipv6 = doc_bool(doc, v, true) }
+    if doc_get(doc, dn, "enhanced-mode") is .Some(v) { cfg.enhanced_mode = doc_str(doc, v) }
+    if doc_get(doc, dn, "fake-ip-range") is .Some(v) { cfg.fake_ip_range = doc_str(doc, v) }
+    if doc_get(doc, dn, "fake-ip-ttl") is .Some(v) { cfg.fake_ip_ttl = doc_u64(doc, v, 1u64).to_u32() }
+    if doc_get(doc, dn, "cache-max-size") is .Some(v) { cfg.cache_max_size = doc_u64(doc, v, 8192u64) }
+    if doc_get(doc, dn, "cache-algorithm") is .Some(v) { cfg.cache_algorithm = doc_str(doc, v) }
+    if doc_get(doc, dn, "fake-ip-filter") is .Some(v) {
+        let list = doc_str_list(doc, v)
+        for i in 0..list.len() {
+            if parse_fake_ip_filter_line(list[i]) is .Some(r) {
+                cfg.fake_ip_filter_rules.push(move r)
+            }
+        }
+        cfg.fake_ip_filters = move list
+    }
+    if doc_get(doc, dn, "nameserver-policy") is .Some(np) {
+        let entries = map_entries_keys(doc, np)
+        for i in 0..entries.len() {
+            let (pat, val) = entries[i]
+            let servers = doc_str_list(doc, val)
+            if !servers.is_empty() {
+                cfg.ns_policies.push(NameserverPolicyEntry { pattern: pat.clone(), servers: move servers })
+            }
+        }
+    }
+    if doc_get(doc, dn, "nameserver") is .Some(v) { cfg.nameservers = doc_str_list(doc, v) }
+    cfg
+}
+
+priv fn parse_proxy_node(doc: yaml.Doc, item: yaml.NodeId) -> ProxyNodeConfig {
+    let r = doc_resolve(doc, item)
+    let name = if doc_get(doc, r, "name") is .Some(v) { doc_str(doc, v) } else { "" }
+    let kind = if doc_get(doc, r, "type") is .Some(v) { std.text.ascii_lower_str(doc_str(doc, v)) } else { "" }
+    let server = if doc_get(doc, r, "server") is .Some(v) { doc_str(doc, v) } else { "" }
+    let port = if doc_get(doc, r, "port") is .Some(v) { doc_u64(doc, v, 0u64).to_u16() } else { 0u16 }
+    let uuid = if doc_get(doc, r, "uuid") is .Some(v) { doc_str(doc, v) } else { "" }
+    let password = if doc_get(doc, r, "password") is .Some(v) { doc_str(doc, v) } else { "" }
+    let tls_on = if doc_get(doc, r, "tls") is .Some(v) { doc_bool(doc, v, false) } else { false }
+    let sni = if doc_get(doc, r, "servername") is .Some(v) {
+        doc_str(doc, v)
+    } else if doc_get(doc, r, "sni") is .Some(v) {
+        doc_str(doc, v)
+    } else {
+        ""
+    }
+    let alpn = if doc_get(doc, r, "alpn") is .Some(v) { doc_str_list(doc, v) } else { [] }
+    let network = if doc_get(doc, r, "network") is .Some(v) { std.text.ascii_lower_str(doc_str(doc, v)) } else { "tcp" }
+    let flow = if doc_get(doc, r, "flow") is .Some(v) { std.text.ascii_lower_str(doc_str(doc, v)) } else { "" }
+    let obfs = if doc_get(doc, r, "obfs") is .Some(v) { std.text.ascii_lower_str(doc_str(doc, v)) } else { "" }
+    let fp = if doc_get(doc, r, "client-fingerprint") is .Some(v) { std.text.ascii_lower_str(doc_str(doc, v)) } else { "" }
+    let reality = doc_get(doc, r, "reality-opts") is .Some(_)
+    let (reality_pk, reality_sid) = match doc_get(doc, r, "reality-opts") {
+        .Some(ro) => {
+            let pk = if doc_get(doc, ro, "public-key") is .Some(v) { doc_str(doc, v) } else { "" }
+            let sid = if doc_get(doc, ro, "short-id") is .Some(v) { doc_str(doc, v) } else { "" }
+            (move pk, move sid)
+        },
+        .None => ("", ""),
+    }
+    let alter_id = if doc_get(doc, r, "alterId") is .Some(v) { doc_u64(doc, v, 0u64).to_u32() } else { 0u32 }
+    let obfs_pw = if doc_get(doc, r, "obfs-password") is .Some(v) { doc_str(doc, v) } else { "" }
+    let obfs_min = if doc_get(doc, r, "obfs-min-packet-size") is .Some(v) { doc_u64(doc, v, 512u64).to_u16() } else { 512u16 }
+    let obfs_max = if doc_get(doc, r, "obfs-max-packet-size") is .Some(v) { doc_u64(doc, v, 1200u64).to_u16() } else { 1200u16 }
+    let scv = if doc_get(doc, r, "skip-cert-verify") is .Some(v) { doc_bool(doc, v, false) } else { false }
+    let ca_file = if doc_get(doc, r, "ca-file") is .Some(v) { doc_str(doc, v) } else { "" }
+    let udp = if doc_get(doc, r, "udp") is .Some(v) { doc_bool(doc, v, false) } else { false }
+    let cipher = if doc_get(doc, r, "cipher") is .Some(v) { std.text.ascii_lower_str(doc_str(doc, v)) } else { "" }
+    let (ws_path, ws_host, early, ed_hdr) = match doc_get(doc, r, "ws-opts") {
+        .Some(wo) => {
+            let p = if doc_get(doc, wo, "path") is .Some(v) { doc_str(doc, v) } else { "/" }
+            let h = match doc_get(doc, wo, "headers") {
+                .Some(hs) => {
+                    if doc_get(doc, hs, "Host") is .Some(hv) {
+                        doc_str(doc, hv)
+                    } else if doc_get(doc, hs, "host") is .Some(hv) {
+                        doc_str(doc, hv)
+                    } else {
+                        ""
+                    }
+                },
+                .None => "",
+            }
+            let ed = match doc_get(doc, wo, "max-early-data") {
+                .Some(ev) => doc_u64(doc, ev, 0u64).to_u32(),
+                .None => 0u32,
+            }
+            let eh = if doc_get(doc, wo, "early-data-header-name") is .Some(v) { doc_str(doc, v) } else { "Sec-WebSocket-Protocol" }
+            (move p, move h, ed, move eh)
+        },
+        .None => ("/", "", 0u32, "Sec-WebSocket-Protocol"),
+    }
+    ProxyNodeConfig {
+        name: move name,
+        kind: move kind,
+        server: move server,
+        port: port,
+        uuid: move uuid,
+        password: move password,
+        tls: tls_on,
+        sni: move sni,
+        alpn: move alpn,
+        network: move network,
+        flow: move flow,
+        obfs: move obfs,
+        client_fp: move fp,
+        reality: reality,
+        skip_cert_verify: scv,
+        ca_file: move ca_file,
+        udp: udp,
+        cipher: move cipher,
+        ws_path: move ws_path,
+        ws_host: move ws_host,
+        max_early_data: early,
+        early_data_header: move ed_hdr,
+        alter_id: alter_id,
+        reality_public_key: move reality_pk,
+        reality_short_id: move reality_sid,
+        obfs_password: move obfs_pw,
+        obfs_min_size: obfs_min,
+        obfs_max_size: obfs_max,
+    }
+}
+
+priv fn parse_group_node(doc: yaml.Doc, item: yaml.NodeId) -> ProxyGroup {
+    let r = doc_resolve(doc, item)
+    let name = if doc_get(doc, r, "name") is .Some(v) { doc_str(doc, v) } else { "" }
+    let kind_s = if doc_get(doc, r, "type") is .Some(v) { doc_str(doc, v) } else { "select" }
+    let g = ProxyGroup.new(name, parse_group_kind(kind_s))
+    if doc_get(doc, r, "hidden") is .Some(v) { g.hidden = doc_bool(doc, v, false) }
+    if doc_get(doc, r, "lazy") is .Some(v) { g.lazy = doc_bool(doc, v, true) }
+    if doc_get(doc, r, "interval") is .Some(v) { g.interval_s = doc_u64(doc, v, 300u64).to_u32() }
+    if doc_get(doc, r, "timeout") is .Some(v) { g.timeout_ms = doc_u64(doc, v, 3000u64).to_u32() }
+    if doc_get(doc, r, "tolerance") is .Some(v) { g.tolerance_ms = doc_u64(doc, v, 0u64).to_u32() }
+    if doc_get(doc, r, "expected-status") is .Some(v) { g.expected_status = doc_u64(doc, v, 204u64).to_u16() }
+    if doc_get(doc, r, "max-failed-times") is .Some(v) { g.max_failed_times = doc_u64(doc, v, 2u64).to_u32() }
+    if doc_get(doc, r, "url") is .Some(v) { g.url = doc_str(doc, v) }
+    if doc_get(doc, r, "proxies") is .Some(v) {
+        g.members = doc_str_list(doc, v)
+        if !g.members.is_empty() {
+            g.selected = g.members[0].clone()
+        }
+    }
+    g
+}
+
+priv fn parse_listener_node(doc: yaml.Doc, item: yaml.NodeId) -> ListenerConfig {
+    let r = doc_resolve(doc, item)
+    let name = if doc_get(doc, r, "name") is .Some(v) { doc_str(doc, v) } else { "" }
+    let kind = if doc_get(doc, r, "type") is .Some(v) { std.text.ascii_lower_str(doc_str(doc, v)) } else { "mixed" }
+    let listen = if doc_get(doc, r, "listen") is .Some(v) { doc_str(doc, v) } else { "127.0.0.1" }
+    let port = if doc_get(doc, r, "port") is .Some(v) { doc_u64(doc, v, 0u64).to_u16() } else { 0u16 }
+    let proxy = if doc_get(doc, r, "proxy") is .Some(v) { doc_str(doc, v) } else { "" }
+    let users: Vec<ProxyUser> = []
+    if doc_get(doc, r, "users") is .Some(us) {
+        let n = doc.child_count(us)
+        for i in 0..n {
+            if doc.at(us, i) is .Some(u) {
+                let ur = doc_resolve(doc, u)
+                let uname = if doc_get(doc, ur, "username") is .Some(v) { doc_str(doc, v) } else { "" }
+                let upass = if doc_get(doc, ur, "password") is .Some(v) { doc_str(doc, v) } else { "" }
+                if !uname.is_empty() {
+                    users.push(ProxyUser { username: move uname, password: move upass })
+                }
+            }
+        }
+    }
+    ListenerConfig { name: move name, kind: move kind, listen: move listen, port: port, proxy: move proxy, users: move users }
+}
+
+priv fn map_entries_keys(doc: yaml.Doc, map_id: yaml.NodeId) -> Vec<(str, yaml.NodeId)> {
+    let r = doc_resolve(doc, map_id)
+    let out: Vec<(str, yaml.NodeId)> = []
+    let cur_opt = doc.first_child(r)
+    loop (cur: Option<yaml.NodeId> = cur_opt) {
+        let .Some(k_id) = cur else { break }
+        let .Some(v_id) = doc.next_child(r, k_id) else { break }
+        let key = doc_str(doc, k_id)
+        out.push((move key, doc_resolve(doc, v_id)))
+        continue(doc.next_child(r, v_id))
+    }
+    out
+}
+
+pub fn parse_config_yaml(text: str) -> CoreConfig fails { yaml.Error } {
+    let doc = yaml.parse(text)?
+    let cfg = CoreConfig {
+        mode: "rule",
+        log_level: "warning",
+        ipv6: true,
+        unified_delay: false,
+        mixed_port: 0u16,
+        redir_port: 0u16,
+        tproxy_port: 0u16,
+        allow_lan: false,
+        bind_address: "",
+        routing_mark: 0,
+        keep_alive_idle: 60u32,
+        keep_alive_interval: 15u32,
+        external_controller: "",
+        external_ui: "",
+        secret: "",
+        cors_origins: [],
+        hosts: Map.new(),
+        dns: DnsConfig {
+            enable: false,
+            listen: "[::]:1053",
+            ipv6: true,
+            enhanced_mode: "fake-ip",
+            fake_ip_range: "198.18.0.1/16",
+            fake_ip_ttl: 1u32,
+            cache_max_size: 8192u64,
+            cache_algorithm: "arc",
+            fake_ip_filters: [],
+            fake_ip_filter_rules: [],
+            ns_policies: [],
+            nameservers: [],
+        },
+        proxies: [],
+        proxy_providers: [],
+        groups: [],
+        group_expands: [],
+        rule_providers: [],
+        rules: [],
+        listeners: [],
+    }
+    let .Some(root) = doc.doc_root(0u64) else { return cfg }
+    if doc_get(doc, root, "mode") is .Some(v) { cfg.mode = doc_str(doc, v) }
+    if doc_get(doc, root, "log-level") is .Some(v) { cfg.log_level = doc_str(doc, v) }
+    if doc_get(doc, root, "ipv6") is .Some(v) { cfg.ipv6 = doc_bool(doc, v, true) }
+    if doc_get(doc, root, "unified-delay") is .Some(v) { cfg.unified_delay = doc_bool(doc, v, false) }
+    if doc_get(doc, root, "mixed-port") is .Some(v) { cfg.mixed_port = doc_u64(doc, v, 0u64).to_u16() }
+    if doc_get(doc, root, "redir-port") is .Some(v) { cfg.redir_port = doc_u64(doc, v, 0u64).to_u16() }
+    if doc_get(doc, root, "tproxy-port") is .Some(v) { cfg.tproxy_port = doc_u64(doc, v, 0u64).to_u16() }
+    if doc_get(doc, root, "allow-lan") is .Some(v) { cfg.allow_lan = doc_bool(doc, v, false) }
+    if doc_get(doc, root, "bind-address") is .Some(v) {
+        let ba = doc_str(doc, v)
+        if !ba.is_empty() { cfg.bind_address = if ba == "*" { "0.0.0.0" } else { move ba } }
+    }
+    if doc_get(doc, root, "routing-mark") is .Some(v) { cfg.routing_mark = doc_u64(doc, v, 0u64).to_i32() }
+    if doc_get(doc, root, "keep-alive-idle") is .Some(v) { cfg.keep_alive_idle = doc_u64(doc, v, 60u64).to_u32() }
+    if doc_get(doc, root, "keep-alive-interval") is .Some(v) { cfg.keep_alive_interval = doc_u64(doc, v, 15u64).to_u32() }
+    if doc_get(doc, root, "external-controller") is .Some(v) { cfg.external_controller = doc_str(doc, v) }
+    if doc_get(doc, root, "external-ui") is .Some(v) { cfg.external_ui = doc_str(doc, v) }
+    if doc_get(doc, root, "secret") is .Some(v) { cfg.secret = doc_str(doc, v) }
+    if doc_get(doc, root, "hosts") is .Some(hn) {
+        let h_entries = map_entries_keys(doc, hn)
+        for i in 0..h_entries.len() {
+            let (dom, val) = h_entries[i]
+            let ip_s = doc_str(doc, val)
+            let ip_opt: Option<std.sys.Ipv4Addr> = try {
+                .Some(std.sys.Ipv4Addr.parse(ip_s)?)
+            } catch {
+                std.Malformed { at: _ } => .None,
+            }
+            if ip_opt is .Some(ip) {
+                cfg.hosts.insert(std.text.ascii_lower_str(dom), ip)
+            }
+        }
+    }
+    if doc_get(doc, root, "external-controller-cors") is .Some(cn) {
+        if doc_get(doc, cn, "allow-origins") is .Some(ao) {
+            cfg.cors_origins = doc_str_list(doc, ao)
+        }
+    }
+    cfg.dns = parse_dns_section(doc, root)
+    if doc_get(doc, root, "proxies") is .Some(ps) {
+        let n = doc.child_count(ps)
+        for i in 0..n {
+            if doc.at(ps, i) is .Some(item) {
+                cfg.proxies.push(parse_proxy_node(doc, item))
+            }
+        }
+    }
+    if doc_get(doc, root, "proxy-providers") is .Some(pp) {
+        let entries = map_entries_keys(doc, pp)
+        for i in 0..entries.len() {
+            let (name, val) = entries[i]
+            let kind = if doc_get(doc, val, "type") is .Some(v) { doc_str(doc, v) } else { "" }
+            let path = if doc_get(doc, val, "path") is .Some(v) { doc_str(doc, v) } else { "" }
+            let url = if doc_get(doc, val, "url") is .Some(v) { doc_str(doc, v) } else { "" }
+            let filter = if doc_get(doc, val, "filter") is .Some(v) { doc_str(doc, v) } else { "" }
+            let ex = if doc_get(doc, val, "exclude-filter") is .Some(v) { doc_str(doc, v) } else { "" }
+            let iv = if doc_get(doc, val, "interval") is .Some(v) { doc_u64(doc, v, 86400u64).to_u32() } else { 86400u32 }
+            let ov_prefix = ""
+            let ov_suffix = ""
+            let nreps: Vec<ProxyNameReplace> = []
+            if doc_get(doc, val, "override") is .Some(ov) {
+                if doc_get(doc, ov, "additional-prefix") is .Some(v) { ov_prefix = doc_str(doc, v) }
+                if doc_get(doc, ov, "additional-suffix") is .Some(v) { ov_suffix = doc_str(doc, v) }
+                if doc_get(doc, ov, "proxy-name") is .Some(pn_arr) {
+                    let pn_n = doc.child_count(pn_arr)
+                    for k in 0..pn_n {
+                        if doc.at(pn_arr, k) is .Some(rit) {
+                            let rr = doc_resolve(doc, rit)
+                            let pat = if doc_get(doc, rr, "pattern") is .Some(v) { doc_str(doc, v) } else { "" }
+                            let tgt = if doc_get(doc, rr, "target") is .Some(v) { doc_str(doc, v) } else { "" }
+                            if !pat.is_empty() {
+                                nreps.push(ProxyNameReplace { pattern: move pat, target: move tgt })
+                            }
+                        }
+                    }
+                }
+            }
+            cfg.proxy_providers.push(ProxyProviderConfig {
+                name: name.clone(),
+                kind: move kind,
+                path: move path,
+                url: move url,
+                filter: move filter,
+                exclude_filter: move ex,
+                interval_s: iv,
+                override_prefix: move ov_prefix,
+                override_suffix: move ov_suffix,
+                name_replaces: move nreps,
+                loaded_nodes: [],
+            })
+        }
+    }
+    if doc_get(doc, root, "proxy-groups") is .Some(pg) {
+        let n = doc.child_count(pg)
+        for i in 0..n {
+            if doc.at(pg, i) is .Some(item) {
+                let g = parse_group_node(doc, item)
+                let use_p = match doc_get(doc, item, "use") {
+                    .Some(uv) => doc_str_list(doc, uv),
+                    .None => [],
+                }
+                let gf = if doc_get(doc, item, "filter") is .Some(v) { doc_str(doc, v) } else { "" }
+                let gx = if doc_get(doc, item, "exclude-filter") is .Some(v) { doc_str(doc, v) } else { "" }
+                let ia_on = if doc_get(doc, item, "include-all") is .Some(ia) { doc_bool(doc, ia, false) } else { false }
+                let idx = cfg.groups.len()
+                if ia_on {
+                    for j in 0..cfg.proxies.len() {
+                        if !g.has_member(cfg.proxies[j].name) {
+                            g.members.push(cfg.proxies[j].name.clone())
+                        }
+                    }
+                }
+                cfg.groups.push(move g)
+                if !use_p.is_empty() || !gf.is_empty() || !gx.is_empty() || ia_on {
+                    cfg.group_expands.push(GroupExpandSpec {
+                        group_idx: idx,
+                        use_providers: move use_p,
+                        filter: move gf,
+                        exclude_filter: move gx,
+                        include_all: ia_on,
+                    })
+                }
+            }
+        }
+    }
+    if doc_get(doc, root, "rule-providers") is .Some(rp) {
+        let entries = map_entries_keys(doc, rp)
+        for i in 0..entries.len() {
+            let (name, val) = entries[i]
+            let kind = if doc_get(doc, val, "type") is .Some(v) { doc_str(doc, v) } else { "" }
+            let behavior = if doc_get(doc, val, "behavior") is .Some(v) { doc_str(doc, v) } else { "" }
+            let format = if doc_get(doc, val, "format") is .Some(v) { doc_str(doc, v) } else { "" }
+            let path = if doc_get(doc, val, "path") is .Some(v) { doc_str(doc, v) } else { "" }
+            let payload = match doc_get(doc, val, "payload") {
+                .Some(pl) => doc_str_list(doc, pl),
+                .None => [],
+            }
+            cfg.rule_providers.push(RuleProviderConfig { name: name.clone(), kind: move kind, behavior: move behavior, format: move format, path: move path, inline_payload: move payload })
+        }
+    }
+    if doc_get(doc, root, "rules") is .Some(rs) {
+        let n = doc.child_count(rs)
+        for i in 0..n {
+            if doc.at(rs, i) is .Some(item) {
+                let raw = doc_str(doc, item)
+                if parse_rule_line(raw) is .Some(entry) {
+                    cfg.rules.push(move entry)
+                }
+            }
+        }
+    }
+    if doc_get(doc, root, "listeners") is .Some(ls) {
+        let n = doc.child_count(ls)
+        for i in 0..n {
+            if doc.at(ls, i) is .Some(item) {
+                cfg.listeners.push(parse_listener_node(doc, item))
+            }
+        }
+    }
+    cfg
+}
+
+priv fn collect_rule_set_refs(c: Cond, mut out: Vec<str>) {
+    match c {
+        .RuleSetRef { name, no_resolve: _ } => out.push(name.clone()),
+        .And { items } => {
+            for i in 0..items.len() {
+                collect_rule_set_refs(items[i], mut out)
+            }
+        },
+        .Not { inner } => collect_rule_set_refs(inner.view(), mut out),
+        _ => (),
+    }
+}
+
+pub fn validate_config(cfg: CoreConfig) -> ConfigReport {
+    let errs: Vec<str> = []
+    let targets: Set<str> = Set.new()
+    let _ = targets.insert("DIRECT")
+    let _ = targets.insert("REJECT")
+    for i in 0..cfg.proxies.len() {
+        let _ = targets.insert(cfg.proxies[i].name.clone())
+    }
+    for i in 0..cfg.groups.len() {
+        let _ = targets.insert(cfg.groups[i].name.clone())
+    }
+    let rp_names: Set<str> = Set.new()
+    for i in 0..cfg.rule_providers.len() {
+        let _ = rp_names.insert(cfg.rule_providers[i].name.clone())
+    }
+    for i in 0..cfg.rules.len() {
+        let t = cfg.rules[i].target
+        if !targets.contains(t) {
+            errs.push("rule target not found: $t")
+        }
+        let refs: Vec<str> = []
+        collect_rule_set_refs(cfg.rules[i].cond, mut refs)
+        for j in 0..refs.len() {
+            if !rp_names.contains(refs[j]) {
+                errs.push("rule-set not found: ${refs[j]}")
+            }
+        }
+    }
+    for i in 0..cfg.listeners.len() {
+        let p = cfg.listeners[i].proxy
+        if !p.is_empty() && !targets.contains(p) {
+            errs.push("listener proxy not found: $p")
+        }
+        if cfg.listeners[i].port == 0u16 {
+            errs.push("listener port is zero: ${cfg.listeners[i].name}")
+        }
+    }
+    ConfigReport { ok: errs.is_empty(), errors: move errs }
+}
+
+priv fn compile_opt_regex(pat: str) -> Option<regex.Matcher> {
+    if pat.is_empty() { return .None }
+    let opts = regex.CompileOptions { budget: regex.BudgetMode.Runtime }
+    try {
+        .Some(regex.Matcher.compile(pat, opts)?)
+    } catch {
+        regex.Refused { .. } => .None,
+    }
+}
+
+priv fn opt_regex_matches(re: Option<regex.Matcher>, pat: str, name: str) -> bool {
+    if pat.is_empty() { return false }
+    match re {
+        .Some(m) => regex.is_match(m, name),
+        .None => name.contains(pat),
+    }
+}
+
+priv fn apply_compiled_replace(name: str, re: Option<regex.Matcher>, target: str) -> str {
+    let .Some(m) = re else { return name.clone() }
+    let .Some(sp) = regex.find(m, name) else { return name.clone() }
+    if sp.lo > sp.hi || sp.hi > name.len() { return name.clone() }
+    let out = std.bytes.Bytes.with_capacity(name.len() + target.len())
+    let nb = std.bytes.of_str(name)
+    let nv = nb.view_of()
+    out.push_bytes(nv[0..sp.lo])
+    out.push_str(target)
+    out.push_bytes(nv[sp.hi..nv.len])
+    try { out.into_str()? } catch { std.Malformed { at: _ } => name.clone() }
+}
+
+pub fn load_proxy_providers(mut cfg: CoreConfig, work_dir: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let prov_map: Map<str, Vec<str>> = Map.new()
+    let seen_names: Set<str> = Set.new()
+    for i in 0..cfg.proxies.len() {
+        let _ = seen_names.insert(cfg.proxies[i].name.clone())
+    }
+    for i in 0..cfg.proxy_providers.len() {
+        let pp = cfg.proxy_providers[i]
+        if pp.path.is_empty() { continue }
+        let full = if pp.path.starts_with("/") || pp.path.contains(":") {
+            pp.path.clone()
+        } else {
+            std.path.join(work_dir, pp.path)
+        }
+        let text_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(full)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .None,
+            std.Malformed { at: _ } => .None,
+        }
+        let .Some(text) = text_opt else { continue }
+        let doc_opt: Option<yaml.Doc> = try {
+            .Some(yaml.parse(text)?)
+        } catch {
+            yaml.Error { .. } => {
+                std.sys.Stdio.eprintln("bcore: provider yaml parse failed: ${pp.name}")
+                .None
+            },
+        }
+        let .Some(doc) = doc_opt else { continue }
+        let .Some(root) = doc.doc_root(0u64) else { continue }
+        let .Some(ps) = doc_get(doc, root, "proxies") else { continue }
+        let filter_re = compile_opt_regex(pp.filter)
+        let excl_re = compile_opt_regex(pp.exclude_filter)
+        let rep_res: Vec<Option<regex.Matcher>> = []
+        for r in 0..pp.name_replaces.len() {
+            rep_res.push(compile_opt_regex(pp.name_replaces[r].pattern))
+        }
+        let loaded: Vec<str> = []
+        let pn = doc.child_count(ps)
+        for j in 0..pn {
+            if doc.at(ps, j) is .Some(item) {
+                let node = parse_proxy_node(doc, item)
+                if node.name.is_empty() { continue }
+                if !pp.filter.is_empty() && !opt_regex_matches(filter_re, pp.filter, node.name) {
+                    continue
+                }
+                if !pp.exclude_filter.is_empty() && opt_regex_matches(excl_re, pp.exclude_filter, node.name) {
+                    continue
+                }
+                let final_name = node.name.clone()
+                for r in 0..pp.name_replaces.len() {
+                    final_name = apply_compiled_replace(final_name, rep_res[r], pp.name_replaces[r].target)
+                }
+                if !pp.override_prefix.is_empty() || !pp.override_suffix.is_empty() {
+                    final_name = "${pp.override_prefix}${final_name}${pp.override_suffix}"
+                }
+                if seen_names.contains(final_name) {
+                    continue
+                }
+                node.name = final_name.clone()
+                let _ = seen_names.insert(final_name.clone())
+                loaded.push(move final_name)
+                cfg.proxies.push(move node)
+            }
+        }
+        prov_map.insert(pp.name.clone(), loaded.clone())
+        let updated = pp.clone()
+        updated.loaded_nodes = move loaded
+        try {
+            let _ = Vec.replace(mut cfg.proxy_providers, i, move updated)?
+        } catch {
+            std.NotFound {} => std.sys.Stdio.eprintln("bcore: provider index out of bounds: $i"),
+        }
+    }
+    for e in 0..cfg.group_expands.len() {
+        let spec = cfg.group_expands[e]
+        if spec.group_idx >= cfg.groups.len() { continue }
+        let g = cfg.groups.get_cloned(spec.group_idx) ?? continue
+        let g_filter_re = compile_opt_regex(spec.filter)
+        let g_excl_re = compile_opt_regex(spec.exclude_filter)
+        let candidates: Vec<str> = []
+        if spec.include_all {
+            for k in 0..cfg.proxies.len() {
+                candidates.push(cfg.proxies[k].name.clone())
+            }
+        }
+        for u in 0..spec.use_providers.len() {
+            if prov_map.get_view(spec.use_providers[u]) is .Some(list) {
+                for k in 0..list.len() {
+                    candidates.push(list[k].clone())
+                }
+            }
+        }
+        for k in 0..candidates.len() {
+            let cname = candidates[k]
+            if !spec.filter.is_empty() && !opt_regex_matches(g_filter_re, spec.filter, cname) {
+                continue
+            }
+            if !spec.exclude_filter.is_empty() && opt_regex_matches(g_excl_re, spec.exclude_filter, cname) {
+                continue
+            }
+            if !g.has_member(cname) {
+                g.members.push(cname.clone())
+            }
+        }
+        if g.selected.is_empty() && !g.members.is_empty() {
+            g.selected = g.members[0].clone()
+        }
+        try {
+            let _ = Vec.replace(mut cfg.groups, spec.group_idx, move g)?
+        } catch {
+            std.NotFound {} => std.sys.Stdio.eprintln("bcore: group index out of bounds: ${spec.group_idx}"),
+        }
+    }
+}

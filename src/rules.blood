@@ -1,0 +1,287 @@
+namespace bcore
+
+pub struct InlineDomainSet {
+    pub exact: Set<str>
+    pub suffixes: trie.RadixSet
+}
+
+priv fn reverse_domain_lower(domain: str) -> Vec<u8> {
+    let bs: [u8] = domain
+    let end = if bs.len > 0 && bs[bs.len - 1] == '.' { bs.len - 1 } else { bs.len }
+    let out: Vec<u8> = Vec.with_capacity(end)
+    for i in 0..end {
+        let ch = bs[end - 1 - i]
+        out.push(if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch })
+    }
+    out
+}
+
+pub fn InlineDomainSet.new() -> InlineDomainSet {
+    InlineDomainSet { exact: Set.new(), suffixes: trie.RadixSet.new() }
+}
+
+pub fn InlineDomainSet.add_entry(mut s: InlineDomainSet, entry: str) {
+    if entry.starts_with("+.") {
+        let tail = entry[2..entry.len()].clone()
+        let rev = reverse_domain_lower(tail)
+        let _ = s.suffixes.insert(rev.view_of())
+        let _ = s.exact.insert(std.text.ascii_lower_str(tail))
+    } else {
+        let _ = s.exact.insert(std.text.ascii_lower_str(entry))
+    }
+}
+
+pub fn InlineDomainSet.matches(s: InlineDomainSet, domain: str) -> bool {
+    if domain.is_empty() {
+        return false
+    }
+    let low = std.text.ascii_lower_str(domain)
+    if s.exact.contains(low) {
+        return true
+    }
+    let rev = reverse_domain_lower(low)
+    let rb = rev.view_of()
+    let n = rb.len
+    if s.suffixes.contains(rb) {
+        return true
+    }
+    for i in 0..n {
+        if rb[i] == '.' {
+            if s.suffixes.contains(rb[0..i]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub enum RuleSetData {
+    Mrs { set: MrsSet }
+    InlineDomain { set: InlineDomainSet }
+}
+
+pub fn RuleSetData.matches(rs: RuleSetData, domain: str, dst_ip: Option<std.sys.IpAddr>) -> bool {
+    match rs {
+        .Mrs(m) => {
+            let db: [u8] = domain
+            if !domain.is_empty() && m.matches_domain(db) {
+                true
+            } else {
+                match dst_ip {
+                    .Some(ip) => m.matches_ip(ip),
+                    .None => false,
+                }
+            }
+        },
+        .InlineDomain(ids) => !domain.is_empty() && ids.matches(domain),
+    }
+}
+
+pub enum Cond {
+    Domain { value: str }
+    DomainSuffix { value: str }
+    IpV4 { net: trie.Ipv4Net, no_resolve: bool }
+    IpV6 { net: trie.Ipv6Net, no_resolve: bool }
+    DstPort { port: u16 }
+    NetworkUdp
+    NetworkTcp
+    RuleSetRef { name: str, no_resolve: bool }
+    And { items: Vec<Cond> }
+    Not { inner: Box<Cond> }
+    Always
+}
+
+pub struct RuleEntry {
+    pub raw: str
+    pub cond: Cond
+    pub target: str
+}
+
+pub struct RuleQuery {
+    pub domain: str
+    pub dst_ip: Option<std.sys.IpAddr>
+    pub dst_port: u16
+    pub is_udp: bool
+}
+
+pub fn domain_has_suffix(domain: str, suffix: str) -> bool {
+    let dl = domain.len()
+    let sl = suffix.len()
+    if dl == 0 || sl == 0 || dl < sl {
+        return false
+    }
+    let db: [u8] = domain
+    let sb: [u8] = suffix
+    let start = dl - sl
+    for i in 0..sl {
+        let a = db[start + i]
+        let b = sb[i]
+        let al = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+        let bl = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if al != bl {
+            return false
+        }
+    }
+    if start == 0 { true } else { db[start - 1] == '.' }
+}
+
+pub fn cond_matches(c: Cond, q: RuleQuery, sets: Map<str, RuleSetData>) -> bool {
+    match c {
+        .Domain { value } => std.text.eq_ignore_ascii_case(q.domain, value),
+        .DomainSuffix { value } => domain_has_suffix(q.domain, value),
+        .IpV4 { net, no_resolve: _ } => match q.dst_ip {
+            .Some(.V4(ip)) => net.contains(ip),
+            _ => false,
+        },
+        .IpV6 { net, no_resolve: _ } => match q.dst_ip {
+            .Some(.V6(ip)) => net.contains(ip),
+            _ => false,
+        },
+        .DstPort { port } => q.dst_port == port,
+        .NetworkUdp => q.is_udp,
+        .NetworkTcp => !q.is_udp,
+        .RuleSetRef { name, no_resolve: _ } => match sets.get_view(name) {
+            .Some(rs) => rs.matches(q.domain, q.dst_ip),
+            .None => false,
+        },
+        .And { items } => {
+            for i in 0..items.len() {
+                if !cond_matches(items[i], q, sets) {
+                    return false
+                }
+            }
+            true
+        },
+        .Not { inner } => !cond_matches(inner.view(), q, sets),
+        .Always => true,
+    }
+}
+
+priv fn split_top_level_commas(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bs: [u8] = s
+    let depth: u64 = 0
+    let start: u64 = 0
+    for i in 0..bs.len {
+        let ch = bs[i]
+        if ch == '(' {
+            depth += 1
+        } else if ch == ')' && depth > 0 {
+            depth -= 1
+        } else if ch == ',' && depth == 0 {
+            let p_opt: Option<str> = try { Option.Some(std.text.from_utf8_slice(bs[start..i])?) } catch { std.Malformed { at: _ } => Option.None }
+            if p_opt is .Some(part) {
+                out.push(part.trim())
+            }
+            start = i + 1
+        }
+    }
+    let l_opt: Option<str> = try { Option.Some(std.text.from_utf8_slice(bs[start..bs.len])?) } catch { std.Malformed { at: _ } => Option.None }
+    if l_opt is .Some(last) {
+        out.push(last.trim())
+    }
+    out
+}
+
+priv fn unwrap_parens(s: str) -> str {
+    let t = s.trim()
+    if t.starts_with("(") && t.ends_with(")") && t.len() >= 2 {
+        t[1..t.len() - 1].trim()
+    } else {
+        t
+    }
+}
+
+pub fn parse_cond(expr: str) -> Option<Cond> {
+    let inner = unwrap_parens(expr)
+    let parts = split_top_level_commas(inner)
+    if parts.is_empty() {
+        return .None
+    }
+    let kind = std.text.ascii_lower_str(parts[0])
+    if kind == "match" {
+        return .Some(.Always)
+    } else if kind == "domain" && parts.len() >= 2 {
+        return .Some(.Domain { value: std.text.ascii_lower_str(parts[1]) })
+    } else if kind == "domain-suffix" && parts.len() >= 2 {
+        return .Some(.DomainSuffix { value: std.text.ascii_lower_str(parts[1]) })
+    } else if kind == "ip-cidr" && parts.len() >= 2 {
+        let net = try { trie.Ipv4Net.parse(parts[1])? } catch { trie.Error.MalformedCidr {} => return .None, trie.Error.InvalidPrefixLen {} => return .None, trie.Error.NonZeroHostBits {} => return .None }
+        let nr = parts.len() >= 3 && std.text.ascii_lower_str(parts[2]) == "no-resolve"
+        return .Some(.IpV4 { net: net, no_resolve: nr })
+    } else if kind == "ip-cidr6" && parts.len() >= 2 {
+        let net = try { trie.Ipv6Net.parse(parts[1])? } catch { trie.Error.MalformedCidr {} => return .None, trie.Error.InvalidPrefixLen {} => return .None, trie.Error.NonZeroHostBits {} => return .None }
+        let nr = parts.len() >= 3 && std.text.ascii_lower_str(parts[2]) == "no-resolve"
+        return .Some(.IpV6 { net: net, no_resolve: nr })
+    } else if kind == "dst-port" && parts.len() >= 2 {
+        let pv = try { std.num.parse_u64(parts[1])? } catch { std.Malformed { at: _ } => return .None, std.Overflow {} => return .None }
+        if pv > 65535u64 {
+            return .None
+        }
+        return .Some(.DstPort { port: pv.to_u16() })
+    } else if kind == "network" && parts.len() >= 2 {
+        let nw = std.text.ascii_lower_str(parts[1])
+        if nw == "udp" { return .Some(.NetworkUdp) } else if nw == "tcp" { return .Some(.NetworkTcp) } else { return .None }
+    } else if kind == "rule-set" && parts.len() >= 2 {
+        let nr = parts.len() >= 3 && std.text.ascii_lower_str(parts[2]) == "no-resolve"
+        return .Some(.RuleSetRef { name: parts[1].clone(), no_resolve: nr })
+    } else if kind == "and" && parts.len() >= 2 {
+        let tuple_body = unwrap_parens(parts[1])
+        let sub_parts = split_top_level_commas(tuple_body)
+        let items: Vec<Cond> = []
+        for i in 0..sub_parts.len() {
+            let .Some(sc) = parse_cond(sub_parts[i]) else { return .None }
+            items.push(move sc)
+        }
+        return .Some(.And { items: move items })
+    } else if kind == "not" && parts.len() >= 2 {
+        let tuple_body = unwrap_parens(parts[1])
+        let .Some(sc) = parse_cond(tuple_body) else { return .None }
+        return .Some(.Not { inner: Box.new(move sc) })
+    }
+    .None
+}
+
+pub fn parse_rule_line(line: str) -> Option<RuleEntry> {
+    let parts = split_top_level_commas(line.trim())
+    if parts.len() < 2 {
+        return .None
+    }
+    let kind = std.text.ascii_lower_str(parts[0])
+    if kind == "match" {
+        return .Some(RuleEntry { raw: line.clone(), cond: .Always, target: parts[1].clone() })
+    }
+    if parts.len() < 3 {
+        return .None
+    }
+    let target = if (kind == "ip-cidr" || kind == "ip-cidr6" || kind == "rule-set") && parts.len() >= 4 && std.text.ascii_lower_str(parts[3]) == "no-resolve" {
+        parts[2].clone()
+    } else {
+        parts[2].clone()
+    }
+    let expr = if parts.len() >= 4 && std.text.ascii_lower_str(parts[3]) == "no-resolve" {
+        "${parts[0]},${parts[1]},no-resolve"
+    } else {
+        "${parts[0]},${parts[1]}"
+    }
+    let .Some(cond) = parse_cond(expr) else { return .None }
+    .Some(RuleEntry { raw: line.clone(), cond: move cond, target: move target })
+}
+
+pub struct RuleEngine {
+    pub rules: Vec<RuleEntry>
+    pub rule_sets: Map<str, RuleSetData>
+}
+
+pub fn RuleEngine.new() -> RuleEngine {
+    RuleEngine { rules: [], rule_sets: Map.new() }
+}
+
+pub fn RuleEngine.evaluate(e: RuleEngine, q: RuleQuery) -> Option<str> {
+    for i in 0..e.rules.len() {
+        if cond_matches(e.rules[i].cond, q, e.rule_sets) {
+            return .Some(e.rules[i].target.clone())
+        }
+    }
+    .None
+}

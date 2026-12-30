@@ -1,0 +1,495 @@
+namespace bcore
+
+pub const DNS_TYPE_A: u16 = 1u16
+pub const DNS_TYPE_CNAME: u16 = 5u16
+pub const DNS_TYPE_PTR: u16 = 12u16
+pub const DNS_TYPE_AAAA: u16 = 28u16
+pub const DNS_TYPE_HTTPS: u16 = 65u16
+pub const DNS_CLASS_IN: u16 = 1u16
+
+pub enum DnsError {
+    Truncated
+    MalformedName
+    CompressionLoop
+    Unsupported
+}
+
+pub struct DnsQuestion {
+    pub id: u16
+    pub flags: u16
+    pub qname: str
+    pub qtype: u16
+    pub qclass: u16
+    pub question_end: u64
+}
+
+pub fn parse_dns_name(pkt: [u8], start: u64) -> (str, u64) fails { DnsError } {
+    let out = std.bytes.Bytes.with_capacity(64)
+    let cur = start
+    let next_off: u64 = 0
+    let jumped = false
+    let steps: u64 = 0
+    let finished = loop (pos: u64 = cur, j: bool = jumped, after: u64 = next_off, sc: u64 = steps) {
+        if sc >= 128u64 {
+            fail .CompressionLoop
+        }
+        if pos >= pkt.len {
+            fail .Truncated
+        }
+        let len_b = pkt[pos]
+        if len_b == 0u8 {
+            let end_pos = if j { after } else { pos + 1 }
+            break end_pos
+        }
+        if (len_b & 0xc0u8) == 0xc0u8 {
+            if pos + 1 >= pkt.len {
+                fail .Truncated
+            }
+            let ptr = ((len_b & 0x3fu8).to_u64() << 8) | pkt[pos + 1].to_u64()
+            if ptr >= pkt.len {
+                fail .MalformedName
+            }
+            let new_after = if j { after } else { pos + 2 }
+            continue(ptr, true, new_after, sc + 1)
+        }
+        if (len_b & 0xc0u8) != 0u8 {
+            fail .MalformedName
+        }
+        let l = len_b.to_u64()
+        if pos + 1 + l > pkt.len {
+            fail .Truncated
+        }
+        if out.len() > 0 {
+            out.push_byte('.')
+        }
+        for i in 0..l {
+            let ch = pkt[pos + 1 + i]
+            let low = if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch }
+            out.push_byte(low)
+        }
+        if out.len() > 253u64 {
+            fail .MalformedName
+        }
+        continue(pos + 1 + l, j, after, sc + 1)
+    }
+    let name = try { out.into_str()? } catch { std.Malformed { at: _ } => fail .MalformedName }
+    (name, finished)
+}
+
+pub fn parse_dns_question(pkt: [u8]) -> DnsQuestion fails { DnsError } {
+    if pkt.len < 12 {
+        fail .Truncated
+    }
+    let id = std.bytes.load_u16_be(pkt, 0)
+    let flags = std.bytes.load_u16_be(pkt, 2)
+    let qdcount = std.bytes.load_u16_be(pkt, 4)
+    if qdcount == 0u16 {
+        fail .Unsupported
+    }
+    let (qname, off) = parse_dns_name(pkt, 12u64)?
+    if off + 4 > pkt.len {
+        fail .Truncated
+    }
+    let qtype = std.bytes.load_u16_be(pkt, off)
+    let qclass = std.bytes.load_u16_be(pkt, off + 2)
+    DnsQuestion {
+        id: id,
+        flags: flags,
+        qname: move qname,
+        qtype: qtype,
+        qclass: qclass,
+        question_end: off + 4,
+    }
+}
+
+pub fn encode_dns_a_query(id: u16, domain: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(domain.len() + 18u64)
+    out.push_u16_be(id)
+    out.push_u16_be(0x0100u16)
+    out.push_u16_be(1u16)
+    out.push_u16_be(0u16)
+    out.push_u16_be(0u16)
+    out.push_u16_be(0u16)
+    let parts = domain.split(".")
+    for i in 0..parts.len() {
+        let lbl: [u8] = parts[i]
+        if lbl.len > 0u64 && lbl.len <= 63u64 {
+            out.push_byte(lbl.len.to_u8())
+            out.push_bytes(lbl)
+        }
+    }
+    out.push_byte(0u8)
+    out.push_u16_be(DNS_TYPE_A)
+    out.push_u16_be(DNS_CLASS_IN)
+    out.into_vec()
+}
+
+pub fn extract_dns_first_a(resp: [u8]) -> Option<std.sys.Ipv4Addr> {
+    if resp.len < 12u64 {
+        return .None
+    }
+    let qd = std.bytes.load_u16_be(resp, 4u64).to_u64()
+    let an = std.bytes.load_u16_be(resp, 6u64).to_u64()
+    let qend = loop (i: u64 = 0u64, pos: u64 = 12u64) {
+        if i >= qd {
+            break pos
+        }
+        let .Some(np) = skip_dns_name(resp, pos) else { return .None }
+        if np + 4u64 > resp.len { return .None }
+        continue(i + 1u64, np + 4u64)
+    }
+    loop (i: u64 = 0u64, pos: u64 = qend) {
+        if i >= an {
+            break .None
+        }
+        let .Some(np) = skip_dns_name(resp, pos) else { break .None }
+        if np + 10u64 > resp.len { break .None }
+        let rtype = std.bytes.load_u16_be(resp, np)
+        let rclass = std.bytes.load_u16_be(resp, np + 2u64)
+        let rdlen = std.bytes.load_u16_be(resp, np + 8u64).to_u64()
+        let rdata = np + 10u64
+        if rdata + rdlen > resp.len { break .None }
+        if rtype == DNS_TYPE_A && rclass == DNS_CLASS_IN && rdlen == 4u64 {
+            break .Some(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(resp, rdata)))
+        }
+        continue(i + 1u64, rdata + rdlen)
+    }
+}
+
+pub fn encode_dns_a_response(req: [u8], q: DnsQuestion, ip: std.sys.Ipv4Addr, ttl: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(q.question_end + 16)
+    let resp_flags: u16 = 0x8180u16 | (q.flags & 0x0100u16)
+    out.push_u16_be(q.id)
+    out.push_u16_be(resp_flags)
+    out.push_u16_be(1u16)
+    out.push_u16_be(1u16)
+    out.push_u16_be(0u16)
+    out.push_u16_be(0u16)
+    out.push_bytes(req[12..q.question_end])
+    out.push_u16_be(0xc00cu16)
+    out.push_u16_be(DNS_TYPE_A)
+    out.push_u16_be(DNS_CLASS_IN)
+    out.push_u32_be(ttl)
+    out.push_u16_be(4u16)
+    out.push_u32_be(ip.bits())
+    out.into_vec()
+}
+
+pub fn encode_dns_nodata(req: [u8], q: DnsQuestion) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(q.question_end)
+    let resp_flags: u16 = 0x8180u16 | (q.flags & 0x0100u16)
+    out.push_u16_be(q.id)
+    out.push_u16_be(resp_flags)
+    out.push_u16_be(1u16)
+    out.push_u16_be(0u16)
+    out.push_u16_be(0u16)
+    out.push_u16_be(0u16)
+    out.push_bytes(req[12..q.question_end])
+    out.into_vec()
+}
+
+pub struct FakeIpPool {
+    pub base: u32
+    pub mask: u32
+    pub span: u32
+    pub cursor: u32
+    pub ttl: u32
+    pub domain_to_ip: Map<str, u32>
+    pub ip_to_domain: Map<u32, str>
+}
+
+pub fn FakeIpPool.new(base: u32, prefix_len: u8, ttl: u32) -> FakeIpPool {
+    let shift: u32 = if prefix_len >= 32u8 { 0u32 } else { 32u32 - prefix_len.to_u32() }
+    let raw_span: u32 = if shift >= 32u32 { 0u32 } else { 1u32 << shift }
+    let span: u32 = if raw_span > 16384u32 { 16384u32 } else { raw_span }
+    let mask: u32 = if raw_span == 0u32 { 0u32 } else { 0xffffffffu32 ^ (raw_span - 1u32) }
+    FakeIpPool {
+        base: base & mask,
+        mask: mask,
+        span: span,
+        cursor: 2u32,
+        ttl: ttl,
+        domain_to_ip: Map.new(),
+        ip_to_domain: Map.new(),
+    }
+}
+
+pub fn FakeIpPool.default_198_18() -> FakeIpPool {
+    FakeIpPool.new(0xc6120000u32, 16u8, 1u32)
+}
+
+pub fn FakeIpPool.contains_ip(p: FakeIpPool, ip: std.sys.Ipv4Addr) -> bool {
+    (ip.bits() & p.mask) == p.base
+}
+
+pub fn FakeIpPool.lookup_domain(p: FakeIpPool, ip: std.sys.Ipv4Addr) -> Option<str> {
+    p.ip_to_domain.lookup(ip.bits())
+}
+
+pub fn FakeIpPool.allocate(mut p: FakeIpPool, domain: str) -> std.sys.Ipv4Addr {
+    if p.domain_to_ip.lookup(domain) is .Some(existing) {
+        return std.sys.Ipv4Addr.from_bits(existing)
+    }
+    let usable_end = if p.span > 2u32 { p.span - 1u32 } else { 2u32 }
+    let offset = if p.cursor < 2u32 || p.cursor >= usable_end { 2u32 } else { p.cursor }
+    let ip_bits = p.base | offset
+    if p.ip_to_domain.remove(ip_bits) is .Some(old_dom) {
+        let _ = p.domain_to_ip.remove(old_dom)
+    }
+    p.domain_to_ip.insert(domain.clone(), ip_bits)
+    p.ip_to_domain.insert(ip_bits, domain.clone())
+    p.cursor = if offset + 1u32 >= usable_end { 2u32 } else { offset + 1u32 }
+    std.sys.Ipv4Addr.from_bits(ip_bits)
+}
+
+pub struct CachedDns {
+    pub packet: Vec<u8>
+    pub expires_ns: u64
+}
+
+pub struct DnsCache {
+    pub inner: cache.Cache<str, Vec<u8>>
+}
+
+pub fn DnsCache.new(max_entries: u64) -> DnsCache fails { cache.Error } {
+    let cfg = cache.Config {
+        max_entries: max_entries,
+        max_weight: 0u64,
+        ttl_ns: 0u64,
+        tti_ns: 0u64,
+        policy: cache.Policy.TinyLfu,
+    }
+    DnsCache { inner: cache.Cache.new(cfg)? }
+}
+
+pub fn DnsCache.get(mut c: DnsCache, key: str, now_ns: u64, req_id: u16) -> Option<Vec<u8>> {
+    let .Some(pkt) = c.inner.get_at(key, now_ns) else { return .None }
+    if pkt.len() >= 2 {
+        pkt[0] = ((req_id >> 8) & 0xffu16).to_u8()
+        pkt[1] = (req_id & 0xffu16).to_u8()
+    }
+    .Some(move pkt)
+}
+
+pub fn DnsCache.put(mut c: DnsCache, move key: str, move pkt: Vec<u8>, ttl_s: u32, now_ns: u64) {
+    let ttl_ns = ttl_s.to_u64() * 1_000_000_000u64
+    let _ = c.inner.put_with_ttl(move key, move pkt, ttl_ns, now_ns)
+}
+
+pub struct FakeIpFilterRule {
+    pub cond: Cond
+    pub use_fake_ip: bool
+}
+
+pub struct NameserverPolicyEntry {
+    pub pattern: str
+    pub servers: Vec<str>
+}
+
+pub struct DnsPolicy {
+    pub fake_ip_mode: bool
+    pub ipv6_enabled: bool
+    pub hosts: Map<str, std.sys.Ipv4Addr>
+    pub filter_rules: Vec<FakeIpFilterRule>
+    pub ns_policies: Vec<NameserverPolicyEntry>
+    pub default_servers: Vec<str>
+}
+
+pub enum DnsDecision {
+    Reply { packet: Vec<u8> }
+    Forward { upstreams: Vec<str>, cache_key: str, qid: u16 }
+}
+
+pub fn dns_listen_port(listen: str) -> u16 {
+    if listen.is_empty() {
+        return 0u16
+    }
+    let bs: [u8] = listen
+    let colon = loop (i: u64 = bs.len) {
+        if i == 0u64 { break bs.len }
+        if bs[i - 1u64] == ':' { break i - 1u64 }
+        continue(i - 1u64)
+    }
+    if colon >= bs.len || colon + 1u64 >= bs.len {
+        return 0u16
+    }
+    let ps = try { std.text.from_utf8_slice(bs[colon + 1u64..bs.len])? } catch { std.Malformed { at: _ } => return 0u16 }
+    let pv = try { std.num.parse_u64(ps)? } catch { std.Malformed { at: _ } => return 0u16, std.Overflow {} => return 0u16 }
+    if pv > 65535u64 { 0u16 } else { pv.to_u16() }
+}
+
+pub fn normalize_listen_addr(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() {
+        return ""
+    }
+    if s.starts_with(":::") {
+        let p = s[3..s.len()].clone()
+        return "[::]:$p"
+    }
+    if s.starts_with(":") {
+        return "[::]$s"
+    }
+    s.clone()
+}
+
+pub fn dns_response_rcode(resp: [u8]) -> u8 {
+    if resp.len < 4u64 {
+        return 255u8
+    }
+    resp[3] & 0x0fu8
+}
+
+pub fn dns_should_retry_rcode(rcode: u8) -> bool {
+    rcode == 2u8 || rcode == 5u8
+}
+
+pub fn DnsPolicy.should_fake_ip(p: DnsPolicy, domain: str, sets: Map<str, RuleSetData>) -> bool {
+    if !p.fake_ip_mode {
+        return false
+    }
+    let q = RuleQuery { domain: domain.clone(), dst_ip: .None, dst_port: 53u16, is_udp: true }
+    for i in 0..p.filter_rules.len() {
+        if cond_matches(p.filter_rules[i].cond, q, sets) {
+            return p.filter_rules[i].use_fake_ip
+        }
+    }
+    true
+}
+
+priv fn policy_pattern_matches(pattern: str, domain: str, sets: Map<str, RuleSetData>) -> bool {
+    if pattern.starts_with("rule-set:") {
+        let name = pattern[9..pattern.len()].clone()
+        return match sets.get_view(name) {
+            .Some(rs) => rs.matches(domain, .None),
+            .None => false,
+        }
+    }
+    if pattern.starts_with("+.") {
+        return domain_has_suffix(domain, pattern[2..pattern.len()].clone())
+    }
+    std.text.eq_ignore_ascii_case(pattern, domain)
+}
+
+pub fn DnsPolicy.pick_upstreams(p: DnsPolicy, domain: str, sets: Map<str, RuleSetData>) -> Vec<str> {
+    for i in 0..p.ns_policies.len() {
+        if policy_pattern_matches(p.ns_policies[i].pattern, domain, sets) {
+            return p.ns_policies[i].servers.clone()
+        }
+    }
+    p.default_servers.clone()
+}
+
+pub fn parse_dns_upstream_addr(raw: str) -> Option<std.sys.SocketAddr> {
+    let hash_opt: Option<u64> = try {
+        .Some(raw.find("#")?)
+    } catch {
+        std.NotFound {} => .None,
+    }
+    let cleaned = match hash_opt {
+        .Some(idx) => raw[0..idx].clone(),
+        .None => raw.clone(),
+    }
+    let s = cleaned.trim()
+    if s.is_empty() || s.starts_with("https://") || s.starts_with("tls://") {
+        return .None
+    }
+    let saddr_opt: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse(s)?)
+    } catch {
+        std.Malformed { at: _ } => .None,
+    }
+    if saddr_opt is .Some(sa) {
+        return .Some(sa)
+    }
+    try {
+        .Some(std.sys.SocketAddr.parse_ip(s, 53u16)?)
+    } catch {
+        std.Malformed { at: _ } => .None,
+    }
+}
+
+priv fn skip_dns_name(pkt: [u8], start: u64) -> Option<u64> {
+    loop (pos: u64 = start, steps: u64 = 0u64) {
+        if steps >= 128u64 || pos >= pkt.len {
+            break .None
+        }
+        let b = pkt[pos]
+        if b == 0u8 {
+            break .Some(pos + 1u64)
+        }
+        if (b & 0xc0u8) == 0xc0u8 {
+            if pos + 2u64 > pkt.len {
+                break .None
+            }
+            break .Some(pos + 2u64)
+        }
+        if (b & 0xc0u8) != 0u8 {
+            break .None
+        }
+        continue(pos + 1u64 + b.to_u64(), steps + 1u64)
+    }
+}
+
+pub fn extract_dns_min_ttl(resp: [u8]) -> u32 {
+    if resp.len < 12u64 {
+        return 0u32
+    }
+    let qd = std.bytes.load_u16_be(resp, 4u64).to_u64()
+    let an = std.bytes.load_u16_be(resp, 6u64).to_u64()
+    let qend = loop (i: u64 = 0u64, pos: u64 = 12u64) {
+        if i >= qd {
+            break pos
+        }
+        let .Some(np) = skip_dns_name(resp, pos) else { return 0u32 }
+        if np + 4u64 > resp.len { return 0u32 }
+        continue(i + 1u64, np + 4u64)
+    }
+    if an == 0u64 {
+        return 30u32
+    }
+    let min_ttl = loop (i: u64 = 0u64, pos: u64 = qend, best: u32 = std.u32.MAX) {
+        if i >= an {
+            break best
+        }
+        let .Some(np) = skip_dns_name(resp, pos) else { break best }
+        if np + 10u64 > resp.len { break best }
+        let ttl = std.bytes.load_u32_be(resp, np + 4u64)
+        let rdlen = std.bytes.load_u16_be(resp, np + 8u64).to_u64()
+        let next_pos = np + 10u64 + rdlen
+        if next_pos > resp.len { break best }
+        let nb = if ttl < best { ttl } else { best }
+        continue(i + 1u64, next_pos, nb)
+    }
+    if min_ttl == std.u32.MAX { 30u32 } else { min_ttl }
+}
+
+pub fn handle_dns_query(mut pool: FakeIpPool, mut cache: DnsCache, policy: DnsPolicy, sets: Map<str, RuleSetData>, req: [u8], now_ns: u64) -> DnsDecision fails { DnsError } {
+    let q = parse_dns_question(req)?
+    let key = "${q.qname}:${q.qtype}"
+    if q.qtype == DNS_TYPE_A {
+        if policy.hosts.lookup(q.qname) is .Some(hip) {
+            return .Reply { packet: encode_dns_a_response(req, q, hip, 60u32) }
+        }
+    }
+    if !policy.ipv6_enabled && q.qtype == DNS_TYPE_AAAA {
+        return .Reply { packet: encode_dns_nodata(req, q) }
+    }
+    if policy.should_fake_ip(q.qname, sets) {
+        if q.qtype == DNS_TYPE_A {
+            let ip = pool.allocate(q.qname)
+            return .Reply { packet: encode_dns_a_response(req, q, ip, pool.ttl) }
+        }
+        if q.qtype == DNS_TYPE_AAAA || q.qtype == DNS_TYPE_HTTPS {
+            return .Reply { packet: encode_dns_nodata(req, q) }
+        }
+    }
+    if cache.get(key, now_ns, q.id) is .Some(hit) {
+        return .Reply { packet: move hit }
+    }
+    let upstreams = policy.pick_upstreams(q.qname, sets)
+    if upstreams.is_empty() {
+        return .Reply { packet: encode_dns_nodata(req, q) }
+    }
+    .Forward { upstreams: move upstreams, cache_key: move key, qid: q.id }
+}

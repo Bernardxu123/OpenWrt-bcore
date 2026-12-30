@@ -1,0 +1,369 @@
+namespace bcore
+
+pub enum MrsError {
+    BadMagic
+    UnsupportedBehavior
+    UnsupportedVersion
+    Truncated
+    DecompressFailed { msg: str }
+    CorruptTrie
+    InvalidRange
+}
+
+pub struct DomainSet {
+    pub count: u64
+    pub leaves: Vec<u64>
+    pub label_bitmap: Vec<u64>
+    pub rank1_prefix: Vec<u64>
+    pub labels: Vec<u8>
+}
+
+@derive(Copy, Eq)
+pub struct IpRange {
+    pub from_hi: u64
+    pub from_lo: u64
+    pub to_hi: u64
+    pub to_lo: u64
+}
+
+pub struct IpCidrSet {
+    pub count: u64
+    pub ranges: Vec<IpRange>
+}
+
+pub enum MrsSet {
+    Domain { set: DomainSet }
+    IpCidr { set: IpCidrSet }
+}
+
+priv fn u64_be(bs: [u8], at: u64) -> u64 fails { MrsError } {
+    if at + 8 > bs.len {
+        fail .Truncated
+    }
+    std.bytes.load_u64_be(bs, at)
+}
+
+priv fn read_u64_vec_be(bs: [u8], mut off: u64, n: u64) -> Vec<u64> fails { MrsError } {
+    if n > (bs.len - off) / 8 {
+        fail .Truncated
+    }
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(std.bytes.load_u64_be(bs, off + i * 8))
+    }
+    out
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn get_bit_lsb(words: [u64], idx: u64) -> bool {
+    let w = idx >> 6
+    if w >= words.len {
+        return false
+    }
+    ((words[w] >> (idx & 63)) & 1u64) == 1u64
+}
+
+priv fn build_rank1_prefix(words: [u64]) -> Vec<u64> {
+    let pref: Vec<u64> = Vec.with_capacity(words.len + 1)
+    let acc: u64 = 0
+    pref.push(0u64)
+    for i in 0..words.len {
+        acc += std.u64.popcount(words[i])
+        pref.push(acc)
+    }
+    pref
+}
+
+priv fn select_nth_one_in_word(word: u64, k_init: u64) -> u64 {
+    loop (w: u64 = word, k: u64 = k_init, bit: u64 = 0) {
+        if w == 0u64 {
+            break 64u64
+        }
+        let tz = std.u64.trailing_zeros(w)
+        if k == 0u64 {
+            break bit + tz
+        }
+        let next_w = w & (w - 1u64)
+        continue(next_w, k - 1u64, bit)
+    }
+}
+
+priv fn select_one_bit(words: [u64], prefix: [u64], rank: u64) -> u64 {
+    let total_words = words.len
+    if total_words == 0 {
+        return 0u64
+    }
+    let lo: u64 = 0
+    let hi: u64 = total_words
+    let found_word = loop (l: u64 = lo, h: u64 = hi) {
+        if l + 1 >= h {
+            break l
+        }
+        let mid = l + (h - l) / 2
+        if prefix[mid] <= rank {
+            continue(mid, h)
+        } else {
+            continue(l, mid)
+        }
+    }
+    if found_word >= total_words {
+        return total_words * 64u64
+    }
+    let base = prefix[found_word]
+    let rem = rank - base
+    found_word * 64u64 + select_nth_one_in_word(words[found_word], rem)
+}
+
+pub fn DomainSet.child_range(s: DomainSet, node: u64) -> (u64, u64) {
+    let bm_start: u64 = if node == 0u64 {
+        0u64
+    } else {
+        select_one_bit(s.label_bitmap.view_of(), s.rank1_prefix.view_of(), node - 1u64) + 1u64
+    }
+    let bm_end = select_one_bit(s.label_bitmap.view_of(), s.rank1_prefix.view_of(), node)
+    let edge_start = if bm_start >= node { bm_start - node } else { 0u64 }
+    let edge_count = if bm_end > bm_start { bm_end - bm_start } else { 0u64 }
+    (edge_start, edge_count)
+}
+
+pub fn DomainSet.find_child(s: DomainSet, node: u64, ch: u8) -> Option<u64> {
+    let (start, count) = s.child_range(node)
+    if count == 0u64 || start >= s.labels.len() {
+        return .None
+    }
+    let end = if start + count <= s.labels.len() { start + count } else { s.labels.len() }
+    let lo: u64 = start
+    let hi: u64 = end
+    loop (l: u64 = lo, h: u64 = hi) {
+        if l >= h {
+            break .None
+        }
+        let mid = l + (h - l) / 2
+        let b = s.labels[mid]
+        if b == ch {
+            break .Some(mid + 1u64)
+        } else if b < ch {
+            continue(mid + 1u64, h)
+        } else {
+            continue(l, mid)
+        }
+    }
+}
+
+pub fn DomainSet.has_plus_leaf(s: DomainSet, node: u64) -> bool {
+    let .Some(dot_node) = s.find_child(node, '.') else { return false }
+    let .Some(plus_node) = s.find_child(dot_node, '+') else { return false }
+    get_bit_lsb(s.leaves.view_of(), plus_node)
+}
+
+pub fn DomainSet.is_leaf(s: DomainSet, node: u64) -> bool {
+    get_bit_lsb(s.leaves.view_of(), node)
+}
+
+priv fn trim_trailing_dot(host: [u8]) -> u64 {
+    let n = host.len
+    if n > 0 && host[n - 1] == '.' { n - 1 } else { n }
+}
+
+pub fn DomainSet.matches(s: DomainSet, host: [u8]) -> bool {
+    let n = trim_trailing_dot(host)
+    if n == 0 {
+        return false
+    }
+    loop (node: u64 = 0u64, pos: u64 = n) {
+        if pos == 0 {
+            if s.is_leaf(node) {
+                break true
+            }
+            break s.has_plus_leaf(node)
+        }
+        let ch = ascii_lower_byte(host[pos - 1])
+        if ch == '.' {
+            if s.has_plus_leaf(node) {
+                break true
+            }
+        }
+        let .Some(next) = s.find_child(node, ch) else { break false }
+        continue(next, pos - 1)
+    }
+}
+
+pub fn DomainSet.matches_str(s: DomainSet, host: str) -> bool {
+    let bs: [u8] = host
+    s.matches(bs)
+}
+
+priv fn u128_cmp(a_hi: u64, a_lo: u64, b_hi: u64, b_lo: u64) -> Ordering {
+    if a_hi < b_hi {
+        .Less
+    } else if a_hi > b_hi {
+        .Greater
+    } else if a_lo < b_lo {
+        .Less
+    } else if a_lo > b_lo {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+pub fn ipv4_to_v6_mapped(ip: std.sys.Ipv4Addr) -> (u64, u64) {
+    (0u64, 0x0000ffff00000000u64 | ip.bits().to_u64())
+}
+
+pub fn ipv6_to_u128(ip: std.sys.Ipv6Addr) -> (u64, u64) {
+    (ip.hi, ip.lo)
+}
+
+pub fn IpCidrSet.contains_u128(s: IpCidrSet, hi: u64, lo: u64) -> bool {
+    let n = s.ranges.len()
+    if n == 0 {
+        return false
+    }
+    loop (l: u64 = 0, r: u64 = n) {
+        if l >= r {
+            break false
+        }
+        let mid = l + (r - l) / 2
+        let rng = s.ranges[mid]
+        match u128_cmp(hi, lo, rng.from_hi, rng.from_lo) {
+            .Less => continue(l, mid),
+            _ => match u128_cmp(hi, lo, rng.to_hi, rng.to_lo) {
+                .Greater => continue(mid + 1, r),
+                _ => break true,
+            },
+        }
+    }
+}
+
+pub fn IpCidrSet.contains(s: IpCidrSet, ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => {
+            let (hi, lo) = ipv4_to_v6_mapped(v4)
+            s.contains_u128(hi, lo)
+        },
+        .V6(v6) => {
+            let (hi, lo) = ipv6_to_u128(v6)
+            s.contains_u128(hi, lo)
+        },
+    }
+}
+
+pub fn MrsSet.matches_domain(s: MrsSet, host: [u8]) -> bool {
+    match s {
+        .Domain(ds) => ds.matches(host),
+        .IpCidr(_) => false,
+    }
+}
+
+pub fn MrsSet.matches_ip(s: MrsSet, ip: std.sys.IpAddr) -> bool {
+    match s {
+        .IpCidr(cs) => cs.contains(ip),
+        .Domain(_) => false,
+    }
+}
+
+priv fn parse_domain_payload(bs: [u8], mut off: u64, count: u64) -> DomainSet fails { MrsError } {
+    if off >= bs.len {
+        fail .Truncated
+    }
+    let ver = bs[off]
+    off += 1
+    if ver != 1u8 {
+        fail .UnsupportedVersion
+    }
+    let n_leaves = u64_be(bs, off)?
+    off += 8
+    let leaves = read_u64_vec_be(bs, mut off, n_leaves)?
+    off += n_leaves * 8
+    let n_lb = u64_be(bs, off)?
+    off += 8
+    let lb = read_u64_vec_be(bs, mut off, n_lb)?
+    off += n_lb * 8
+    let n_labels = u64_be(bs, off)?
+    off += 8
+    if n_labels > bs.len - off {
+        fail .Truncated
+    }
+    let labels: Vec<u8> = Vec.with_capacity(n_labels)
+    for i in 0..n_labels {
+        labels.push(bs[off + i])
+    }
+    let prefix = build_rank1_prefix(lb.view_of())
+    let total_ones = prefix[lb.len()]
+    if total_ones == 0u64 && n_labels > 0u64 {
+        fail .CorruptTrie
+    }
+    DomainSet {
+        count: count,
+        leaves: move leaves,
+        label_bitmap: move lb,
+        rank1_prefix: move prefix,
+        labels: move labels,
+    }
+}
+
+priv fn parse_ipcidr_payload(bs: [u8], mut off: u64, count: u64) -> IpCidrSet fails { MrsError } {
+    if off >= bs.len {
+        fail .Truncated
+    }
+    let ver = bs[off]
+    off += 1
+    if ver != 1u8 {
+        fail .UnsupportedVersion
+    }
+    let n_ranges = u64_be(bs, off)?
+    off += 8
+    if n_ranges > (bs.len - off) / 32 {
+        fail .Truncated
+    }
+    let ranges: Vec<IpRange> = Vec.with_capacity(n_ranges)
+    for i in 0..n_ranges {
+        let base = off + i * 32
+        let f_hi = std.bytes.load_u64_be(bs, base)
+        let f_lo = std.bytes.load_u64_be(bs, base + 8)
+        let t_hi = std.bytes.load_u64_be(bs, base + 16)
+        let t_lo = std.bytes.load_u64_be(bs, base + 24)
+        match u128_cmp(f_hi, f_lo, t_hi, t_lo) {
+            .Greater => fail .InvalidRange,
+            _ => (),
+        }
+        ranges.push(IpRange { from_hi: f_hi, from_lo: f_lo, to_hi: t_hi, to_lo: t_lo })
+    }
+    IpCidrSet { count: count, ranges: move ranges }
+}
+
+pub fn parse_mrs_raw(bs: [u8]) -> MrsSet fails { MrsError } {
+    if bs.len < 21 {
+        fail .Truncated
+    }
+    if bs[0] != 0x4du8 || bs[1] != 0x52u8 || bs[2] != 0x53u8 || bs[3] != 0x01u8 {
+        fail .BadMagic
+    }
+    let behavior = bs[4]
+    let count = std.bytes.load_u64_be(bs, 5)
+    let extra_len = std.bytes.load_u64_be(bs, 13)
+    if extra_len > bs.len - 21 {
+        fail .Truncated
+    }
+    let payload_off = 21 + extra_len
+    if behavior == 0u8 {
+        .Domain(parse_domain_payload(bs, mut payload_off, count)?)
+    } else if behavior == 1u8 {
+        .IpCidr(parse_ipcidr_payload(bs, mut payload_off, count)?)
+    } else {
+        fail .UnsupportedBehavior
+    }
+}
+
+pub fn parse_mrs(compressed: [u8]) -> MrsSet fails { MrsError } {
+    let dec = try {
+        std.compress.zstd.decompress(compressed, 33_554_432u64)?
+    } catch {
+        err => fail .DecompressFailed { msg: std.text.show(err) },
+    }
+    parse_mrs_raw(dec.view_of())?
+}

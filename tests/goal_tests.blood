@@ -1,0 +1,428 @@
+namespace bcore
+
+priv fn build_dns_query_pkt(id: u16, domain: str, qtype: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_u16_be(id)
+    b.push_u16_be(0x0100u16)
+    b.push_u16_be(1u16)
+    b.push_u16_be(0u16)
+    b.push_u16_be(0u16)
+    b.push_u16_be(0u16)
+    let parts = domain.split(".")
+    for i in 0..parts.len() {
+        let lbl: [u8] = parts[i]
+        b.push_byte(lbl.len.to_u8())
+        b.push_bytes(lbl)
+    }
+    b.push_byte(0u8)
+    b.push_u16_be(qtype)
+    b.push_u16_be(1u16)
+    b.into_vec()
+}
+
+priv fn build_test_server_hello(random: [u8; 32], suite: u16, with_v13: bool) -> Vec<u8> {
+    let exts = std.bytes.Bytes.with_capacity(64)
+    if with_v13 {
+        exts.push_u16_be(0x002bu16)
+        exts.push_u16_be(2u16)
+        exts.push_u16_be(0x0304u16)
+    }
+    let srv_pub = std.crypto.x25519_public([0x22u8; 32])
+    exts.push_u16_be(0x0033u16)
+    exts.push_u16_be(36u16)
+    exts.push_u16_be(0x001du16)
+    exts.push_u16_be(32u16)
+    exts.push_bytes(srv_pub)
+
+    let body = std.bytes.Bytes.with_capacity(128)
+    body.push_u16_be(0x0303u16)
+    body.push_bytes(random)
+    body.push_byte(0u8)
+    body.push_u16_be(suite)
+    body.push_byte(0u8)
+    body.push_u16_be(exts.len().to_u16())
+    body.push_bytes(exts.view_of())
+
+    let hs = std.bytes.Bytes.with_capacity(140)
+    hs.push_byte(0x02u8)
+    hs.push_u24_be(body.len().to_u32())
+    hs.push_bytes(body.view_of())
+
+    let rec = std.bytes.Bytes.with_capacity(145)
+    rec.push_byte(0x16u8)
+    rec.push_u16_be(0x0303u16)
+    rec.push_u16_be(hs.len().to_u16())
+    rec.push_bytes(hs.view_of())
+    rec.into_vec()
+}
+
+priv fn load_test_roots() -> tls.TrustStore needs { std.sys.Fs } fails { tls.Error, std.sys.IoError } {
+    let pem = std.sys.Fs.read("testdata/certs/ca.pem")?
+    tls.TrustStore.from_pem(pem.view_of())?
+}
+
+test "tls13 key schedule derives distinct deterministic traffic secrets" {
+    let shared: [u8; 32] = [0x11u8; 32]
+    let th: [u8; 32] = [0x22u8; 32]
+
+    let ks1 = tls.KeySchedule.early(.Sha256)
+    ks1.enter_handshake(tls.Secret32.from_array(shared))
+    let c_hs1: [u8; 32] = [0u8; 32]
+    let s_hs1: [u8; 32] = [0u8; 32]
+    ks1.derive("c hs traffic", th, mut c_hs1)
+    ks1.derive("s hs traffic", th, mut s_hs1)
+    ks1.enter_master()
+    let c_ap1: [u8; 32] = [0u8; 32]
+    let s_ap1: [u8; 32] = [0u8; 32]
+    ks1.derive("c ap traffic", th, mut c_ap1)
+    ks1.derive("s ap traffic", th, mut s_ap1)
+    ks1.wipe()
+
+    let ks2 = tls.KeySchedule.early(.Sha256)
+    ks2.enter_handshake(tls.Secret32.from_array(shared))
+    let c_hs2: [u8; 32] = [0u8; 32]
+    ks2.derive("c hs traffic", th, mut c_hs2)
+    ks2.wipe()
+
+    assert c_hs1 == c_hs2
+    assert c_hs1 != s_hs1
+    assert c_hs1 != c_ap1
+    assert c_ap1 != s_ap1
+    assert c_ap1 != [0u8; 32]
+}
+
+test "tls13 handshake state machine handles fingerprints fragmentation and downgrades" {
+    provide { std.sys.Host } {
+        let now = std.time.parse_rfc3339("2026-12-30T00:00:00Z")?
+        let seed: [u8; 32] = [0x33u8; 32]
+
+        let fps: Vec<TlsFp> = [.Chrome, .Ios, .Safari]
+        for i in 0..fps.len() {
+            let roots = load_test_roots()?
+            let tx = std.bytes.Bytes.with_capacity(1024)
+            let params = default_tls_params("vless-test.local", fps[i], ["http/1.1"], false, "testdata/certs/ca.pem")
+            let c = tls13_client_start(params, move roots, seed, now, mut tx)?
+            let out = tx.view_of()
+            assert out.len > 100u64
+            assert out[0] == 0x16u8 && out[1] == 0x03u8 && out[2] == 0x01u8
+            assert out[5] == 0x01u8
+            assert c.phase == .NeedServerHello
+            c.wipe()
+        }
+
+        let roots_frag = load_test_roots()?
+        let tx_frag = std.bytes.Bytes.with_capacity(1024)
+        let params_frag = default_tls_params("vless-test.local", .Chrome, ["http/1.1"], false, "testdata/certs/ca.pem")
+        let cf = tls13_client_start(params_frag, move roots_frag, seed, now, mut tx_frag)?
+        let sh_ok = build_test_server_hello([0x44u8; 32], 0x1301u16, true)
+        let rx_frag = std.bytes.Bytes.with_capacity(256)
+        rx_frag.push_bytes(sh_ok.view_of()[0..20])
+        let s1_opt: Option<TlsStep> = try {
+            Option.Some(cf.step(mut rx_frag, mut tx_frag)?)
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("frag s1 err: ${tls13_error_msg(err)}")
+                Option.None
+            },
+        }
+        let ok1 = match s1_opt {
+            .Some(.NeedMore) => cf.phase == .NeedServerHello,
+            _ => false,
+        }
+        let ok2 = if ok1 {
+            rx_frag.push_bytes(sh_ok.view_of()[20..sh_ok.len()])
+            let s2_opt: Option<TlsStep> = try {
+                Option.Some(cf.step(mut rx_frag, mut tx_frag)?)
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("frag s2 err: ${tls13_error_msg(err)}")
+                    Option.None
+                },
+            }
+            match s2_opt {
+                .Some(.NeedMore) => cf.phase == .NeedEncryptedExtensions && cf.suite == .Aes128GcmSha256,
+                _ => false,
+            }
+        } else {
+            false
+        }
+        cf.wipe()
+        assert ok1 && ok2
+
+        let roots_v12 = load_test_roots()?
+        let tx_v12 = std.bytes.Bytes.with_capacity(1024)
+        let params_v12 = default_tls_params("vless-test.local", .Chrome, ["http/1.1"], false, "testdata/certs/ca.pem")
+        let c12 = tls13_client_start(params_v12, move roots_v12, seed, now, mut tx_v12)?
+        let sh_v12 = build_test_server_hello([0x55u8; 32], 0x1301u16, false)
+        let rx_v12 = std.bytes.Bytes.with_capacity(256)
+        rx_v12.push_bytes(sh_v12.view_of())
+        let got_v12_err = try {
+            let _ = c12.step(mut rx_v12, mut tx_v12)?
+            false
+        } catch {
+            Tls13Error.UnsupportedVersion {} => true,
+            Tls13Error.BadServerName {} => false,
+            Tls13Error.TrustStoreFailed { msg: _ } => false,
+            Tls13Error.Protocol { msg: _ } => false,
+            Tls13Error.Alert { code: _ } => false,
+            Tls13Error.UnsupportedSuite {} => false,
+            Tls13Error.UnsupportedHrr {} => false,
+            Tls13Error.BadKeyShare {} => false,
+            Tls13Error.BadCert { fault: _, depth: _ } => false,
+            Tls13Error.BadCertVerify {} => false,
+            Tls13Error.BadFinished {} => false,
+            Tls13Error.RecordOverflow {} => false,
+            Tls13Error.PeerClosed {} => false,
+            Tls13Error.Io { msg: _ } => false,
+        }
+        assert got_v12_err
+        c12.wipe()
+
+        let roots_hrr = load_test_roots()?
+        let tx_hrr = std.bytes.Bytes.with_capacity(1024)
+        let params_hrr = default_tls_params("vless-test.local", .Chrome, ["http/1.1"], false, "testdata/certs/ca.pem")
+        let chrr = tls13_client_start(params_hrr, move roots_hrr, seed, now, mut tx_hrr)?
+        let hrr_rand: [u8; 32] = [
+            0xcfu8, 0x21u8, 0xadu8, 0x74u8, 0xe5u8, 0x9au8, 0x61u8, 0x11u8,
+            0xbeu8, 0x1du8, 0x8cu8, 0x02u8, 0x1eu8, 0x65u8, 0xb8u8, 0x91u8,
+            0xc2u8, 0xa2u8, 0x11u8, 0x16u8, 0x7au8, 0xbbu8, 0x8cu8, 0x5eu8,
+            0x07u8, 0x9eu8, 0x09u8, 0xe2u8, 0xc8u8, 0xa8u8, 0x33u8, 0x9cu8,
+        ]
+        let sh_hrr = build_test_server_hello(hrr_rand, 0x1301u16, true)
+        let rx_hrr = std.bytes.Bytes.with_capacity(256)
+        rx_hrr.push_bytes(sh_hrr.view_of())
+        let got_hrr_err = try {
+            let _ = chrr.step(mut rx_hrr, mut tx_hrr)?
+            false
+        } catch {
+            Tls13Error.UnsupportedHrr {} => true,
+            Tls13Error.BadServerName {} => false,
+            Tls13Error.TrustStoreFailed { msg: _ } => false,
+            Tls13Error.Protocol { msg: _ } => false,
+            Tls13Error.Alert { code: _ } => false,
+            Tls13Error.UnsupportedVersion {} => false,
+            Tls13Error.UnsupportedSuite {} => false,
+            Tls13Error.BadKeyShare {} => false,
+            Tls13Error.BadCert { fault: _, depth: _ } => false,
+            Tls13Error.BadCertVerify {} => false,
+            Tls13Error.BadFinished {} => false,
+            Tls13Error.RecordOverflow {} => false,
+            Tls13Error.PeerClosed {} => false,
+            Tls13Error.Io { msg: _ } => false,
+        }
+        assert got_hrr_err
+        chrr.wipe()
+
+        let roots_ct = load_test_roots()?
+        let tx_ct = std.bytes.Bytes.with_capacity(1024)
+        let params_ct = default_tls_params("vless-test.local", .Chrome, ["http/1.1"], false, "testdata/certs/ca.pem")
+        let cct = tls13_client_start(params_ct, move roots_ct, seed, now, mut tx_ct)?
+        let rx_ct = std.bytes.Bytes.with_capacity(16)
+        rx_ct.push_bytes([0x17u8, 0x03u8, 0x03u8, 0x00u8, 0x01u8, 0x00u8])
+        let got_ct_err = try {
+            let _ = cct.step(mut rx_ct, mut tx_ct)?
+            false
+        } catch {
+            Tls13Error.Protocol { msg: _ } => true,
+            Tls13Error.BadServerName {} => false,
+            Tls13Error.TrustStoreFailed { msg: _ } => false,
+            Tls13Error.Alert { code: _ } => false,
+            Tls13Error.UnsupportedVersion {} => false,
+            Tls13Error.UnsupportedSuite {} => false,
+            Tls13Error.UnsupportedHrr {} => false,
+            Tls13Error.BadKeyShare {} => false,
+            Tls13Error.BadCert { fault: _, depth: _ } => false,
+            Tls13Error.BadCertVerify {} => false,
+            Tls13Error.BadFinished {} => false,
+            Tls13Error.RecordOverflow {} => false,
+            Tls13Error.PeerClosed {} => false,
+            Tls13Error.Io { msg: _ } => false,
+        }
+        assert got_ct_err
+        cct.wipe()
+    }
+}
+
+test "x509 verifies valid chain and rejects wrong host expired and selfsigned" {
+    provide { std.sys.Host } {
+        let roots = load_test_roots()?
+        let sname = tls.ServerName.parse("vless-test.local")?
+        let now = std.time.parse_rfc3339("2026-12-30T00:00:00Z")?
+
+        let valid_der = std.sys.Fs.read("testdata/certs/valid.der")?
+        let valid_spans: Vec<std.bytes.Span> = [std.bytes.Span { off: 0u32, len: valid_der.len().to_u32() }]
+        let _ = tls.verify_server_chain(roots, valid_der.view_of(), valid_spans, sname, now)?
+
+        let wrong_der = std.sys.Fs.read("testdata/certs/wrong-host.der")?
+        let wrong_spans: Vec<std.bytes.Span> = [std.bytes.Span { off: 0u32, len: wrong_der.len().to_u32() }]
+        let got_mismatch = try {
+            let _ = tls.verify_server_chain(roots, wrong_der.view_of(), wrong_spans, sname, now)?
+            false
+        } catch {
+            tls.CertRejected { fault, depth: _ } => fault == .NameMismatch,
+        }
+        assert got_mismatch
+
+        let exp_der = std.sys.Fs.read("testdata/certs/expired.der")?
+        let exp_spans: Vec<std.bytes.Span> = [std.bytes.Span { off: 0u32, len: exp_der.len().to_u32() }]
+        let got_expired = try {
+            let _ = tls.verify_server_chain(roots, exp_der.view_of(), exp_spans, sname, now)?
+            false
+        } catch {
+            tls.CertRejected { fault, depth: _ } => fault == .Expired,
+        }
+        assert got_expired
+
+        let ss_der = std.sys.Fs.read("testdata/certs/selfsigned.der")?
+        let ss_spans: Vec<std.bytes.Span> = [std.bytes.Span { off: 0u32, len: ss_der.len().to_u32() }]
+        let got_untrusted = try {
+            let _ = tls.verify_server_chain(roots, ss_der.view_of(), ss_spans, sname, now)?
+            false
+        } catch {
+            tls.CertRejected { fault, depth } => {
+                std.sys.Stdio.eprintln("selfsigned rejected: fault=${std.text.show(fault)} depth=$depth")
+                fault == .UnknownIssuer
+            },
+        }
+        assert got_untrusted
+    }
+}
+
+test "dns 1053 fake-ip alloc cache hit aaaa nodata filter and reverse rule match" {
+    let pool = FakeIpPool.default_198_18()
+    let dcache = DnsCache.new(64u64)?
+    let sets: Map<str, RuleSetData> = Map.new()
+    let filter_rules: Vec<FakeIpFilterRule> = []
+    if parse_cond("DOMAIN-SUFFIX,local") is .Some(lc) {
+        filter_rules.push(FakeIpFilterRule { cond: move lc, use_fake_ip: false })
+    }
+    let ns_policies: Vec<NameserverPolicyEntry> = [
+        NameserverPolicyEntry { pattern: "+.local", servers: ["192.0.2.1:53"] },
+    ]
+    let policy = DnsPolicy {
+        fake_ip_mode: true,
+        ipv6_enabled: false,
+        hosts: Map.new(),
+        filter_rules: move filter_rules,
+        ns_policies: move ns_policies,
+        default_servers: ["223.5.5.5:53"],
+    }
+
+    let q_a1 = build_dns_query_pkt(0x1111u16, "app.fake.test", DNS_TYPE_A)
+    let dec1 = handle_dns_query(mut pool, mut dcache, policy, sets, q_a1.view_of(), 1_000_000_000u64)?
+    let ip_bits: u32 = match move dec1 {
+        .Reply { packet } => {
+            assert packet.len() == q_a1.len() + 16
+            assert std.bytes.load_u16_be(packet.view_of(), 0) == 0x1111u16
+            assert std.bytes.load_u16_be(packet.view_of(), 6) == 1u16
+            assert std.bytes.load_u32_be(packet.view_of(), q_a1.len() + 6) == 1u32
+            std.bytes.load_u32_be(packet.view_of(), q_a1.len() + 12)
+        },
+        .Forward { .. } => { assert false; 0u32 },
+    }
+    let ip1 = std.sys.Ipv4Addr.from_bits(ip_bits)
+    assert pool.contains_ip(ip1)
+
+    let q_a2 = build_dns_query_pkt(0x2222u16, "app.fake.test", DNS_TYPE_A)
+    let dec2 = handle_dns_query(mut pool, mut dcache, policy, sets, q_a2.view_of(), 1_500_000_000u64)?
+    match move dec2 {
+        .Reply { packet } => {
+            assert std.bytes.load_u16_be(packet.view_of(), 0) == 0x2222u16
+            assert std.bytes.load_u32_be(packet.view_of(), q_a2.len() + 12) == ip_bits
+        },
+        .Forward { .. } => assert false,
+    }
+
+    let q_aaaa = build_dns_query_pkt(0x3333u16, "app.fake.test", DNS_TYPE_AAAA)
+    let dec3 = handle_dns_query(mut pool, mut dcache, policy, sets, q_aaaa.view_of(), 1_500_000_000u64)?
+    match move dec3 {
+        .Reply { packet } => {
+            assert std.bytes.load_u16_be(packet.view_of(), 2) & 0x000fu16 == 0u16
+            assert std.bytes.load_u16_be(packet.view_of(), 6) == 0u16
+        },
+        .Forward { .. } => assert false,
+    }
+
+    let q_https = build_dns_query_pkt(0x4444u16, "app.fake.test", DNS_TYPE_HTTPS)
+    let dec4 = handle_dns_query(mut pool, mut dcache, policy, sets, q_https.view_of(), 1_500_000_000u64)?
+    match move dec4 {
+        .Reply { packet } => assert std.bytes.load_u16_be(packet.view_of(), 6) == 0u16,
+        .Forward { .. } => assert false,
+    }
+
+    let q_local = build_dns_query_pkt(0x5555u16, "nas.local", DNS_TYPE_A)
+    let dec5 = handle_dns_query(mut pool, mut dcache, policy, sets, q_local.view_of(), 2_000_000_000u64)?
+    let cache_key = match move dec5 {
+        .Forward { upstreams, cache_key, qid } => {
+            assert upstreams.len() == 1 && upstreams[0] == "192.0.2.1:53"
+            assert qid == 0x5555u16
+            move cache_key
+        },
+        .Reply { .. } => { assert false; "" },
+    }
+    let cached_resp = encode_dns_a_response(q_local.view_of(), parse_dns_question(q_local.view_of())?, std.sys.Ipv4Addr.from_bits(0xc0a81f0au32), 30u32)
+    dcache.put(cache_key, move cached_resp, 30u32, 2_000_000_000u64)
+
+    let q_local2 = build_dns_query_pkt(0x6666u16, "nas.local", DNS_TYPE_A)
+    let dec6 = handle_dns_query(mut pool, mut dcache, policy, sets, q_local2.view_of(), 3_000_000_000u64)?
+    match move dec6 {
+        .Reply { packet } => {
+            assert std.bytes.load_u16_be(packet.view_of(), 0) == 0x6666u16
+            assert std.bytes.load_u16_be(packet.view_of(), 6) == 1u16
+        },
+        .Forward { .. } => assert false,
+    }
+
+    let raw_target = TargetAddr { host: .V4 { addr: ip1 }, port: 9000u16 }
+    let resolved = resolve_fake_ip_target(pool, raw_target)
+    let resolved_dom = match resolved.host {
+        .Domain { name } => name,
+        _ => { assert false; "" },
+    }
+    assert resolved_dom == "app.fake.test"
+
+    let engine = RuleEngine.new()
+    if parse_rule_line("DOMAIN-SUFFIX,fake.test,PROXY") is .Some(re) {
+        engine.rules.push(move re)
+    }
+    let matched = engine.evaluate(RuleQuery { domain: resolved_dom, dst_ip: .None, dst_port: 9000u16, is_udp: false })
+    assert matched is .Some(m) && m == "PROXY"
+}
+
+test "simclock circuit breaker fails over under 1s and recovers via half-open" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.TestControl.reset()
+        std.sys.Clock.TestControl.set_step(std.time.nanos(0u64))
+
+        let g = ProxyGroup.new("AUTO", .Fallback)
+        g.members = ["primary", "backup"]
+        g.max_failed_times = 2u32
+        let groups: Vec<ProxyGroup> = [move g]
+        let health: Map<str, NodeHealth> = Map.new()
+
+        let t0 = std.sys.Clock.now()
+        assert resolve_target_node(groups.view_of(), mut health, "AUTO", t0) == "primary"
+
+        record_node_fail(mut health, "primary", 2u32, t0)
+        std.sys.Clock.TestControl.advance(std.time.millis(100i64))
+        let t1 = std.sys.Clock.now()
+        assert t1 - t0 == 100_000_000u64
+        assert resolve_target_node(groups.view_of(), mut health, "AUTO", t1) == "primary"
+
+        record_node_fail(mut health, "primary", 2u32, t1)
+        std.sys.Clock.TestControl.advance(std.time.millis(50i64))
+        let t2 = std.sys.Clock.now()
+        assert t2 - t0 < 1_000_000_000u64
+        assert resolve_target_node(groups.view_of(), mut health, "AUTO", t2) == "backup"
+        assert health.get_view("primary") is .Some(h_open) && h_open.state == .Open
+
+        std.sys.Clock.TestControl.advance(std.time.seconds(2i64))
+        let t3 = std.sys.Clock.now()
+        assert resolve_target_node(groups.view_of(), mut health, "AUTO", t3) == "primary"
+        assert health.get_view("primary") is .Some(h_half) && h_half.state == .HalfOpen
+
+        record_node_ok(mut health, "primary", 12u32)
+        assert health.get_view("primary") is .Some(h_closed) && h_closed.state == .Closed
+        assert resolve_target_node(groups.view_of(), mut health, "AUTO", t3) == "primary"
+    }
+}

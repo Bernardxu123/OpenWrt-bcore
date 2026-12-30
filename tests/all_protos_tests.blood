@@ -1,0 +1,185 @@
+namespace bcore
+
+test "vmess aead request cmd key chacha key and chunk roundtrip" {
+    let uuid = parse_uuid("00010203-0405-0607-0809-0a0b0c0d0e0f")?
+    let ck = vmess_cmd_key(uuid)
+    assert ck.len == 16
+    assert vmess_fnv1a32(std.bytes.of_str("foobar").view_of()) == 0xbf9cf968u32
+    let ch_k = vmess_chacha20_key([0x11u8; 16])
+    assert ch_k.len == 32 && ch_k != [0u8; 32]
+
+    let target = TargetAddr { host: .Domain { name: "vmess.test" }, port: 443u16 }
+    let (hdr_g, sess_g) = vmess_build_aead_request(uuid, target, .Aes128Gcm, 1700000000u64, 0x12345678u32, [0x01u8; 8], [0x22u8; 16], [0x33u8; 16], 0x5au8, [0x44u8; 4])?
+    assert hdr_g.len() > 16 + 18 + 8 + 32
+
+    let wire = std.bytes.Bytes.with_capacity(128)
+    sess_g.seal_chunk(std.bytes.of_str("hello-vmess-gcm").view_of(), mut wire)?
+    sess_g.seal_eof(mut wire)?
+    let srv_g = VmessSession.new_with_keys(.Aes128Gcm, sess_g.req_key, sess_g.req_iv, sess_g.req_key, sess_g.req_iv, 0x5au8, true)?
+    let plain = std.bytes.Bytes.with_capacity(64)
+    let got_eof = srv_g.open_chunks(mut wire, mut plain)?
+    assert got_eof
+    assert plain.into_str()? == "hello-vmess-gcm"
+
+    let (_, sess_c) = vmess_build_aead_request(uuid, target, .ChaCha20Poly1305, 1700000000u64, 0x11112222u32, [0x02u8; 8], [0x55u8; 16], [0x66u8; 16], 0x77u8, [])?
+    let wire_c = std.bytes.Bytes.with_capacity(128)
+    sess_c.seal_chunk(std.bytes.of_str("hello-vmess-chacha").view_of(), mut wire_c)?
+    let srv_c = VmessSession.new_with_keys(.ChaCha20Poly1305, sess_c.req_key, sess_c.req_iv, sess_c.req_key, sess_c.req_iv, 0x77u8, true)?
+    let plain_c = std.bytes.Bytes.with_capacity(64)
+    let eof_c = srv_c.open_chunks(mut wire_c, mut plain_c)?
+    assert !eof_c
+    assert plain_c.into_str()? == "hello-vmess-chacha"
+
+    let bad_wire = std.bytes.Bytes.with_capacity(64)
+    sess_g.tx_count = 0u16
+    sess_g.seal_chunk(std.bytes.of_str("tamper-me").view_of(), mut bad_wire)?
+    let bv = bad_wire.slice_mut(bad_wire.len() - 1u64, bad_wire.len())
+    bv[0] = bv[0] ^ 0xffu8
+    let srv_bad = VmessSession.new_with_keys(.Aes128Gcm, sess_g.req_key, sess_g.req_iv, sess_g.req_key, sess_g.req_iv, 0x5au8, true)?
+    let out_bad = std.bytes.Bytes.with_capacity(32)
+    let rejected = try {
+        let _ = srv_bad.open_chunks(mut bad_wire, mut out_bad)?
+        false
+    } catch {
+        VmessError.BadAuth {} => true,
+        VmessError.BadUuid {} => false,
+        VmessError.Truncated {} => false,
+        VmessError.BadCipher {} => false,
+        VmessError.CryptoFailed {} => false,
+        VmessError.FrameTooLarge {} => false,
+    }
+    assert rejected
+}
+
+test "vision state machine handles uuid prefix fragmentation and direct mode" {
+    let uuid = parse_uuid("00010203-0405-0607-0809-0a0b0c0d0e0f")?
+    let tx = VisionState.new(uuid)
+    let wire = std.bytes.Bytes.with_capacity(128)
+    tx.encode_tx(std.bytes.of_str("first").view_of(), [0xaau8, 0xbbu8], mut wire)?
+    assert !tx.first_tx
+    tx.encode_tx(std.bytes.of_str("second").view_of(), [], mut wire)?
+    assert tx.tx_end_sent
+
+    let rx = VisionState.new(uuid)
+    let rx_buf = std.bytes.Bytes.with_capacity(128)
+    let out = std.bytes.Bytes.with_capacity(128)
+    let wv = wire.view_of()
+    rx_buf.push_bytes(wv[0..10])
+    rx.decode_rx(mut rx_buf, mut out)?
+    assert out.is_empty()
+    rx_buf.push_bytes(wv[10..wv.len])
+    rx.decode_rx(mut rx_buf, mut out)?
+    assert out.into_str()? == "firstsecond"
+
+    let rx2 = VisionState.new(uuid)
+    let dir_in = std.bytes.Bytes.with_capacity(64)
+    encode_vision_chunk(uuid, true, VISION_CMD_DIRECT, std.bytes.of_str("tls").view_of(), [], mut dir_in)?
+    dir_in.push_str("raw-tail")
+    let out2 = std.bytes.Bytes.with_capacity(64)
+    rx2.decode_rx(mut dir_in, mut out2)?
+    assert rx2.rx_direct
+    assert out2.into_str()? == "tlsraw-tail"
+}
+
+test "anytls open framing heartbeats synack and fin" {
+    let target = TargetAddr { host: .Domain { name: "any.test" }, port: 443u16 }
+    let wire = std.bytes.Bytes.with_capacity(256)
+    anytls_build_open("test-pass", 1u32, 8u16, target, std.bytes.of_str("hi").view_of(), mut wire)?
+    let wv = wire.view_of()
+    assert wv[0..32] == std.crypto.sha256(std.bytes.of_str("test-pass").view_of())
+    assert std.bytes.load_u16_be(wv, 32u64) == 8u16
+
+    let st = AnyTlsState.new(1u32)
+    let srv = std.bytes.Bytes.with_capacity(128)
+    encode_anytls_frame(ANYTLS_CMD_SERVER_SETTINGS, 0u32, std.bytes.of_str("v=2").view_of(), mut srv)?
+    encode_anytls_frame(ANYTLS_CMD_SYNACK, 1u32, [], mut srv)?
+    encode_anytls_frame(ANYTLS_CMD_WASTE, 0u32, [0x01u8, 0x02u8, 0x03u8], mut srv)?
+    encode_anytls_frame(ANYTLS_CMD_HEART_REQ, 0u32, [], mut srv)?
+    encode_anytls_frame(ANYTLS_CMD_PSH, 1u32, std.bytes.of_str("echo-any").view_of(), mut srv)?
+    let plain = std.bytes.Bytes.with_capacity(64)
+    let reply = std.bytes.Bytes.with_capacity(32)
+    let alive = anytls_drain_frames(mut st, mut srv, mut plain, mut reply)?
+    assert alive && st.v2_server && st.syn_ack_seen
+    assert plain.into_str()? == "echo-any"
+    assert reply.len() == 7u64 && reply.byte(0u64) == ANYTLS_CMD_HEART_RESP
+
+    let fin_b = std.bytes.Bytes.with_capacity(16)
+    encode_anytls_frame(ANYTLS_CMD_FIN, 1u32, [], mut fin_b)?
+    let plain2 = std.bytes.Bytes.with_capacity(16)
+    let reply2 = std.bytes.Bytes.with_capacity(16)
+    let alive2 = anytls_drain_frames(mut st, mut fin_b, mut plain2, mut reply2)?
+    assert !alive2 && st.peer_closed
+}
+
+test "reality pubkey shortid parsing and auth key derivation" {
+    let raw_pk: [u8; 32] = std.crypto.x25519_public([0x77u8; 32])
+    let b64 = std.enc.base64_str(raw_pk, std.enc.Base64.UrlNoPad)
+    let parsed_pk = parse_reality_pubkey(b64)?
+    assert parsed_pk == raw_pk
+    let sid = parse_reality_short_id("0102aabb")?
+    assert sid == [0x01u8, 0x02u8, 0xaau8, 0xbbu8, 0u8, 0u8, 0u8, 0u8]
+    let ak = reality_derive_auth_key([0x12u8; 32], parsed_pk, [0x34u8; 20])?
+    assert ak != [0u8; 32]
+    let sealed_sid = reality_seal_session_id(ak, [0x56u8; 12], [0x01u8; 64], 1u8, 8u8, 24u8, 1700000000u32, sid)?
+    assert sealed_sid != [0u8; 32]
+}
+
+test "quic rfc9001 appendix a1 initial keys match official vectors" {
+    let dcid: [u8; 8] = [0x83u8, 0x94u8, 0xc8u8, 0xf0u8, 0x3eu8, 0x51u8, 0x57u8, 0x08u8]
+    let (c_init, _) = quic_derive_initial_keys(dcid)
+    let expect_key: [u8; 16] = [
+        0x1fu8, 0x36u8, 0x96u8, 0x13u8, 0xddu8, 0x76u8, 0xd5u8, 0x46u8,
+        0x77u8, 0x30u8, 0xefu8, 0xcbu8, 0xe3u8, 0xb1u8, 0xa2u8, 0x2du8,
+    ]
+    let expect_iv: [u8; 12] = [
+        0xfau8, 0x04u8, 0x4bu8, 0x2fu8, 0x42u8, 0xa3u8, 0xfdu8, 0x3bu8,
+        0x46u8, 0xfbu8, 0x25u8, 0x5cu8,
+    ]
+    let expect_hp: [u8; 16] = [
+        0x9fu8, 0x50u8, 0x44u8, 0x9eu8, 0x04u8, 0xa0u8, 0xe8u8, 0x10u8,
+        0x28u8, 0x3au8, 0x1eu8, 0x99u8, 0x33u8, 0xadu8, 0xedu8, 0xd2u8,
+    ]
+    assert c_init.key[0..16] == expect_key
+    assert c_init.iv == expect_iv
+    assert c_init.hp[0..16] == expect_hp
+}
+
+test "hysteria2 salamander gecko obfs and qpack auth headers roundtrip" {
+    let b2 = blake2b_256(std.bytes.of_str("abc").view_of())
+    assert std.enc.hex_32(b2) == "bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319"
+    let salt8: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    let short_pkt: Vec<u8> = [0x41u8, 0x10u8, 0x20u8, 0x30u8, 0x40u8]
+    let wire = std.bytes.Bytes.with_capacity(32)
+    salamander_obfs("obfs-pw", salt8, short_pkt.view_of(), mut wire)
+    let dec = std.bytes.Bytes.with_capacity(32)
+    salamander_deobfs("obfs-pw", wire.view_of(), mut dec)?
+    assert dec.view_of() == short_pkt.view_of()
+
+    let long_pkt: Vec<u8> = Vec.with_capacity(1200)
+    long_pkt.push(0xc0u8)
+    for i in 1..1200 { long_pkt.push((i & 0xff).to_u8()) }
+    let rnd: [u8; 32] = [0x5au8; 32]
+    let frags = gecko_encode_packet("gecko-pw", 7u8, 512u16, 1200u16, long_pkt.view_of(), rnd)
+    assert frags.len() >= 2u64 && frags.len() <= 8u64
+    let gr = GeckoReassembler.new()
+    let rebuilt = std.bytes.Bytes.with_capacity(1300)
+    let done = false
+    for i in 0..frags.len() {
+        let rev_i = frags.len() - 1u64 - i
+        if gr.ingest("gecko-pw", frags[rev_i].view_of(), mut rebuilt)? {
+            done = true
+        }
+    }
+    assert done
+    assert rebuilt.view_of() == long_pkt.view_of()
+
+    let h3 = std.bytes.Bytes.with_capacity(128)
+    hy2_encode_h3_auth_headers("secret", 0u64, "pad", mut h3)?
+    assert h3.byte(0u64) == 0x01u8
+    let req = std.bytes.Bytes.with_capacity(64)
+    hy2_encode_tcp_request("app.hy2.test:443", [0xaa], mut req)?
+    assert req.len() > 16u64
+    let resp_ok: [u8; 3] = [0x00u8, 0x00u8, 0x00u8]
+    let decoded = hy2_decode_tcp_response(resp_ok)?
+    assert decoded is .Some((0u8, _, 3u64))
+}

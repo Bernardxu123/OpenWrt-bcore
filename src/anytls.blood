@@ -1,0 +1,198 @@
+namespace bcore
+
+pub const ANYTLS_CMD_WASTE: u8 = 0u8
+pub const ANYTLS_CMD_SYN: u8 = 1u8
+pub const ANYTLS_CMD_PSH: u8 = 2u8
+pub const ANYTLS_CMD_FIN: u8 = 3u8
+pub const ANYTLS_CMD_SETTINGS: u8 = 4u8
+pub const ANYTLS_CMD_ALERT: u8 = 5u8
+pub const ANYTLS_CMD_UPDATE_PADDING: u8 = 6u8
+pub const ANYTLS_CMD_SYNACK: u8 = 7u8
+pub const ANYTLS_CMD_HEART_REQ: u8 = 8u8
+pub const ANYTLS_CMD_HEART_RESP: u8 = 9u8
+pub const ANYTLS_CMD_SERVER_SETTINGS: u8 = 10u8
+
+@derive(Copy, Eq)
+pub enum AnyTlsError {
+    Truncated
+    TooLarge
+}
+
+pub struct AnyTlsFrame {
+    pub cmd: u8
+    pub stream_id: u32
+    pub data_off: u64
+    pub data_len: u64
+    pub consumed: u64
+}
+
+pub fn encode_anytls_auth(password: str, padding_len: u16, mut out: std.bytes.Bytes) {
+    let pb: [u8] = password
+    let digest = std.crypto.sha256(pb)
+    out.push_bytes(digest)
+    out.push_u16_be(padding_len)
+    for _ in 0..padding_len.to_u64() {
+        out.push_byte(0u8)
+    }
+}
+
+pub fn encode_anytls_frame(cmd: u8, stream_id: u32, payload: [u8], mut out: std.bytes.Bytes) fails { AnyTlsError } {
+    if payload.len > 65535u64 {
+        fail .TooLarge
+    }
+    out.push_byte(cmd)
+    out.push_u32_be(stream_id)
+    out.push_u16_be(payload.len.to_u16())
+    if payload.len > 0u64 {
+        out.push_bytes(payload)
+    }
+}
+
+pub fn decode_anytls_frame(buf: [u8]) -> AnyTlsFrame fails { AnyTlsError } {
+    if buf.len < 7u64 {
+        fail .Truncated
+    }
+    let cmd = buf[0]
+    let sid = std.bytes.load_u32_be(buf, 1)
+    let dlen = std.bytes.load_u16_be(buf, 5).to_u64()
+    if buf.len < 7u64 + dlen {
+        fail .Truncated
+    }
+    AnyTlsFrame { cmd: cmd, stream_id: sid, data_off: 7u64, data_len: dlen, consumed: 7u64 + dlen }
+}
+
+pub fn encode_anytls_socks_dest(target: TargetAddr, mut out: std.bytes.Bytes) {
+    match target.host {
+        .V4 { addr } => {
+            out.push_byte(0x01u8)
+            out.push_bytes(addr.octets())
+        },
+        .Domain { name } => {
+            let nb: [u8] = name
+            out.push_byte(0x03u8)
+            out.push_byte(nb.len.to_u8())
+            out.push_bytes(nb)
+        },
+        .V6 { addr } => {
+            out.push_byte(0x04u8)
+            out.push_bytes(addr.octets())
+        },
+    }
+    out.push_u16_be(target.port)
+}
+
+pub struct AnyTlsState {
+    pub stream_id: u32
+    pub v2_server: bool
+    pub syn_ack_seen: bool
+    pub peer_closed: bool
+    pub failed_msg: str
+}
+
+pub fn AnyTlsState.new(stream_id: u32) -> AnyTlsState {
+    AnyTlsState {
+        stream_id: stream_id,
+        v2_server: false,
+        syn_ack_seen: false,
+        peer_closed: false,
+        failed_msg: "",
+    }
+}
+
+pub fn anytls_build_open(password: str, stream_id: u32, padding_len: u16, target: TargetAddr, initial: [u8], mut out: std.bytes.Bytes) fails { AnyTlsError } {
+    encode_anytls_auth(password, padding_len, mut out)
+    let settings = "v=2\nclient=bcore/0.1.0\npadding-md5="
+    let sb = std.bytes.of_str(settings)
+    encode_anytls_frame(ANYTLS_CMD_SETTINGS, 0u32, sb.view_of(), mut out)?
+    encode_anytls_frame(ANYTLS_CMD_SYN, stream_id, [], mut out)?
+    let dest = std.bytes.Bytes.with_capacity(64 + initial.len)
+    encode_anytls_socks_dest(target, mut dest)
+    if initial.len > 0u64 {
+        dest.push_bytes(initial)
+    }
+    let dv = dest.view_of()
+    loop (off: u64 = 0u64) {
+        if off >= dv.len { break }
+        let rem = dv.len - off
+        let n = if rem > 65535u64 { 65535u64 } else { rem }
+        encode_anytls_frame(ANYTLS_CMD_PSH, stream_id, dv[off..off + n], mut out)?
+        continue(off + n)
+    }
+}
+
+pub fn anytls_encode_psh(stream_id: u32, payload: [u8], mut out: std.bytes.Bytes) fails { AnyTlsError } {
+    loop (off: u64 = 0u64) {
+        if off >= payload.len { break }
+        let rem = payload.len - off
+        let n = if rem > 65535u64 { 65535u64 } else { rem }
+        encode_anytls_frame(ANYTLS_CMD_PSH, stream_id, payload[off..off + n], mut out)?
+        continue(off + n)
+    }
+}
+
+pub fn anytls_drain_frames(mut st: AnyTlsState, mut rx: std.bytes.Bytes, mut out_plain: std.bytes.Bytes, mut tx_reply: std.bytes.Bytes) -> bool fails { AnyTlsError } {
+    loop {
+        let rv = rx.view_of()
+        let f_opt: Option<AnyTlsFrame> = try {
+            .Some(decode_anytls_frame(rv)?)
+        } catch {
+            AnyTlsError.Truncated {} => .None,
+            AnyTlsError.TooLarge {} => fail .TooLarge,
+        }
+        let .Some(f) = f_opt else { break true }
+        let data = rv[f.data_off..f.data_off + f.data_len]
+        if f.cmd == ANYTLS_CMD_WASTE || f.cmd == ANYTLS_CMD_SETTINGS || f.cmd == ANYTLS_CMD_UPDATE_PADDING || f.cmd == ANYTLS_CMD_HEART_RESP {
+            rx.consume(f.consumed)
+            continue
+        }
+        if f.cmd == ANYTLS_CMD_SERVER_SETTINGS {
+            st.v2_server = true
+            rx.consume(f.consumed)
+            continue
+        }
+        if f.cmd == ANYTLS_CMD_HEART_REQ {
+            encode_anytls_frame(ANYTLS_CMD_HEART_RESP, 0u32, [], mut tx_reply)?
+            rx.consume(f.consumed)
+            continue
+        }
+        if f.cmd == ANYTLS_CMD_SYNACK {
+            if f.stream_id == st.stream_id {
+                if f.data_len > 0u64 {
+                    let msg = try { std.text.from_utf8_slice(data)? } catch { std.Malformed { at: _ } => "synack error" }
+                    st.failed_msg = move msg
+                    st.peer_closed = true
+                    rx.consume(f.consumed)
+                    break false
+                }
+                st.syn_ack_seen = true
+            }
+            rx.consume(f.consumed)
+            continue
+        }
+        if f.cmd == ANYTLS_CMD_ALERT {
+            let msg = try { std.text.from_utf8_slice(data)? } catch { std.Malformed { at: _ } => "alert" }
+            st.failed_msg = move msg
+            st.peer_closed = true
+            rx.consume(f.consumed)
+            break false
+        }
+        if f.cmd == ANYTLS_CMD_PSH {
+            if f.stream_id == st.stream_id && f.data_len > 0u64 {
+                out_plain.push_bytes(data)
+            }
+            rx.consume(f.consumed)
+            continue
+        }
+        if f.cmd == ANYTLS_CMD_FIN {
+            if f.stream_id == st.stream_id {
+                st.peer_closed = true
+                rx.consume(f.consumed)
+                break false
+            }
+            rx.consume(f.consumed)
+            continue
+        }
+        rx.consume(f.consumed)
+        continue
+    }
+}
