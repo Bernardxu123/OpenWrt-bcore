@@ -30,7 +30,8 @@ pub fn QuicAckTracker.new() -> QuicAckTracker {
 pub fn QuicAckTracker.record(mut t: QuicAckTracker, pn: u64) {
     let nlo = pn
     let nhi = pn
-    let merged: Vec<QuicAckRange> = []
+    let merged: [QuicAckRange; 65] = [QuicAckRange { lo: 0u64, hi: 0u64 }; 65]
+    let mlen: u64 = 0u64
     let inserted = false
     for i in 0..t.ranges.len() {
         let r = t.ranges[i]
@@ -42,18 +43,22 @@ pub fn QuicAckTracker.record(mut t: QuicAckTracker, pn: u64) {
             continue
         }
         if !inserted && nhi > r.hi {
-            merged.push(QuicAckRange { lo: nlo, hi: nhi })
+            merged[mlen] = QuicAckRange { lo: nlo, hi: nhi }
+            mlen += 1u64
             inserted = true
         }
-        merged.push(r)
+        merged[mlen] = r
+        mlen += 1u64
     }
     if !inserted {
-        merged.push(QuicAckRange { lo: nlo, hi: nhi })
+        merged[mlen] = QuicAckRange { lo: nlo, hi: nhi }
+        mlen += 1u64
     }
-    while merged.len() > QUIC_MAX_ACK_RANGES {
-        let _ = merged.pop() catch { std.NotFound {} => break }
+    let keep = if mlen > QUIC_MAX_ACK_RANGES { QUIC_MAX_ACK_RANGES } else { mlen }
+    t.ranges.clear()
+    for i in 0..keep {
+        t.ranges.push(merged[i])
     }
-    t.ranges = move merged
 }
 
 @derive(Copy, Eq)
@@ -328,6 +333,9 @@ pub struct QuicStreamReasm {
     pub min_ooo_off: u64
     pub ready: std.bytes.Bytes
     pub ooo: Vec<QuicOooSeg>
+    pub max_ready: u64
+    pub max_ooo_bytes: u64
+    pub ooo_bytes: u64
 }
 
 pub fn QuicStreamReasm.new(cap: u64) -> QuicStreamReasm {
@@ -336,6 +344,9 @@ pub fn QuicStreamReasm.new(cap: u64) -> QuicStreamReasm {
         min_ooo_off: std.u64.MAX,
         ready: std.bytes.Bytes.with_capacity(cap),
         ooo: [],
+        max_ready: if cap <= 4096u64 { 65_536u64 } else { 262_144u64 },
+        max_ooo_bytes: 2_097_152u64,
+        ooo_bytes: 0u64,
     }
 }
 
@@ -348,10 +359,11 @@ pub fn QuicStreamReasm.push(mut r: QuicStreamReasm, off: u64, seg: [u8]) -> (u64
         return (0u64, true)
     }
     if off > r.next_off {
-        if r.ooo.len() >= QUIC_MAX_OOO_SEGS {
+        if r.ooo.len() >= QUIC_MAX_OOO_SEGS || r.ooo_bytes + seg.len > r.max_ooo_bytes {
             return (0u64, false)
         }
         r.ooo.push(QuicOooSeg { off: off, data: seg.to_vec() })
+        r.ooo_bytes += seg.len
         if off < r.min_ooo_off {
             r.min_ooo_off = off
         }
@@ -359,6 +371,9 @@ pub fn QuicStreamReasm.push(mut r: QuicStreamReasm, off: u64, seg: [u8]) -> (u64
     }
     let skip = r.next_off - off
     let n = seg.len - skip
+    if r.ready.len() + n > r.max_ready {
+        return (0u64, false)
+    }
     r.ready.push_bytes(seg[skip..seg.len])
     r.next_off += n
     let added = n
@@ -371,12 +386,14 @@ pub fn QuicStreamReasm.push(mut r: QuicStreamReasm, off: u64, seg: [u8]) -> (u64
             if old.is_empty() { break }
             let last_off = old[old.len() - 1u64].off
             if last_off > r.next_off { break }
-            let seg = old.pop() catch { std.NotFound {} => break }
-            let s_end = seg.off + seg.data.len()
+            let oseg = old.pop() catch { std.NotFound {} => break }
+            let seg_len = oseg.data.len()
+            if r.ooo_bytes >= seg_len { r.ooo_bytes -= seg_len } else { r.ooo_bytes = 0u64 }
+            let s_end = oseg.off + seg_len
             if s_end > r.next_off {
-                let sskip = r.next_off - seg.off
-                let sn = seg.data.len() - sskip
-                r.ready.push_bytes(seg.data.view_of()[sskip..seg.data.len()])
+                let sskip = r.next_off - oseg.off
+                let sn = seg_len - sskip
+                r.ready.push_bytes(oseg.data.view_of()[sskip..seg_len])
                 r.next_off += sn
                 added += sn
             }
@@ -491,6 +508,7 @@ priv fn unprotect_and_open_long(pkt: [u8], off: u64, keys: QuicKeys, is_initial:
     let sp = off + 6u64 + dlen
     if sp + 1u64 > pkt.len { return .None }
     let slen = pkt[sp].to_u64()
+    if sp + 1u64 + slen > pkt.len { return .None }
     let scid = pkt[sp + 1u64..sp + 1u64 + slen].to_vec()
     let cur = sp + 1u64 + slen
     if is_initial {
@@ -539,25 +557,28 @@ priv fn unprotect_and_open_short_ku(mut q: QuicClient, pkt: [u8], mut out_plain:
     let pn_len = ((first & 0x03u8) + 1u8).to_u64()
     if pn_off + pn_len + 16u64 > pkt.len { return (.None, first) }
     let trunc_pn: u64 = 0u64
-    let hdr = std.bytes.Bytes.with_capacity(pn_off + pn_len)
-    hdr.push_byte(first)
-    hdr.push_bytes(pkt[1u64..pn_off])
+    let hdr: [u8; 32] = [0u8; 32]
+    let hlen = pn_off + pn_len
+    hdr[0] = first
+    for i in 1..pn_off {
+        hdr[i] = pkt[i]
+    }
     for i in 0..pn_len {
         let b = pkt[pn_off + i] ^ mask[1u64 + i]
-        hdr.push_byte(b)
+        hdr[pn_off + i] = b
         trunc_pn = (trunc_pn << 8) | b.to_u64()
     }
     let pn_val = if q.largest_rx_ap == 0u64 { trunc_pn } else { quic_decode_pn(q.largest_rx_ap, trunc_pn, pn_len * 8u64) }
     let ct = pkt[pn_off + pn_len..pkt.len]
     let kp_bit = (first >> 2) & 0x01u8
     if kp_bit == q.s_ap_phase {
-        if quic_aead_open(q.s_ap, pn_val, hdr.view_of(), ct, mut out_plain) {
+        if quic_aead_open(q.s_ap, pn_val, hdr[0..hlen], ct, mut out_plain) {
             return (.Some(QuicUnprotectResult { pn: pn_val, first: first }), first)
         }
         return (.None, first)
     }
     if q.s_ap_prev.valid && pn_val < q.s_ap_phase_first_pn {
-        if quic_aead_open(q.s_ap_prev, pn_val, hdr.view_of(), ct, mut out_plain) {
+        if quic_aead_open(q.s_ap_prev, pn_val, hdr[0..hlen], ct, mut out_plain) {
             return (.Some(QuicUnprotectResult { pn: pn_val, first: first }), first)
         }
     }
@@ -565,7 +586,7 @@ priv fn unprotect_and_open_short_ku(mut q: QuicClient, pkt: [u8], mut out_plain:
         return (.None, first)
     }
     let (next_s_sec, next_s_keys) = quic_key_update_next(q.ap_suite, q.s_ap_secret, q.ap_secret_len, q.s_ap.hp, q.s_ap.hp_len)
-    if !quic_aead_open(next_s_keys, pn_val, hdr.view_of(), ct, mut out_plain) {
+    if !quic_aead_open(next_s_keys, pn_val, hdr[0..hlen], ct, mut out_plain) {
         next_s_keys.wipe()
         return (.None, first)
     }
@@ -715,6 +736,9 @@ pub struct QuicClient {
     pub pkt_dropped_frame: bool
     pub rx_ooo_drop: u32
     pub remind_tx: u32
+    pub rem_last_off: u64
+    pub rem_count: u8
+    pub rem_next_ns: u64
     pub dp_min_off: u64
     pub dp_max_off: u64
     pub rx_s4_cnt: u32
@@ -782,8 +806,8 @@ priv fn quic_wrap_dgram(mut q: QuicClient, raw_pkt: [u8], rand_bytes: [u8], mut 
         let mid = q.gecko_msg_id
         q.gecko_msg_id = q.gecko_msg_id.wrapping_add(1u8)
         let parts = gecko_encode_packet(q.obfs_password, mid, q.obfs_min, q.obfs_max, raw_pkt, rand_bytes)
-        for i in 0..parts.len() {
-            out_dgrams.push(parts[i].clone())
+        for part in move parts {
+            out_dgrams.push(move part)
         }
     } else {
         out_dgrams.push(raw_pkt.to_vec())
@@ -800,9 +824,25 @@ priv fn record_unacked(mut q: QuicClient, level: u8, pn: u64, now_ns: u64, frame
 
 priv fn drop_acked_range(mut q: QuicClient, level: u8, largest: u64, first_range: u64) {
     let low = if largest >= first_range { largest - first_range } else { 0u64 }
-    let keep: Vec<QuicSentPkt> = []
+    let any_hit = false
     for i in 0..q.unacked.len() {
         let p = q.unacked[i]
+        if p.level == level {
+            for j in 0..p.pns.len() {
+                let pv = p.pns[j]
+                if pv >= low && pv <= largest {
+                    any_hit = true
+                    break
+                }
+            }
+        }
+    }
+    if !any_hit {
+        return
+    }
+    let old = std.mem.replace(mut q.unacked, [])
+    let keep: Vec<QuicSentPkt> = []
+    for p in move old {
         let hit = false
         if p.level == level {
             for j in 0..p.pns.len() {
@@ -813,19 +853,29 @@ priv fn drop_acked_range(mut q: QuicClient, level: u8, largest: u64, first_range
                 }
             }
         }
-        if hit {
-            continue
+        if !hit {
+            keep.push(move p)
         }
-        keep.push(p.clone())
     }
     q.unacked = move keep
 }
 
 priv fn drop_level_unacked(mut q: QuicClient, level: u8) {
-    let keep: Vec<QuicSentPkt> = []
+    let any_hit = false
     for i in 0..q.unacked.len() {
-        if q.unacked[i].level != level {
-            keep.push(q.unacked[i].clone())
+        if q.unacked[i].level == level {
+            any_hit = true
+            break
+        }
+    }
+    if !any_hit {
+        return
+    }
+    let old = std.mem.replace(mut q.unacked, [])
+    let keep: Vec<QuicSentPkt> = []
+    for p in move old {
+        if p.level != level {
+            keep.push(move p)
         }
     }
     q.unacked = move keep
@@ -835,6 +885,47 @@ pub fn quic_poll_retransmit(mut q: QuicClient, now_ns: u64, rand_bytes: [u8]) ->
     let resend: Vec<Vec<u8>> = []
     if q.phase == .Closed {
         return resend
+    }
+    if q.phase == .Ready && q.c_ap.valid && !q.app_rx.ooo.is_empty() {
+        if q.app_rx.next_off != q.rem_last_off {
+            q.rem_last_off = q.app_rx.next_off
+            q.rem_count = 0u8
+            q.rem_next_ns = 0u64
+        }
+        if q.rem_count < 8u8 && (q.rem_next_ns == 0u64 || now_ns >= q.rem_next_ns) {
+            let fb = std.bytes.Bytes.with_capacity(128)
+            let ack_ok = true
+            if !q.rx_ack_ap.ranges.is_empty() {
+                ack_ok = try {
+                    push_ack_ranges_frame(q.rx_ack_ap, mut fb)?
+                    true
+                } catch {
+                    Hy2Error.Truncated {} => false,
+                    Hy2Error.BadVarInt {} => false,
+                    Hy2Error.PayloadTooLarge {} => false,
+                }
+            }
+            if ack_ok {
+                fb.push_byte(0x01u8)
+                let pkt = std.bytes.Bytes.with_capacity(1280)
+                let pn = q.pn_ap
+                let s_ok = try {
+                    seal_short_packet(q.dcid.view_of(), q.c_ap, pn, q.c_ap_phase, fb.view_of(), mut pkt)?
+                    true
+                } catch {
+                    Hy2Error.Truncated {} => false,
+                    Hy2Error.BadVarInt {} => false,
+                    Hy2Error.PayloadTooLarge {} => false,
+                }
+                if s_ok {
+                    q.pn_ap += 1u64
+                    q.remind_tx += 1u32
+                    q.rem_count += 1u8
+                    q.rem_next_ns = now_ns + 1_000_000_000u64
+                    quic_wrap_dgram(mut q, pkt.view_of(), rand_bytes, mut resend)
+                }
+            }
+        }
     }
     if q.unacked.is_empty() {
         if q.phase == .Handshaking && q.c_hs.valid && !q.c_ap.valid && q.hs_probes < 5u8 {
@@ -874,6 +965,18 @@ pub fn quic_poll_retransmit(mut q: QuicClient, now_ns: u64, rand_bytes: [u8]) ->
                 }
             }
         }
+        return resend
+    }
+    let any_due = false
+    for i in 0..q.unacked.len() {
+        let p = q.unacked[i]
+        let shift: u64 = if p.retries > 4u8 { 4u64 } else { p.retries.to_u64() }
+        let pto_ns = QUIC_BASE_PTO_NS << shift
+        if now_ns > p.sent_ns && now_ns - p.sent_ns >= pto_ns {
+            any_due = true
+        }
+    }
+    if !any_due {
         return resend
     }
     let updated: Vec<QuicSentPkt> = []
@@ -941,8 +1044,8 @@ pub fn quic_poll_retransmit(mut q: QuicClient, now_ns: u64, rand_bytes: [u8]) ->
                 q.pto_tx += 1u32
                 let one: Vec<Vec<u8>> = []
                 quic_wrap_dgram(mut q, pkt.view_of(), rand_bytes, mut one)
-                for j in 0..one.len() {
-                    resend.push(one[j].clone())
+                for d in move one {
+                    resend.push(move d)
                 }
             }
             updated.push(QuicSentPkt {
@@ -965,6 +1068,14 @@ pub fn quic_client_start(params: TlsClientParams, move roots: tls.TrustStore, se
 }
 
 pub fn quic_client_start_at(params: TlsClientParams, move roots: tls.TrustStore, seed: [u8; 32], now: std.time.Timestamp, now_ns: u64, peer_addr: std.sys.SocketAddr, auth_pw: str, obfs_mode: str, obfs_pw: str, obfs_min: u16, obfs_max: u16, target_addr_str: str) -> (QuicClient, Vec<Vec<u8>>) fails { Tls13Error } {
+    quic_client_start_at_impl(params, move roots, 0u64, seed, now, now_ns, peer_addr, auth_pw, obfs_mode, obfs_pw, obfs_min, obfs_max, target_addr_str)?
+}
+
+pub fn quic_client_start_at_shared(params: TlsClientParams, roots_handle: u64, seed: [u8; 32], now: std.time.Timestamp, now_ns: u64, peer_addr: std.sys.SocketAddr, auth_pw: str, obfs_mode: str, obfs_pw: str, obfs_min: u16, obfs_max: u16, target_addr_str: str) -> (QuicClient, Vec<Vec<u8>>) fails { Tls13Error } {
+    quic_client_start_at_impl(params, tls.TrustStore.new(), roots_handle, seed, now, now_ns, peer_addr, auth_pw, obfs_mode, obfs_pw, obfs_min, obfs_max, target_addr_str)?
+}
+
+priv fn quic_client_start_at_impl(params: TlsClientParams, move roots: tls.TrustStore, roots_handle: u64, seed: [u8; 32], now: std.time.Timestamp, now_ns: u64, peer_addr: std.sys.SocketAddr, auth_pw: str, obfs_mode: str, obfs_pw: str, obfs_min: u16, obfs_max: u16, target_addr_str: str) -> (QuicClient, Vec<Vec<u8>>) fails { Tls13Error } {
     let dcid: Vec<u8> = Vec.with_capacity(8)
     let scid: Vec<u8> = Vec.with_capacity(8)
     for i in 0..8 {
@@ -977,7 +1088,11 @@ pub fn quic_client_start_at(params: TlsClientParams, move roots: tls.TrustStore,
         Hy2Error.PayloadTooLarge {} => fail .Protocol { msg: "quic tp too large" },
     }
     let ch_hs = std.bytes.Bytes.with_capacity(512)
-    let tls_c = tls13_quic_start(params, move roots, seed, now, tp_ext.view_of(), mut ch_hs)?
+    let tls_c = if roots_handle != 0u64 {
+        tls13_quic_start_shared(params, roots_handle, seed, now, tp_ext.view_of(), mut ch_hs)?
+    } else {
+        tls13_quic_start(params, move roots, seed, now, tp_ext.view_of(), mut ch_hs)?
+    }
     let th = tls13_box_new(move tls_c)?
     let (c_init, s_init) = quic_derive_initial_keys(dcid.view_of())
     let payload = std.bytes.Bytes.with_capacity(ch_hs.len() + 16)
@@ -1066,6 +1181,9 @@ pub fn quic_client_start_at(params: TlsClientParams, move roots: tls.TrustStore,
         pkt_dropped_frame: false,
         rx_ooo_drop: 0u32,
         remind_tx: 0u32,
+        rem_last_off: 0u64,
+        rem_count: 0u8,
+        rem_next_ns: 0u64,
         dp_min_off: std.u64.MAX,
         dp_max_off: 0u64,
         rx_s4_cnt: 0u32,
@@ -1144,11 +1262,15 @@ priv fn process_quic_frames(mut q: QuicClient, level: u8, plain: [u8]) -> bool f
             if start + len > plain.len { break false }
             let seg = plain[start..start + len]
             if level == 0u8 {
-                let (_, ok) = q.crypto_init.push(off, seg)
-                if !ok { q.pkt_dropped_frame = true }
+                if !q.c_hs.valid {
+                    let (_, ok) = q.crypto_init.push(off, seg)
+                    if !ok { q.pkt_dropped_frame = true }
+                }
             } else if level == 1u8 {
-                let (_, ok) = q.crypto_hs.push(off, seg)
-                if !ok { q.pkt_dropped_frame = true }
+                if q.c_hs.valid && !q.c_ap.valid {
+                    let (_, ok) = q.crypto_hs.push(off, seg)
+                    if !ok { q.pkt_dropped_frame = true }
+                }
             }
             continue(start + len)
         }
@@ -1175,23 +1297,17 @@ priv fn process_quic_frames(mut q: QuicClient, level: u8, plain: [u8]) -> bool f
             if cur + dlen > plain.len { break false }
             let data = plain[cur..cur + dlen]
             if sid == 0u64 {
-                let (added, ok) = q.auth_rx.push(off, data)
-                if ok {
-                    q.rx_data_consumed += added
-                } else {
-                    q.pkt_dropped_frame = true
+                if q.phase == .H3Auth {
+                    let (_, ok) = q.auth_rx.push(off, data)
+                    if !ok {
+                        q.pkt_dropped_frame = true
+                    }
                 }
             } else if sid == 4u64 {
                 q.rx_s4_cnt += 1u32
                 if has_fin { q.rx_s4_fin = true }
-                let (added, ok) = q.app_rx.push(off, data)
-                if ok {
-                    q.rx_s4_consumed += added
-                    q.rx_data_consumed += added
-                    if has_fin && q.phase == .Ready {
-                        q.phase = .Closed
-                    }
-                } else {
+                let (_, ok) = q.app_rx.push(off, data)
+                if !ok {
                     q.pkt_dropped_frame = true
                     if off < q.dp_min_off { q.dp_min_off = off }
                     if off + dlen > q.dp_max_off { q.dp_max_off = off + dlen }
@@ -1282,7 +1398,8 @@ priv fn process_quic_frames(mut q: QuicClient, level: u8, plain: [u8]) -> bool f
             continue(pos + 1u64 + l1 + l2)
         }
         q.rx_unk_ft = ftype
-        break true
+        q.pkt_dropped_frame = true
+        break false
     }
 }
 
@@ -1311,7 +1428,7 @@ pub fn quic_send_app_data_at(mut q: QuicClient, data: [u8], rand_bytes: [u8], no
         if now_ns > 0u64 {
             record_unacked(mut q, 2u8, pn, now_ns, frames.view_of())
         }
-        for i in 0..one.len() { out.push(one[i].clone()) }
+        for d in move one { out.push(move d) }
         continue(off + n)
     }
     out
@@ -1349,7 +1466,7 @@ priv fn maybe_step_init_hs(mut q: QuicClient) fails { Tls13Error } {
             q.crypto_init.ready.clear()
             match res {
                 .Err(e) => {
-                    tls_c.wipe()
+                    tls13_box_abort(q.tls_handle, move tls_c)
                     q.tls_handle = 0u64
                     fail e
                 },
@@ -1431,10 +1548,15 @@ priv fn quic_on_datagram_inner(mut q: QuicClient, rv: [u8], mut dec: std.bytes.B
                         q.dcid = move new_scid
                     }
                     got_init_pn = true
-                    let _ = process_quic_frames(mut q, 0u8, dec.view_of()) catch {
+                    let parsed = try {
+                        process_quic_frames(mut q, 0u8, dec.view_of())?
+                    } catch {
                         Hy2Error.Truncated {} => { q.rx_parse_err += 1u32; false },
                         Hy2Error.BadVarInt {} => { q.rx_parse_err += 1u32; false },
                         Hy2Error.PayloadTooLarge {} => { q.rx_parse_err += 1u32; false },
+                    }
+                    if !parsed {
+                        q.pkt_dropped_frame = true
                     }
                     maybe_step_init_hs(mut q)?
                     continue(next_off)
@@ -1447,10 +1569,15 @@ priv fn quic_on_datagram_inner(mut q: QuicClient, rv: [u8], mut dec: std.bytes.B
                     q.rx_hs_cnt += 1u32
                     q.rx_ack_hs.record(pn)
                     got_hs_pn = true
-                    let _ = process_quic_frames(mut q, 1u8, dec.view_of()) catch {
+                    let parsed = try {
+                        process_quic_frames(mut q, 1u8, dec.view_of())?
+                    } catch {
                         Hy2Error.Truncated {} => { q.rx_parse_err += 1u32; false },
                         Hy2Error.BadVarInt {} => { q.rx_parse_err += 1u32; false },
                         Hy2Error.PayloadTooLarge {} => { q.rx_parse_err += 1u32; false },
+                    }
+                    if !parsed {
+                        q.pkt_dropped_frame = true
                     }
                     continue(next_off)
                 }
@@ -1467,12 +1594,16 @@ priv fn quic_on_datagram_inner(mut q: QuicClient, rv: [u8], mut dec: std.bytes.B
             if open_res is .Some(ur) {
                 let pn = ur.pn
                 if pn > q.largest_rx_ap { q.largest_rx_ap = pn }
-                drop_level_unacked(mut q, 1u8)
                 q.pkt_dropped_frame = false
-                let _ = process_quic_frames(mut q, 2u8, dec.view_of()) catch {
+                let parsed = try {
+                    process_quic_frames(mut q, 2u8, dec.view_of())?
+                } catch {
                     Hy2Error.Truncated {} => { q.rx_parse_err += 1u32; false },
                     Hy2Error.BadVarInt {} => { q.rx_parse_err += 1u32; false },
                     Hy2Error.PayloadTooLarge {} => { q.rx_parse_err += 1u32; false },
+                }
+                if !parsed {
+                    q.pkt_dropped_frame = true
                 }
                 if !q.pkt_dropped_frame {
                     q.rx_ack_ap.record(pn)
@@ -1499,8 +1630,9 @@ priv fn quic_on_datagram_inner(mut q: QuicClient, rv: [u8], mut dec: std.bytes.B
 
     maybe_step_init_hs(mut q)?
 
-    let client_fin = std.bytes.Bytes.with_capacity(128)
-    if !q.crypto_hs.ready.is_empty() && q.c_hs.valid && !q.c_ap.valid {
+    let need_hs_fin = !q.crypto_hs.ready.is_empty() && q.c_hs.valid && !q.c_ap.valid
+    let client_fin = if need_hs_fin { std.bytes.Bytes.with_capacity(128) } else { std.bytes.Bytes.new() }
+    if need_hs_fin {
         if tls13_box_take(q.tls_handle) is .Some(tls_c) {
             let res: Result<TlsStep, Tls13Error> = try {
                 .Ok(tls13_quic_step(mut tls_c, 1u8, q.crypto_hs.ready.view_of(), mut client_fin)?)
@@ -1510,7 +1642,7 @@ priv fn quic_on_datagram_inner(mut q: QuicClient, rv: [u8], mut dec: std.bytes.B
             q.crypto_hs.ready.clear()
             match res {
                 .Err(e) => {
-                    tls_c.wipe()
+                    tls13_box_abort(q.tls_handle, move tls_c)
                     q.tls_handle = 0u64
                     fail e
                 },
@@ -1533,8 +1665,11 @@ priv fn quic_on_datagram_inner(mut q: QuicClient, rv: [u8], mut dec: std.bytes.B
                         q.s_ap_phase_first_pn = 0u64
                         drop_level_unacked(mut q, 1u8)
                         q.phase = .H3Auth
+                        tls13_box_abort(q.tls_handle, move tls_c)
+                        q.tls_handle = 0u64
+                    } else {
+                        tls13_box_put(q.tls_handle, move tls_c)
                     }
-                    tls13_box_put(q.tls_handle, move tls_c)
                 },
             }
         }
@@ -1568,7 +1703,7 @@ priv fn quic_on_datagram_inner(mut q: QuicClient, rv: [u8], mut dec: std.bytes.B
         if !client_fin.is_empty() && now_ns > 0u64 {
             record_unacked(mut q, 1u8, pn, now_ns, fin_fb.view_of())
         }
-        for i in 0..one.len() { out_dgrams.push(one[i].clone()) }
+        for d in move one { out_dgrams.push(move d) }
     }
 
     if q.phase == .H3Auth && !q.ctrl_sent && q.c_ap.valid {
@@ -1596,7 +1731,7 @@ priv fn quic_on_datagram_inner(mut q: QuicClient, rv: [u8], mut dec: std.bytes.B
         if now_ns > 0u64 {
             record_unacked(mut q, 2u8, pn, now_ns, fb.view_of())
         }
-        for i in 0..one.len() { out_dgrams.push(one[i].clone()) }
+        for d in move one { out_dgrams.push(move d) }
     }
 
     if q.phase == .H3Auth && !q.auth_rx.ready.is_empty() {
@@ -1611,6 +1746,10 @@ priv fn quic_on_datagram_inner(mut q: QuicClient, rv: [u8], mut dec: std.bytes.B
                 q.phase = .Closed
                 fail .Protocol { msg: "hy2 auth rejected: $code (hdr=$hx)" }
             }
+            let auth_len = q.auth_rx.ready.len()
+            q.auth_rx.ready = std.bytes.Bytes.new()
+            q.auth_rx.ooo.clear()
+            q.rx_data_consumed += auth_len
             if q.target_addr_str.is_empty() {
                 q.phase = .Ready
             } else {
@@ -1632,7 +1771,7 @@ priv fn quic_on_datagram_inner(mut q: QuicClient, rv: [u8], mut dec: std.bytes.B
                 if now_ns > 0u64 {
                     record_unacked(mut q, 2u8, pn, now_ns, fb.view_of())
                 }
-                for i in 0..one.len() { out_dgrams.push(one[i].clone()) }
+                for d in move one { out_dgrams.push(move d) }
                 q.phase = .TcpOpening
             }
         }
@@ -1650,13 +1789,18 @@ priv fn quic_on_datagram_inner(mut q: QuicClient, rv: [u8], mut dec: std.bytes.B
                 fail .Protocol { msg: "hy2 tcp refused: $msg" }
             }
             q.app_rx.ready.consume(consumed)
+            q.rx_s4_consumed += consumed
+            q.rx_data_consumed += consumed
             q.phase = .Ready
         }
     }
 
     if q.phase == .Ready && !q.app_rx.ready.is_empty() {
+        let n_ready = q.app_rx.ready.len()
         out_app.push_bytes(q.app_rx.ready.view_of())
         q.app_rx.ready.clear()
+        q.rx_s4_consumed += n_ready
+        q.rx_data_consumed += n_ready
     }
 
     let need_path_resp = !q.pending_path_resp.is_empty()
@@ -1699,7 +1843,7 @@ priv fn quic_on_datagram_inner(mut q: QuicClient, rv: [u8], mut dec: std.bytes.B
         if !flow_fb.is_empty() && now_ns > 0u64 {
             record_unacked(mut q, 2u8, pn, now_ns, flow_fb.view_of())
         }
-        for i in 0..one.len() { out_dgrams.push(one[i].clone()) }
+        for d in move one { out_dgrams.push(move d) }
     }
 
     out_dgrams

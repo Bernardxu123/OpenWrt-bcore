@@ -285,3 +285,34 @@ pub fn socks5_parse_connect(buf: [u8]) -> Socks5Parse {
         .Reply { bytes: [0x05u8, 0x08u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8], target: .None, consumed: 0u64, failed: true }
     }
 }
+
+pub fn rewrite_plain_request(buf: [u8], consumed: u64, method: str, path: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(buf.len + 32u64)
+    out.push_str(method)
+    out.push_byte(' ')
+    out.push_str(path)
+    out.push_str(" HTTP/1.1\r\n")
+    let hdr_end = if consumed >= 4u64 && consumed <= buf.len { consumed - 4u64 } else { 0u64 }
+    let first_eol = std.bytes.find(buf, 0u64, hdr_end, "\r\n")
+    let pos = if first_eol < hdr_end { first_eol + 2u64 } else { hdr_end }
+    while pos < hdr_end {
+        let eol = std.bytes.find(buf, pos, hdr_end, "\r\n")
+        if eol <= pos { break }
+        let row = buf[pos..eol]
+        let colon = std.bytes.find_byte(row, 0u64, row.len, ':')
+        let skip = if colon < row.len {
+            let name = trim_ascii_slice(row[0..colon])
+            ascii_eq_icase(name, "proxy-authorization") || ascii_eq_icase(name, "proxy-connection") || ascii_eq_icase(name, "connection")
+        } else { false }
+        if !skip {
+            out.push_bytes(row)
+            out.push_str("\r\n")
+        }
+        pos = eol + 2u64
+    }
+    out.push_str("Connection: close\r\n\r\n")
+    if consumed < buf.len {
+        out.push_bytes(buf[consumed..buf.len])
+    }
+    out.into_vec()
+}

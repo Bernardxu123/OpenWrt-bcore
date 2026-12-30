@@ -1,0 +1,38 @@
+namespace bcore
+
+test "rewrite_plain_request strips proxy headers and body preserved" {
+    let raw = std.bytes.of_str("POST http://example.test/a?b=1 HTTP/1.1\r\nHost: example.test\r\nProxy-Authorization: Basic Zm9vOmJhcg==\r\nProxy-Connection: keep-alive\r\nX-Test: ok\r\nContent-Length: 5\r\n\r\nhello")
+    let bs: [u8] = raw.view_of()
+    let hdr_end = std.bytes.find(bs, 0u64, bs.len, "\r\n\r\n")
+    let out = rewrite_plain_request(bs, hdr_end + 4u64, "POST", "/a?b=1")
+    let txt = std.text.from_utf8_slice(out.view_of())?
+    assert txt.starts_with("POST /a?b=1 HTTP/1.1\r\n")
+    assert !txt.contains("Proxy-Authorization")
+    assert !txt.contains("Proxy-Connection")
+    assert !txt.contains("keep-alive")
+    assert txt.contains("X-Test: ok\r\n")
+    assert txt.contains("Connection: close\r\n\r\n")
+    assert txt.ends_with("\r\n\r\nhello")
+}
+
+test "quic stream reasm caps ready buffer" {
+    let r = QuicStreamReasm.new(16u64)
+    let big: [u8] = [0x41u8; 70_000]
+    let (added, ok) = r.push(0u64, big)
+    assert added == 0u64
+    assert !ok
+    let small: [u8] = [0x42u8; 4]
+    let (added2, ok2) = r.push(0u64, small)
+    assert added2 == 4u64 && ok2
+}
+
+test "clear_fixed resets selected selection" {
+    let g = ProxyGroup.new("G", .Select)
+    g.members.push("A")
+    g.members.push("B")
+    let _ = g.select_manual("B")
+    assert g.selected == "B"
+    g.clear_fixed()
+    assert g.selected == ""
+    assert g.fixed is .None
+}

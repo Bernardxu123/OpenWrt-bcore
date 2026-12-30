@@ -74,6 +74,7 @@ pub struct Tls13Client {
     pub reality_auth_key: [u8; 32]
     pub reality_ed_pub: Option<[u8; 32]>
     pub roots: tls.TrustStore
+    pub roots_handle: u64
     pub now: std.time.Timestamp
     pub eph_priv: [u8; 32]
     pub s_hs_traffic: [u8; 48]
@@ -244,7 +245,20 @@ pub fn tls13_box_drop(h: u64) {
     }
 }
 
-priv fn tls13_start_internal(params: TlsClientParams, move roots: tls.TrustStore, seed: [u8; 32], now: std.time.Timestamp, extra_exts: [u8], raw_quic: bool, mut tx: std.bytes.Bytes) -> Tls13Client fails { Tls13Error } {
+/// Aborts a leased TLS client: restores it to its box and frees the slot, or
+/// wipes it directly when the handle was not takeable.
+pub fn tls13_box_abort(h: u64, move c: Tls13Client) {
+    if h == 0u64 {
+        c.wipe()
+        return
+    }
+    match std.hot.try_box_put<Tls13Client>(h, move c) {
+        .None => tls13_box_drop(h),
+        .Some(back) => back.wipe(),
+    }
+}
+
+priv fn tls13_start_internal(params: TlsClientParams, move roots: tls.TrustStore, roots_handle: u64, seed: [u8; 32], now: std.time.Timestamp, extra_exts: [u8], raw_quic: bool, mut tx: std.bytes.Bytes) -> Tls13Client fails { Tls13Error } {
     let sname = try {
         tls.ServerName.parse(params.sni)?
     } catch {
@@ -302,6 +316,7 @@ priv fn tls13_start_internal(params: TlsClientParams, move roots: tls.TrustStore
         reality_auth_key: auth_key,
         reality_ed_pub: .None,
         roots: move roots,
+        roots_handle: roots_handle,
         now: now,
         eph_priv: eph_priv,
         s_hs_traffic: [0u8; 48],
@@ -324,11 +339,19 @@ priv fn tls13_start_internal(params: TlsClientParams, move roots: tls.TrustStore
 }
 
 pub fn tls13_client_start(params: TlsClientParams, move roots: tls.TrustStore, seed: [u8; 32], now: std.time.Timestamp, mut tx: std.bytes.Bytes) -> Tls13Client fails { Tls13Error } {
-    tls13_start_internal(params, move roots, seed, now, [], false, mut tx)?
+    tls13_start_internal(params, move roots, 0u64, seed, now, [], false, mut tx)?
+}
+
+pub fn tls13_client_start_shared(params: TlsClientParams, roots_handle: u64, seed: [u8; 32], now: std.time.Timestamp, mut tx: std.bytes.Bytes) -> Tls13Client fails { Tls13Error } {
+    tls13_start_internal(params, tls.TrustStore.new(), roots_handle, seed, now, [], false, mut tx)?
 }
 
 pub fn tls13_quic_start(params: TlsClientParams, move roots: tls.TrustStore, seed: [u8; 32], now: std.time.Timestamp, quic_tp_ext: [u8], mut out_ch_hs: std.bytes.Bytes) -> Tls13Client fails { Tls13Error } {
-    tls13_start_internal(params, move roots, seed, now, quic_tp_ext, true, mut out_ch_hs)?
+    tls13_start_internal(params, move roots, 0u64, seed, now, quic_tp_ext, true, mut out_ch_hs)?
+}
+
+pub fn tls13_quic_start_shared(params: TlsClientParams, roots_handle: u64, seed: [u8; 32], now: std.time.Timestamp, quic_tp_ext: [u8], mut out_ch_hs: std.bytes.Bytes) -> Tls13Client fails { Tls13Error } {
+    tls13_start_internal(params, tls.TrustStore.new(), roots_handle, seed, now, quic_tp_ext, true, mut out_ch_hs)?
 }
 
 priv fn parse_server_hello(mut c: Tls13Client, body: [u8]) fails { Tls13Error } {
@@ -515,14 +538,35 @@ priv fn parse_certificate_msg(mut c: Tls13Client, body: [u8]) fails { Tls13Error
         c.leaf_der = move leaf_vec
         c.leaf_cert = .Some(move leaf)
     } else {
-        let verified = try {
-            tls.verify_server_chain(c.roots, dv, spans, c.server_name, c.now)?
-        } catch {
-            tls.CertRejected { fault, depth } => fail .BadCert { fault: fault, depth: depth },
+        let verified_res: Result<tls.Verified, Tls13Error> = if c.roots_handle != 0u64 {
+            let rh = c.roots_handle
+            let .Some(roots) = std.hot.try_box_take<tls.TrustStore>(rh) else {
+                fail .Protocol { msg: "root store busy" }
+            }
+            let r: Result<tls.Verified, Tls13Error> = try {
+                .Ok(tls.verify_server_chain(roots, dv, spans, c.server_name, c.now)?)
+            } catch {
+                tls.CertRejected { fault, depth } => .Err(.BadCert { fault: fault, depth: depth }),
+            }
+            let _ = std.hot.try_box_put<tls.TrustStore>(rh, move roots)
+            r
+        } else {
+            try {
+                .Ok(tls.verify_server_chain(c.roots, dv, spans, c.server_name, c.now)?)
+            } catch {
+                tls.CertRejected { fault, depth } => .Err(.BadCert { fault: fault, depth: depth }),
+            }
+        }
+        let verified = match verified_res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
         }
         c.leaf_der = move leaf_vec
         c.leaf_cert = .Some(move verified.leaf)
     }
+    // Trust anchors are only needed for this one chain verification.
+    c.roots = tls.TrustStore.new()
+    c.roots_handle = 0u64
 }
 
 priv fn parse_cert_verify(c: Tls13Client, body: [u8]) fails { Tls13Error } {
@@ -627,6 +671,9 @@ priv fn finish_handshake_ex(mut c: Tls13Client, body: [u8], full_msg: [u8], raw_
     zeroize_arr48(mut s_ap)
     c.ks.zeroize()
     c.transcript = std.bytes.Bytes.new()
+    c.leaf_der = []
+    c.leaf_cert = .None
+    c.roots = tls.TrustStore.new()
     c.phase = .Established
 }
 
@@ -751,12 +798,12 @@ pub fn Tls13Client.step(mut c: Tls13Client, mut rx: std.bytes.Bytes, mut tx: std
                 if kind != .ApplicationData {
                     fail .Protocol { msg: "expected encrypted handshake record" }
                 }
-                let dec = std.bytes.Bytes.with_capacity(len)
+                let mark = c.hs_buf.len()
                 let .Some(rx_h) = std.mem.replace(mut c.rx_conn, .None) else {
                     fail .Protocol { msg: "missing hs rx" }
                 }
                 let inner_kind = try {
-                    rx_h.open(rec, mut dec)?
+                    rx_h.open(rec, mut c.hs_buf)?
                 } catch {
                     tls.RuleBroken { rule: _ } => {
                         replace_half_conn(mut c.rx_conn, move Option.Some(move rx_h))
@@ -767,17 +814,20 @@ pub fn Tls13Client.step(mut c: Tls13Client, mut rx: std.bytes.Bytes, mut tx: std
                 rx.consume(total)
                 match inner_kind {
                     .Handshake => {
-                        c.hs_buf.push_bytes(dec.view_of())
                         if drain_hs_buf(mut c, mut tx)? {
                             break .Established
                         }
                         continue
                     },
                     .Alert => {
-                        let code = if dec.len() >= 2u64 { dec.byte(1) } else { 0u8 }
+                        let code = if c.hs_buf.len() >= mark + 2u64 { c.hs_buf.byte(mark + 1u64) } else { 0u8 }
+                        c.hs_buf.truncate(mark)
                         fail .Alert { code: code }
                     },
-                    _ => fail .Protocol { msg: "unexpected record kind during handshake" },
+                    _ => {
+                        c.hs_buf.truncate(mark)
+                        fail .Protocol { msg: "unexpected record kind during handshake" }
+                    },
                 }
             },
         }
@@ -840,23 +890,23 @@ priv fn open_records_inner(mut c: Tls13Client, mut rx: std.bytes.Bytes, mut plai
                 if kind != .ApplicationData {
                     fail .Protocol { msg: "unexpected record kind after handshake" }
                 }
-                let dec = std.bytes.Bytes.with_capacity(len)
+                let mark = plain.len()
                 let .Some(rx_h) = std.mem.replace(mut c.rx_conn, .None) else {
                     fail .Protocol { msg: "missing ap rx" }
                 }
                 let inner_kind = try {
-                    rx_h.open(rec, mut dec)?
+                    rx_h.open(rec, mut plain)?
                 } catch {
                     tls.RuleBroken { rule } => {
                         replace_half_conn(mut c.rx_conn, move Option.Some(move rx_h))
+                        plain.truncate(mark)
                         fail .Protocol { msg: "app record decrypt failed (${std.text.show(rule)} len=$len)" }
                     },
                 }
                 rx.consume(total)
                 match inner_kind {
                     .ApplicationData => {
-                        added += dec.len()
-                        plain.push_bytes(dec.view_of())
+                        added += plain.len() - mark
                         replace_half_conn(mut c.rx_conn, move Option.Some(move rx_h))
                         if single_record {
                             break .Data { n: added }
@@ -865,7 +915,8 @@ priv fn open_records_inner(mut c: Tls13Client, mut rx: std.bytes.Bytes, mut plai
                     },
                     .Alert => {
                         replace_half_conn(mut c.rx_conn, move Option.Some(move rx_h))
-                        let code = if dec.len() >= 2u64 { dec.byte(1) } else { 0u8 }
+                        let code = if plain.len() >= mark + 2u64 { plain.byte(mark + 1u64) } else { 0u8 }
+                        plain.truncate(mark)
                         if code == 0u8 {
                             c.peer_closed = true
                             break if added > 0u64 { .Data { n: added } } else { .PeerClosed }
@@ -873,9 +924,15 @@ priv fn open_records_inner(mut c: Tls13Client, mut rx: std.bytes.Bytes, mut plai
                         fail .Alert { code: code }
                     },
                     .Handshake => {
-                        let dv = dec.view_of()
-                        if dv.len >= 5u64 && dv[0] == 24u8 && dv[1] == 0u8 && dv[2] == 0u8 && dv[3] == 1u8 {
-                            let req_upd = dv[4]
+                        let inner_len = plain.len() - mark
+                        let is_ku = if inner_len >= 5u64 && plain.byte(mark) == 24u8 && plain.byte(mark + 1u64) == 0u8 && plain.byte(mark + 2u64) == 0u8 && plain.byte(mark + 3u64) == 1u8 {
+                            true
+                        } else {
+                            false
+                        }
+                        let req_upd = if is_ku { plain.byte(mark + 4u64) } else { 0u8 }
+                        plain.truncate(mark)
+                        if is_ku {
                             if req_upd > 1u8 {
                                 replace_half_conn(mut c.rx_conn, move Option.Some(move rx_h))
                                 fail .Protocol { msg: "invalid KeyUpdate request value" }
@@ -907,6 +964,7 @@ priv fn open_records_inner(mut c: Tls13Client, mut rx: std.bytes.Bytes, mut plai
                     },
                     _ => {
                         replace_half_conn(mut c.rx_conn, move Option.Some(move rx_h))
+                        plain.truncate(mark)
                         continue
                     },
                 }

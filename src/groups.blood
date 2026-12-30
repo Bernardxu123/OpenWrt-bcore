@@ -205,6 +205,7 @@ pub fn ProxyGroup.select_manual(mut g: ProxyGroup, candidate: str) -> bool {
 
 pub fn ProxyGroup.clear_fixed(mut g: ProxyGroup) {
     g.fixed = .None
+    g.selected = ""
 }
 
 pub fn ProxyGroup.pick(g: ProxyGroup, health: Map<str, NodeHealth>, now_ns: u64) -> Option<str> {

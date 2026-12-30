@@ -1,8 +1,10 @@
 namespace bcore
 
 pub const RELAY_BUF_CAP: u64 = 16320u64
+pub const READ_CHUNK_CAP: u64 = 33_000u64
 pub const OUTBOX_HIGH_WATER: u64 = 262_144u64
 pub const OUTBOX_LOW_WATER: u64 = 131_072u64
+pub const MAX_EARLY_INBOX: u64 = 131_072u64
 pub const MAX_ACTIVE_CONNS: u64 = 4096u64
 pub const DNS_TIMEOUT_NS: u64 = 5_000_000_000u64
 pub const DNS_RETRY_TIMEOUT_NS: u64 = 1_500_000_000u64
@@ -121,6 +123,7 @@ pub struct ConnSlot {
     pub peer_fd: i32
     pub inbox: std.bytes.Bytes
     pub outbox: std.bytes.Bytes
+    pub outbox_off: u64
     pub eof_in: bool
     pub read_paused: bool
     pub is_connect: bool
@@ -141,7 +144,8 @@ pub struct EventLoopState {
     pub dns_policy: DnsPolicy
     pub proxies: Map<str, ProxyNodeConfig>
     pub ca_file: str
-    pub default_roots: Option<tls.TrustStore>
+    pub root_box: u64
+    pub root_cache: Map<str, u64>
     pub routing_mark: i32
     pub rng: FastCsprng
     pub scratch_rx: std.bytes.Bytes
@@ -259,6 +263,54 @@ priv fn send_buf(fd: i32, tx: std.bytes.Bytes, from: u64) -> IoStep needs { std.
     r
 }
 
+priv fn pending_len(b: std.bytes.Bytes, off: u64) -> u64 {
+    let n = b.len()
+    if n > off { n - off } else { 0u64 }
+}
+
+priv fn flush_slot_outbox(mut poll: std.sys.Poller, fd: i32, mut slot: ConnSlot, want_read: bool) -> (bool, bool) needs { std.sys.Poll, std.sys.Net } {
+    if fd < -1 {
+        return (true, false)
+    }
+    let res = loop (at: u64 = slot.outbox_off) {
+        if at >= slot.outbox.len() {
+            break (at, true)
+        }
+        match send_buf(fd, slot.outbox, at) {
+            .Moved(n) => continue(at + n),
+            .Blocked => break (at, true),
+            _ => break (at, false),
+        }
+    }
+    let (sent_to, ok) = res
+    if !ok {
+        return (false, false)
+    }
+    slot.outbox_off = sent_to
+    if sent_to >= slot.outbox.len() {
+        slot.outbox.clear()
+        slot.outbox_off = 0u64
+    } else if sent_to >= 131_072u64 {
+        slot.outbox.consume(sent_to)
+        slot.outbox_off = 0u64
+    }
+    let pending = pending_len(slot.outbox, slot.outbox_off)
+    let watched = if pending == 0u64 && !want_read {
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        true
+    } else {
+        let interest = if pending > 0u64 && want_read {
+            std.sys.Interest.of(.Readable).with(.Writable)
+        } else if pending > 0u64 {
+            std.sys.Interest.of(.Writable)
+        } else {
+            std.sys.Interest.of(.Readable)
+        }
+        watch_fd(mut poll, fd, fd.to_u64() + 1u64, interest)
+    }
+    (watched, pending == 0u64)
+}
+
 priv fn flush_outbox(mut poll: std.sys.Poller, fd: i32, mut outbox: std.bytes.Bytes, want_read: bool) -> (bool, bool) needs { std.sys.Poll, std.sys.Net } {
     if fd < -1 {
         return (true, false)
@@ -280,14 +332,19 @@ priv fn flush_outbox(mut poll: std.sys.Poller, fd: i32, mut outbox: std.bytes.By
     if !ok {
         return (false, false)
     }
-    let interest = if outbox.len() > 0u64 && want_read {
-        std.sys.Interest.of(.Readable).with(.Writable)
-    } else if outbox.len() > 0u64 {
-        std.sys.Interest.of(.Writable)
+    let watched = if outbox.is_empty() && !want_read {
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        true
     } else {
-        std.sys.Interest.of(.Readable)
+        let interest = if outbox.len() > 0u64 && want_read {
+            std.sys.Interest.of(.Readable).with(.Writable)
+        } else if outbox.len() > 0u64 {
+            std.sys.Interest.of(.Writable)
+        } else {
+            std.sys.Interest.of(.Readable)
+        }
+        watch_fd(mut poll, fd, fd.to_u64() + 1u64, interest)
     }
-    let watched = watch_fd(mut poll, fd, fd.to_u64() + 1u64, interest)
     (watched, outbox.is_empty())
 }
 
@@ -382,6 +439,14 @@ priv fn is_data_conn_role(role: ConnRole) -> bool {
     role != .Api && role != .ApiWsTraffic && role != .ApiWsMemory && role != .ApiWsConnections && role != .ApiWsLogs && role != .ApiProbeWait && role != .DnsTcp && role != .DnsUpstreamUdp
 }
 
+priv fn is_user_data_role(role: ConnRole) -> bool {
+    match role {
+        .Api | .ApiWsTraffic | .ApiWsMemory | .ApiWsConnections | .ApiWsLogs | .ApiProbeWait | .DnsTcp | .DnsUpstreamUdp => false,
+        .MixedHandshake | .Socks5Auth | .Socks5Connect => false,
+        _ => true,
+    }
+}
+
 priv fn salvage_probe_slot(mut st: EventLoopState, slot: ConnSlot) {
     if !slot.is_probe || slot.bound_group.is_empty() {
         return
@@ -431,8 +496,9 @@ priv fn new_conn_slot(id: u64, role: ConnRole, peer_fd: i32, move users: Vec<Pro
         id: id,
         role: role,
         peer_fd: peer_fd,
-        inbox: std.bytes.Bytes.with_capacity(4096),
-        outbox: std.bytes.Bytes.with_capacity(4096),
+        inbox: std.bytes.Bytes.new(),
+        outbox: std.bytes.Bytes.new(),
+        outbox_off: 0u64,
         eof_in: false,
         read_paused: false,
         is_connect: false,
@@ -512,29 +578,8 @@ priv fn parse_api_http(buf: [u8]) -> Option<(str, str, str, str, str, str, bool,
     .Some((move method, move path, move auth, move origin, move body, move ws_key, is_ws, total))
 }
 
-priv fn read_linux_vmrss_bytes() -> u64 needs { std.sys.Fs } {
-    if !std.os.linux() {
-        return 0u64
-    }
-    let txt_opt: Option<str> = try {
-        .Some(std.sys.Fs.read_text("/proc/self/status")?)
-    } catch {
-        std.sys.IoError { kind: _, path: _ } => .None,
-        std.Malformed { at: _ } => .None,
-    }
-    let .Some(txt) = txt_opt else { return 0u64 }
-    let lines = txt.lines()
-    for i in 0..lines.len() {
-        let l = lines[i]
-        if l.starts_with("VmRSS:") {
-            let parts = l[6..l.len()].trim().split(" ")
-            if !parts.is_empty() {
-                let kb = try { std.num.parse_u64(parts[0].trim())? } catch { std.Malformed { at: _ } => 0u64, std.Overflow {} => 0u64 }
-                return kb * 1024u64
-            }
-        }
-    }
-    0u64
+priv fn read_linux_vmrss_bytes() -> u64 {
+    std.perf.rss_bytes() ?? 0u64
 }
 
 priv fn queue_bytes(mut slot: ConnSlot, data: [u8]) {
@@ -789,20 +834,36 @@ priv fn send_ws_frame_via_tls(mut st: EventLoopState, mut c: Tls13Client, opcode
     c.seal(st.scratch_tmp.view_of(), mut outbox)?
 }
 
-priv fn get_cached_roots(st: EventLoopState, ca_path: str) -> Option<tls.TrustStore> needs { std.sys.Fs, std.sys.TlsRoots, std.sys.Stdio } {
+priv fn get_cached_root_handle(mut st: EventLoopState, ca_path: str) -> Option<u64> needs { std.sys.Fs, std.sys.TlsRoots, std.sys.Stdio } {
     if ca_path == st.ca_file {
-        if st.default_roots is .Some(cached) {
-            return .Some(cached.clone())
+        if st.root_box != 0u64 {
+            return .Some(st.root_box)
         }
+    } else if st.root_cache.lookup(ca_path) is .Some(cached_h) {
+        return .Some(cached_h)
     }
-    try {
-        .Some(load_trust_store(ca_path)?)
+    let store = try {
+        load_trust_store(ca_path)?
     } catch {
         err => {
             std.sys.Stdio.eprintln("bcore: trust store error: ${tls13_error_msg(err)}")
-            .None
+            return .None
         },
     }
+    let h = match std.hot.try_box_new<tls.TrustStore>(store) {
+        .Ok(h) => h,
+        .Err(orig) => {
+            let _ = orig
+            std.sys.Stdio.eprintln("bcore: root store box alloc failed")
+            return .None
+        },
+    }
+    if ca_path == st.ca_file {
+        st.root_box = h
+    } else {
+        st.root_cache.insert(ca_path.clone(), h)
+    }
+    .Some(h)
 }
 
 priv fn build_node_tls_params(node: ProxyNodeConfig, ca_path: str, is_hy2: bool) -> Option<TlsClientParams> needs { std.sys.Clock, std.sys.Stdio } {
@@ -849,16 +910,21 @@ priv fn build_node_tls_params(node: ProxyNodeConfig, ca_path: str, is_hy2: bool)
 
 priv fn begin_tls_on_proxy(mut st: EventLoopState, mut poll: std.sys.Poller, up_fd: i32, mut uslot: ConnSlot, node: ProxyNodeConfig, now_ns: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let ca_path = if !node.ca_file.is_empty() { node.ca_file.clone() } else { st.ca_file.clone() }
-    let .Some(roots) = get_cached_roots(st, ca_path) else {
+    let .Some(params) = build_node_tls_params(node, ca_path, false) else {
+        return false
+    }
+    let roots_opt: Option<u64> = if params.skip_cert_verify || params.reality_enabled {
+        Option.Some(0u64)
+    } else {
+        get_cached_root_handle(mut st, ca_path)
+    }
+    let .Some(roots_handle) = roots_opt else {
         return false
     }
     let seed: [u8; 32] = [0u8; 32]
     rng_fill(mut st, mut seed)
-    let .Some(params) = build_node_tls_params(node, ca_path, false) else {
-        return false
-    }
     let tls_c_opt: Option<Tls13Client> = try {
-        Option.Some(tls13_client_start(params, move roots, seed, std.sys.Clock.wall(), mut uslot.outbox)?)
+        Option.Some(tls13_client_start_shared(params, roots_handle, seed, std.sys.Clock.wall(), mut uslot.outbox)?)
     } catch {
         err => {
             std.sys.Stdio.eprintln("bcore: tls start error: ${tls13_error_msg(err)}")
@@ -952,14 +1018,8 @@ priv fn make_proxy_meta(mut st: EventLoopState, proto: ProtoKind, node: ProxyNod
         anytls: move anytls,
         target: target.clone(),
         password: node.password.clone(),
-        ws_rx: match proto {
-            .VlessRealityVision | .Hysteria2 => std.bytes.Bytes.new(),
-            _ => std.bytes.Bytes.with_capacity(RELAY_BUF_CAP),
-        },
-        plain_rx: match proto {
-            .AnyTls | .Hysteria2 => std.bytes.Bytes.new(),
-            _ => std.bytes.Bytes.with_capacity(RELAY_BUF_CAP),
-        },
+        ws_rx: std.bytes.Bytes.new(),
+        plain_rx: std.bytes.Bytes.new(),
         start_ns: now_ns,
         max_failed: 2u32,
         client_is_socks: is_socks,
@@ -986,6 +1046,7 @@ priv fn start_tcp_proxy_conn(mut st: EventLoopState, mut poll: std.sys.Poller, c
     cslot.peer_fd = up_fd
     cslot.last_active_ns = now_ns
     let uslot = new_conn_slot(next_conn_id(mut st), .ProxyConnecting, client_fd, [], "", now_ns)
+    uslot.is_probe = cslot.is_probe
     uslot.proxy = .Some(move pm)
     if connected {
         let init_ok = if is_plain_ws {
@@ -1008,6 +1069,7 @@ priv fn start_tcp_proxy_conn(mut st: EventLoopState, mut poll: std.sys.Poller, c
             record_node_fail(mut st.api.health, node.name, 2u32, now_ns)
             drop_slot_tls(mut uslot)
             close_raw(up_fd)
+            cslot.peer_fd = -1
             fail_client_connect(mut st, mut poll, client_fd, move cslot, is_socks, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 0x05u8)
             return
         }
@@ -1017,6 +1079,7 @@ priv fn start_tcp_proxy_conn(mut st: EventLoopState, mut poll: std.sys.Poller, c
         if !watch_fd(mut poll, up_fd, up_fd.to_u64() + 1u64, std.sys.Interest.of(.Writable)) {
             record_node_fail(mut st.api.health, node.name, 2u32, now_ns)
             close_raw(up_fd)
+            cslot.peer_fd = -1
             fail_client_connect(mut st, mut poll, client_fd, move cslot, is_socks, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 0x05u8)
             return
         }
@@ -1178,12 +1241,17 @@ priv fn start_hysteria2(mut st: EventLoopState, mut poll: std.sys.Poller, client
         return
     }
     let ca_path = if !node.ca_file.is_empty() { node.ca_file.clone() } else { st.ca_file.clone() }
-    let .Some(roots) = get_cached_roots(st, ca_path) else {
+    let .Some(params) = build_node_tls_params(node, ca_path, true) else {
         record_node_fail(mut st.api.health, node.name, 2u32, now_ns)
         fail_client_connect(mut st, mut poll, client_fd, move cslot, is_socks, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 0x01u8)
         return
     }
-    let .Some(params) = build_node_tls_params(node, ca_path, true) else {
+    let roots_opt: Option<u64> = if params.skip_cert_verify {
+        Option.Some(0u64)
+    } else {
+        get_cached_root_handle(mut st, ca_path)
+    }
+    let .Some(roots_handle) = roots_opt else {
         record_node_fail(mut st.api.health, node.name, 2u32, now_ns)
         fail_client_connect(mut st, mut poll, client_fd, move cslot, is_socks, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 0x01u8)
         return
@@ -1192,7 +1260,7 @@ priv fn start_hysteria2(mut st: EventLoopState, mut poll: std.sys.Poller, client
     rng_fill(mut st, mut seed)
     let addr_str = target_host_port_str(target)
     let start_opt: Option<(QuicClient, Vec<Vec<u8>>)> = try {
-        .Some(quic_client_start_at(params, move roots, seed, std.sys.Clock.wall(), now_ns, saddr, node.password, node.obfs, node.obfs_password, node.obfs_min_size, node.obfs_max_size, addr_str)?)
+        .Some(quic_client_start_at_shared(params, roots_handle, seed, std.sys.Clock.wall(), now_ns, saddr, node.password, node.obfs, node.obfs_password, node.obfs_min_size, node.obfs_max_size, addr_str)?)
     } catch {
         err => {
             std.sys.Stdio.eprintln("bcore: hy2 quic start failed (${node.name}): ${tls13_error_msg(err)}")
@@ -1272,6 +1340,7 @@ priv fn start_hysteria2(mut st: EventLoopState, mut poll: std.sys.Poller, client
     cslot.peer_fd = raw_ufd
     cslot.last_active_ns = now_ns
     let uslot = new_conn_slot(next_conn_id(mut st), .ProxyQuicUdp, client_fd, [], "", now_ns)
+    uslot.is_probe = is_probe
     uslot.proxy = .Some(move pm)
     st.conns.insert(client_fd, move cslot)
     st.conns.insert(raw_ufd, move uslot)
@@ -1587,7 +1656,7 @@ priv fn drain_ws_frames_common(mut st: EventLoopState, mut poll: std.sys.Poller,
         pm.ws_rx.consume(frame.consumed)
         continue
     }
-    let (cok, _) = flush_outbox(mut poll, client_fd, mut cslot.outbox, !cslot.eof_in)
+    let (cok, _) = flush_slot_outbox(mut poll, client_fd, mut cslot, !cslot.eof_in)
     let (uok, _) = flush_outbox(mut poll, up_fd, mut uslot.outbox, !uslot.eof_in)
     st.conns.insert(client_fd, move cslot)
     alive && cok && uok
@@ -1629,8 +1698,7 @@ priv fn spawn_dns_upstream(mut st: EventLoopState, mut poll: std.sys.Poller, mov
     }
     if sent_opt is .Some((raw_ufd, next_i)) {
         pend.next_idx = next_i
-        let cfd = pend.client_fd
-        let pslot = new_conn_slot(next_conn_id(mut st), .DnsUpstreamUdp, cfd, [], "", now_ns)
+        let pslot = new_conn_slot(next_conn_id(mut st), .DnsUpstreamUdp, -1, [], "", now_ns)
         pslot.dns_pending = .Some(move pend)
         if watch_fd(mut poll, raw_ufd, raw_ufd.to_u64() + 1u64, std.sys.Interest.of(.Readable)) {
             st.conns.insert(raw_ufd, move pslot)
@@ -1786,14 +1854,19 @@ priv fn handle_tproxy_udp_event(mut st: EventLoopState, mut poll: std.sys.Poller
             let srv_target = TargetAddr { host: .Domain { name: node.server.clone() }, port: node.port }
             let .Some(saddr) = resolve_direct_addr(mut st, srv_target, now_ns) else { continue(n_dg + 1u32) }
             let ca_path = if !node.ca_file.is_empty() { node.ca_file.clone() } else { st.ca_file.clone() }
-            let .Some(roots) = get_cached_roots(st, ca_path) else { continue(n_dg + 1u32) }
             let .Some(params) = build_node_tls_params(node, ca_path, true) else { continue(n_dg + 1u32) }
+            let roots_opt: Option<u64> = if params.skip_cert_verify {
+                Option.Some(0u64)
+            } else {
+                get_cached_root_handle(mut st, ca_path)
+            }
+            let .Some(roots_handle) = roots_opt else { continue(n_dg + 1u32) }
             let rfd = open_tproxy_reply_socket(pm.orig_dst)
             if rfd < 0 { continue(n_dg + 1u32) }
             let seed: [u8; 32] = [0u8; 32]
             rng_fill(mut st, mut seed)
             let start_opt: Option<(QuicClient, Vec<Vec<u8>>)> = try {
-                .Some(quic_client_start_at(params, move roots, seed, std.sys.Clock.wall(), now_ns, saddr, node.password, node.obfs, node.obfs_password, node.obfs_min_size, node.obfs_max_size, "")?)
+                .Some(quic_client_start_at_shared(params, roots_handle, seed, std.sys.Clock.wall(), now_ns, saddr, node.password, node.obfs, node.obfs_password, node.obfs_min_size, node.obfs_max_size, "")?)
             } catch {
                 err => {
                     std.sys.Stdio.eprintln("bcore: tproxy hy2 start failed (${node.name}): ${tls13_error_msg(err)}")
@@ -2071,6 +2144,7 @@ priv fn collect_active_bg_groups(st: EventLoopState, now_ns: u64) -> Set<str> {
 }
 
 priv fn schedule_bg_probes(mut st: EventLoopState, now_ns: u64) {
+    st.next_bg_probe_ns = now_ns + 1_000_000_000u64
     let active_bg = collect_active_bg_groups(st, now_ns)
     let stagger_idx = 0u64
     let busy = st.api.active_conns >= BG_PROBE_BUSY_CONNS || st.active_probes.len() >= 2u64 || !st.probe_queue.is_empty()
@@ -2159,7 +2233,9 @@ priv fn poll_active_probes(mut st: EventLoopState, mut poll: std.sys.Poller, now
     for i in 0..expired_w.len() {
         send_waiter_response(mut st, mut poll, expired_w[i])
     }
-    schedule_bg_probes(mut st, now_ns)
+    if now_ns >= st.next_bg_probe_ns {
+        schedule_bg_probes(mut st, now_ns)
+    }
     pump_probe_queue(mut st, mut poll, now_ns)
 }
 
@@ -2743,7 +2819,7 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
                                     start_outbound(mut st, mut poll, fd, move slot, target, false, now_ns)
                                 }
                             },
-                            .Plain { target, method: _, path: _, consumed: _, auth_ok, has_auth } => {
+                            .Plain { target, method, path, consumed, auth_ok, has_auth } => {
                                 if !auth_ok {
                                     let msg = if has_auth {
                                         "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -2752,6 +2828,8 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
                                     }
                                     fail_client_connect(mut st, mut poll, fd, move slot, false, msg, 0x02u8)
                                 } else {
+                                    let rewritten = rewrite_plain_request(slot.inbox.view_of(), consumed, method, path)
+                                    slot.inbox = std.bytes.Bytes.from_vec(rewritten)
                                     slot.is_connect = false
                                     start_outbound(mut st, mut poll, fd, move slot, target, false, now_ns)
                                 }
@@ -2936,7 +3014,7 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
                 }
             }
             if readable {
-                match recv_into(fd, mut slot.inbox, RELAY_BUF_CAP) {
+                match recv_into(fd, mut slot.inbox, READ_CHUNK_CAP) {
                     .Moved(_) => {
                         let .Some(pm) = std.mem.replace(mut slot.proxy, .None) else {
                             fail_proxy_upstream(mut st, mut poll, fd, move slot, now_ns)
@@ -2956,7 +3034,7 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
                             },
                         }
                         let .Some(step) = step_opt else {
-                            tls_c.wipe()
+                            tls13_box_abort(pm.tls_handle, move tls_c)
                             pm.tls_handle = 0u64
                             slot.proxy = .Some(move pm)
                             fail_proxy_upstream(mut st, mut poll, fd, move slot, now_ns)
@@ -3089,7 +3167,7 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
                 }
             }
             if readable {
-                match recv_into(fd, mut slot.inbox, RELAY_BUF_CAP) {
+                match recv_into(fd, mut slot.inbox, READ_CHUNK_CAP) {
                     .Moved(_) => {
                         let .Some(pm) = std.mem.replace(mut slot.proxy, .None) else {
                             fail_proxy_upstream(mut st, mut poll, fd, move slot, now_ns)
@@ -3115,7 +3193,7 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
                                 },
                             }
                             let .Some(ores) = open_opt else {
-                                tc.wipe()
+                                tls13_box_abort(pm.tls_handle, move tc)
                                 pm.tls_handle = 0u64
                                 slot.proxy = .Some(move pm)
                                 fail_proxy_upstream(mut st, mut poll, fd, move slot, now_ns)
@@ -3158,6 +3236,11 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
                             match move tls_opt {
                                 .Some(tc) => tls13_box_put(pm.tls_handle, move tc),
                                 .None => (),
+                            }
+                            if pm.ws_rx.len() > 16_384u64 {
+                                slot.proxy = .Some(move pm)
+                                fail_proxy_upstream(mut st, mut poll, fd, move slot, now_ns)
+                                return
                             }
                             slot.proxy = .Some(move pm)
                             let (ok, _) = flush_outbox(mut poll, fd, mut slot.outbox, true)
@@ -3273,22 +3356,36 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
         },
         .ProxyRelayClient => {
             let alive = true
-            if writable && !slot.outbox.is_empty() {
-                let (ok, _) = flush_outbox(mut poll, fd, mut slot.outbox, !slot.eof_in)
+            if writable && pending_len(slot.outbox, slot.outbox_off) > 0u64 {
+                let (ok, _) = flush_slot_outbox(mut poll, fd, mut slot, !slot.eof_in)
                 alive = ok
-                if alive && slot.outbox.len() <= OUTBOX_LOW_WATER {
+                if alive && pending_len(slot.outbox, slot.outbox_off) <= OUTBOX_LOW_WATER {
                     let pfd = slot.peer_fd
                     if st.conns.remove(pfd) is .Some(pslot) {
-                        if pslot.read_paused && pslot.role == .ProxyQuicUdp {
+                        let server_done = pslot.role == .ProxyQuicUdp && pslot.eof_in
+                        if pslot.read_paused {
                             pslot.read_paused = false
                             pslot.last_active_ns = now_ns
                             let _ = watch_fd(mut poll, pfd, pfd.to_u64() + 1u64, std.sys.Interest.of(.Readable))
                         }
                         st.conns.insert(pfd, move pslot)
+                        if server_done && pending_len(slot.outbox, slot.outbox_off) == 0u64 {
+                            alive = false
+                        }
                     }
                 }
             }
-            if alive && readable && !slot.eof_in {
+            if alive && readable && !slot.eof_in && !slot.read_paused {
+                let peer_high = match st.conns.get_view(slot.peer_fd) {
+                    .Some(pv) => pending_len(pv.outbox, pv.outbox_off) >= OUTBOX_HIGH_WATER,
+                    .None => false,
+                }
+                if peer_high {
+                    slot.read_paused = true
+                    std.sys.Poll.deregister(mut poll, fd) ?? ()
+                    st.conns.insert(fd, move slot)
+                    return
+                }
                 let ufd = slot.peer_fd
                 let .Some(uslot) = st.conns.remove(ufd) else {
                     st.conns.insert(fd, move slot)
@@ -3296,7 +3393,7 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
                     return
                 }
                 st.scratch_rx.clear()
-                match recv_into(fd, mut st.scratch_rx, RELAY_BUF_CAP) {
+                match recv_into(fd, mut st.scratch_rx, READ_CHUNK_CAP) {
                     .Moved(n_up) => {
                         st.api.total_up += n_up
                         uslot.last_active_ns = now_ns
@@ -3320,6 +3417,8 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
                                             }
                                         }
                                         let _ = std.os.into_raw(move uf)
+                                    } else if slot.inbox.len() + st.scratch_rx.len() > MAX_EARLY_INBOX {
+                                        alive = false
                                     } else {
                                         slot.inbox.push_bytes(st.scratch_rx.view_of())
                                     }
@@ -3346,7 +3445,7 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
                                         pm.vmess = .Some(move vs)
                                         if sok {
                                             send_ws_frame_raw(mut st, WS_OPCODE_BINARY, st.scratch_dgram.view_of(), mut uslot.outbox)
-                                            let (uok, _) = flush_outbox(mut poll, ufd, mut uslot.outbox, !uslot.eof_in)
+                                            let (uok, _) = flush_slot_outbox(mut poll, ufd, mut uslot, !uslot.eof_in)
                                             alive = uok
                                         } else {
                                             alive = false
@@ -3438,11 +3537,13 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
                                         }
                                     }
                                     tls13_box_put(pm.tls_handle, move tls_c)
-                                    let (uok, _) = flush_outbox(mut poll, ufd, mut uslot.outbox, !uslot.eof_in)
+                                    let (uok, _) = flush_slot_outbox(mut poll, ufd, mut uslot, !uslot.eof_in)
                                     alive = f_ok && uok
                                 }
                                 uslot.proxy = .Some(move pm)
                             }
+                        } else if slot.inbox.len() + st.scratch_rx.len() > MAX_EARLY_INBOX {
+                            alive = false
                         } else {
                             slot.inbox.push_bytes(st.scratch_rx.view_of())
                         }
@@ -3450,8 +3551,9 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
                     .Blocked => (),
                     .Ended => {
                         slot.eof_in = true
+                        std.sys.Poll.deregister(mut poll, fd) ?? ()
                         if uslot.role == .ProxyQuicUdp {
-                            if slot.outbox.is_empty() {
+                            if pending_len(slot.outbox, slot.outbox_off) == 0u64 {
                                 if std.mem.replace(mut uslot.proxy, .None) is .Some(pm) {
                                     if quic_box_take(pm.quic_handle) is .Some(qc) {
                                         if qc.app_rx.next_off >= 100_000u64 {
@@ -3475,7 +3577,7 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
                                         if !ef.is_empty() { send_ws_frame_raw(mut st, WS_OPCODE_BINARY, ef.view_of(), mut uslot.outbox) }
                                     }
                                     send_ws_frame_raw(mut st, WS_OPCODE_CLOSE, [], mut uslot.outbox)
-                                    let _ = flush_outbox(mut poll, ufd, mut uslot.outbox, !uslot.eof_in)
+                                    let _ = flush_slot_outbox(mut poll, ufd, mut uslot, !uslot.eof_in)
                                 } else if tls13_box_take(pm.tls_handle) is .Some(tls_c) {
                                     if pm.proto == .AnyTls {
                                         let fb = std.bytes.Bytes.with_capacity(16)
@@ -3493,12 +3595,12 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
                                         }
                                     }
                                     tls13_box_put(pm.tls_handle, move tls_c)
-                                    let _ = flush_outbox(mut poll, ufd, mut uslot.outbox, !uslot.eof_in)
+                                    let _ = flush_slot_outbox(mut poll, ufd, mut uslot, !uslot.eof_in)
                                 }
                                 uslot.proxy = .Some(move pm)
                             }
                         }
-                        if uslot.eof_in && uslot.outbox.is_empty() && slot.outbox.is_empty() {
+                        if uslot.eof_in && pending_len(uslot.outbox, uslot.outbox_off) == 0u64 && pending_len(slot.outbox, slot.outbox_off) == 0u64 {
                             alive = false
                         }
                     },
@@ -3511,12 +3613,33 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
         },
         .ProxyRelayUpstream => {
             let alive = true
-            if writable && !slot.outbox.is_empty() {
-                let (ok, _) = flush_outbox(mut poll, fd, mut slot.outbox, !slot.eof_in)
+            if writable && pending_len(slot.outbox, slot.outbox_off) > 0u64 {
+                let (ok, _) = flush_slot_outbox(mut poll, fd, mut slot, !slot.eof_in)
                 alive = ok
+                if alive && pending_len(slot.outbox, slot.outbox_off) <= OUTBOX_LOW_WATER {
+                    let cfd = slot.peer_fd
+                    if st.conns.remove(cfd) is .Some(cslot) {
+                        if cslot.read_paused {
+                            cslot.read_paused = false
+                            cslot.last_active_ns = now_ns
+                            let _ = watch_fd(mut poll, cfd, cfd.to_u64() + 1u64, std.sys.Interest.of(.Readable))
+                        }
+                        st.conns.insert(cfd, move cslot)
+                    }
+                }
             }
-            if alive && readable && !slot.eof_in {
-                match recv_into(fd, mut slot.inbox, RELAY_BUF_CAP) {
+            if alive && readable && !slot.eof_in && !slot.read_paused {
+                let peer_high = match st.conns.get_view(slot.peer_fd) {
+                    .Some(cv) => pending_len(cv.outbox, cv.outbox_off) >= OUTBOX_HIGH_WATER,
+                    .None => false,
+                }
+                if peer_high {
+                    slot.read_paused = true
+                    std.sys.Poll.deregister(mut poll, fd) ?? ()
+                    st.conns.insert(fd, move slot)
+                    return
+                }
+                match recv_into(fd, mut slot.inbox, READ_CHUNK_CAP) {
                     .Moved(n_raw_down) => {
                         st.api.total_down += n_raw_down
                         let .Some(pm) = std.mem.replace(mut slot.proxy, .None) else {
@@ -3546,7 +3669,7 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
                                     cslot.last_active_ns = now_ns
                                     cslot.outbox.push_bytes(slot.inbox.view_of())
                                     slot.inbox.clear()
-                                    let (cok, _) = flush_outbox(mut poll, client_fd, mut cslot.outbox, !cslot.eof_in)
+                                    let (cok, _) = flush_slot_outbox(mut poll, client_fd, mut cslot, !cslot.eof_in)
                                     st.conns.insert(client_fd, move cslot)
                                     cok
                                 } else { false }
@@ -3562,9 +3685,8 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
                                 let dok = if st.conns.remove(client_fd) is .Some(cslot) {
                                     cslot.last_active_ns = now_ns
                                     let res_pair = loop {
-                                        st.scratch_tmp.clear()
                                         let open_opt: Option<TlsOpenResult> = try {
-                                            Option.Some(tls_c.open_one(mut slot.inbox, mut st.scratch_tmp, mut slot.outbox)?)
+                                            Option.Some(tls_c.open_one(mut slot.inbox, mut pm.plain_rx, mut slot.outbox)?)
                                         } catch {
                                             err => {
                                                 std.sys.Stdio.eprintln("bcore: proxy tls open failed (${pm.node_name}): ${tls13_error_msg(err)}")
@@ -3573,9 +3695,6 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
                                         }
                                         let .Some(ores) = open_opt else {
                                             break (false, true)
-                                        }
-                                        if !st.scratch_tmp.is_empty() {
-                                            pm.plain_rx.push_bytes(st.scratch_tmp.view_of())
                                         }
                                         let ok_v = true
                                         if !pm.vless_resp_done {
@@ -3633,15 +3752,15 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
                                         }
                                     }
                                     let (ok_loop, drop_tls) = res_pair
-                                    let (cok, _) = flush_outbox(mut poll, client_fd, mut cslot.outbox, !cslot.eof_in)
+                                    let (cok, _) = flush_slot_outbox(mut poll, client_fd, mut cslot, !cslot.eof_in)
                                     let (uok, _) = if !drop_tls {
-                                        flush_outbox(mut poll, fd, mut slot.outbox, !slot.eof_in)
+                                        flush_slot_outbox(mut poll, fd, mut slot, !slot.eof_in)
                                     } else {
                                         (false, false)
                                     }
                                     st.conns.insert(client_fd, move cslot)
                                     if drop_tls {
-                                        tls_c.wipe()
+                                        tls13_box_abort(pm.tls_handle, move tls_c)
                                         pm.tls_handle = 0u64
                                         slot.proxy = .Some(move pm)
                                         st.conns.insert(fd, move slot)
@@ -3661,32 +3780,33 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
                                 drop_conn(mut st, mut poll, fd)
                                 return
                             }
-                            let dst_rx = if pm.proto == .VlessWsTls || pm.proto == .VmessWsTls || pm.proto == .AnyTls {
-                                0u8
+                            let to_ws_rx = pm.proto == .VlessWsTls || pm.proto == .VmessWsTls || pm.proto == .AnyTls
+                            let open_opt: Option<TlsOpenResult> = if to_ws_rx {
+                                try {
+                                    Option.Some(tls_c.open(mut slot.inbox, mut pm.ws_rx, mut slot.outbox)?)
+                                } catch {
+                                    err => {
+                                        std.sys.Stdio.eprintln("bcore: proxy tls open failed (${pm.node_name}): ${tls13_error_msg(err)}")
+                                        Option.None
+                                    },
+                                }
                             } else {
-                                1u8
-                            }
-                            st.scratch_tmp.clear()
-                            let open_opt: Option<TlsOpenResult> = try {
-                                Option.Some(tls_c.open(mut slot.inbox, mut st.scratch_tmp, mut slot.outbox)?)
-                            } catch {
-                                err => {
-                                    std.sys.Stdio.eprintln("bcore: proxy tls open failed (${pm.node_name}): ${tls13_error_msg(err)}")
-                                    Option.None
-                                },
+                                try {
+                                    Option.Some(tls_c.open(mut slot.inbox, mut pm.plain_rx, mut slot.outbox)?)
+                                } catch {
+                                    err => {
+                                        std.sys.Stdio.eprintln("bcore: proxy tls open failed (${pm.node_name}): ${tls13_error_msg(err)}")
+                                        Option.None
+                                    },
+                                }
                             }
                             let .Some(ores) = open_opt else {
-                                tls_c.wipe()
+                                tls13_box_abort(pm.tls_handle, move tls_c)
                                 pm.tls_handle = 0u64
                                 slot.proxy = .Some(move pm)
                                 st.conns.insert(fd, move slot)
                                 drop_conn(mut st, mut poll, fd)
                                 return
-                            }
-                            if dst_rx == 0u8 {
-                                pm.ws_rx.push_bytes(st.scratch_tmp.view_of())
-                            } else {
-                                pm.plain_rx.push_bytes(st.scratch_tmp.view_of())
                             }
                             if pm.proto == .VlessWsTls || pm.proto == .VmessWsTls {
                                 let some_tls: Option<Tls13Client> = .Some(move tls_c)
@@ -3700,10 +3820,10 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
                             } else if pm.proto == .AnyTls {
                                 let client_fd = slot.peer_fd
                                 let dok = if st.conns.remove(client_fd) is .Some(cslot) {
-                                    let reply_buf = std.bytes.Bytes.with_capacity(64)
+                                    st.scratch_dgram.clear()
                                     let ok_f = if std.mem.replace(mut pm.anytls, .None) is .Some(ast) {
                                         let r = try {
-                                            anytls_drain_frames(mut ast, mut pm.ws_rx, mut cslot.outbox, mut reply_buf)?
+                                            anytls_drain_frames(mut ast, mut pm.ws_rx, mut cslot.outbox, mut st.scratch_dgram)?
                                         } catch {
                                             AnyTlsError.Truncated {} => true,
                                             AnyTlsError.TooLarge {} => false,
@@ -3711,16 +3831,16 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
                                         pm.anytls = .Some(move ast)
                                         r
                                     } else { false }
-                                    let r_ok = if !reply_buf.is_empty() {
+                                    let r_ok = if !st.scratch_dgram.is_empty() {
                                         try {
-                                            tls_c.seal(reply_buf.view_of(), mut slot.outbox)?
+                                            tls_c.seal(st.scratch_dgram.view_of(), mut slot.outbox)?
                                             true
                                         } catch {
                                             err => { std.sys.Stdio.eprintln("bcore: anytls reply seal failed: ${tls13_error_msg(err)}"); false },
                                         }
                                     } else { true }
-                                    let (cok, _) = flush_outbox(mut poll, client_fd, mut cslot.outbox, !cslot.eof_in)
-                                    let (uok, _) = flush_outbox(mut poll, fd, mut slot.outbox, !slot.eof_in)
+                                    let (cok, _) = flush_slot_outbox(mut poll, client_fd, mut cslot, !cslot.eof_in)
+                                    let (uok, _) = flush_slot_outbox(mut poll, fd, mut slot, !slot.eof_in)
                                     st.conns.insert(client_fd, move cslot)
                                     ok_f && r_ok && cok && uok
                                 } else { false }
@@ -3767,7 +3887,7 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
                                             pm.plain_rx.clear()
                                         }
                                     }
-                                    let (cok, _) = flush_outbox(mut poll, client_fd, mut cslot.outbox, !cslot.eof_in)
+                                    let (cok, _) = flush_slot_outbox(mut poll, client_fd, mut cslot, !cslot.eof_in)
                                     st.conns.insert(client_fd, move cslot)
                                     ok_v && cok
                                 } else { false }
@@ -3780,6 +3900,7 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
                     .Blocked => (),
                     .Ended => {
                         slot.eof_in = true
+                        std.sys.Poll.deregister(mut poll, fd) ?? ()
                         let pfd = slot.peer_fd
                         if pfd < -1 {
                             alive = false
@@ -3787,7 +3908,7 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
                             let pf = std.os.from_raw(pfd)
                             std.sys.Net.shutdown_write(pf) ?? ()
                             let _ = std.os.into_raw(move pf)
-                            if pslot.eof_in && pslot.outbox.is_empty() && slot.outbox.is_empty() {
+                            if pslot.eof_in && pending_len(pslot.outbox, pslot.outbox_off) == 0u64 && pending_len(slot.outbox, slot.outbox_off) == 0u64 {
                                 alive = false
                             }
                             st.conns.insert(pfd, move pslot)
@@ -3801,7 +3922,7 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
         },
         .ProxyQuicUdp => {
             let pause_entry = match st.conns.get_view(slot.peer_fd) {
-                .Some(cv) => cv.outbox.len() >= OUTBOX_HIGH_WATER,
+                .Some(cv) => pending_len(cv.outbox, cv.outbox_off) >= OUTBOX_HIGH_WATER,
                 .None => false,
             }
             if pause_entry {
@@ -3852,6 +3973,8 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
                 continue(n_dg + 1u32)
             }
             let client_fd = slot.peer_fd
+            let srv_fin = qc.rx_s4_fin
+            let clean_fin = false
             if alive && st.conns.remove(client_fd) is .Some(cslot) {
                 cslot.last_active_ns = now_ns
                 if qc.phase == .Ready && !pm.tunnel_acked {
@@ -3879,8 +4002,11 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
                     st.api.total_down += st.scratch_tmp.len()
                     cslot.outbox.push_bytes(st.scratch_tmp.view_of())
                 }
-                let (cok, _) = flush_outbox(mut poll, client_fd, mut cslot.outbox, !cslot.eof_in)
-                let pause_udp = cslot.outbox.len() >= OUTBOX_HIGH_WATER
+                let (cok, _) = flush_slot_outbox(mut poll, client_fd, mut cslot, !cslot.eof_in)
+                if srv_fin && cok && pending_len(cslot.outbox, cslot.outbox_off) == 0u64 {
+                    clean_fin = true
+                }
+                let pause_udp = pending_len(cslot.outbox, cslot.outbox_off) >= OUTBOX_HIGH_WATER
                 st.conns.insert(client_fd, move cslot)
                 if !cok { alive = false }
                 if alive && pause_udp {
@@ -3906,6 +4032,15 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
             let closed = qc.phase == .Closed
             quic_box_put(pm.quic_handle, move qc)
             slot.proxy = .Some(move pm)
+            if clean_fin {
+                slot.last_active_ns = now_ns
+                st.conns.insert(fd, move slot)
+                drop_conn(mut st, mut poll, fd)
+                return
+            }
+            if srv_fin {
+                slot.eof_in = true
+            }
             if !alive || closed {
                 fail_proxy_upstream(mut st, mut poll, fd, move slot, now_ns)
                 return
@@ -3919,18 +4054,39 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
         },
         .RelayClient | .RelayUpstream => {
             let alive = true
-            if writable && !slot.outbox.is_empty() {
-                let (ok, _) = flush_outbox(mut poll, fd, mut slot.outbox, !slot.eof_in)
+            if writable && pending_len(slot.outbox, slot.outbox_off) > 0u64 {
+                let (ok, _) = flush_slot_outbox(mut poll, fd, mut slot, !slot.eof_in)
                 alive = ok
+                if alive && pending_len(slot.outbox, slot.outbox_off) <= OUTBOX_LOW_WATER {
+                    let pfd = slot.peer_fd
+                    if st.conns.remove(pfd) is .Some(pslot) {
+                        if pslot.read_paused {
+                            pslot.read_paused = false
+                            pslot.last_active_ns = now_ns
+                            let _ = watch_fd(mut poll, pfd, pfd.to_u64() + 1u64, std.sys.Interest.of(.Readable))
+                        }
+                        st.conns.insert(pfd, move pslot)
+                    }
+                }
             }
-            if alive && readable && !slot.eof_in {
+            if alive && readable && !slot.eof_in && !slot.read_paused {
+                let peer_high = match st.conns.get_view(slot.peer_fd) {
+                    .Some(pv) => pending_len(pv.outbox, pv.outbox_off) >= OUTBOX_HIGH_WATER,
+                    .None => false,
+                }
+                if peer_high {
+                    slot.read_paused = true
+                    std.sys.Poll.deregister(mut poll, fd) ?? ()
+                    st.conns.insert(fd, move slot)
+                    return
+                }
                 let pfd = slot.peer_fd
                 let .Some(pslot) = st.conns.remove(pfd) else {
                     st.conns.insert(fd, move slot)
                     drop_conn(mut st, mut poll, fd)
                     return
                 }
-                match recv_into(fd, mut pslot.outbox, RELAY_BUF_CAP) {
+                match recv_into(fd, mut pslot.outbox, READ_CHUNK_CAP) {
                     .Moved(n_moved) => {
                         if slot.role == .RelayClient {
                             st.api.total_up += n_moved
@@ -3938,16 +4094,17 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
                             st.api.total_down += n_moved
                         }
                         pslot.last_active_ns = now_ns
-                        let (pok, _) = flush_outbox(mut poll, pfd, mut pslot.outbox, !pslot.eof_in)
+                        let (pok, _) = flush_slot_outbox(mut poll, pfd, mut pslot, !pslot.eof_in)
                         alive = pok
                     },
                     .Blocked => (),
                     .Ended => {
                         slot.eof_in = true
+                        std.sys.Poll.deregister(mut poll, fd) ?? ()
                         let pf = std.os.from_raw(pfd)
                         std.sys.Net.shutdown_write(pf) ?? ()
                         let _ = std.os.into_raw(move pf)
-                        if pslot.eof_in && pslot.outbox.is_empty() && slot.outbox.is_empty() {
+                        if pslot.eof_in && pending_len(pslot.outbox, pslot.outbox_off) == 0u64 && pending_len(slot.outbox, slot.outbox_off) == 0u64 {
                             alive = false
                         }
                     },
@@ -4017,7 +4174,7 @@ priv fn id_in_list(target: u64, ids: [u64]) -> bool {
     false
 }
 
-priv fn maintenance_sweep(mut st: EventLoopState, mut poll: std.sys.Poller, now_ns: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+priv fn maintenance_sweep(mut st: EventLoopState, mut poll: std.sys.Poller, now_ns: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Stdio } {
     let do_kill_all = st.api.kill_all
     st.api.kill_all = false
     let kill_ids = std.mem.replace(mut st.api.kill_ids, [])
@@ -4039,7 +4196,7 @@ priv fn maintenance_sweep(mut st: EventLoopState, mut poll: std.sys.Poller, now_
     for i in 0..keys.len {
         let fd = keys[i]
         if st.conns.get_view(fd) is .Some(cs) {
-            if do_kill_all || (!kill_ids.is_empty() && id_in_list(cs.id, kill_ids.view_of())) {
+            if is_user_data_role(cs.role) && !cs.is_probe && (do_kill_all || (!kill_ids.is_empty() && id_in_list(cs.id, kill_ids.view_of()))) {
                 to_drop.push(fd)
                 continue
             }

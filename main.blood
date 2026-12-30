@@ -460,12 +460,20 @@ pub fn main() -> u8 {
             kill_all: false,
             probe_requests: [],
         }
-        let cached_roots: Option<tls.TrustStore> = try {
-            .Some(load_trust_store(cli.ca_file)?)
+        let root_box: u64 = try {
+            let loaded = load_trust_store(cli.ca_file)?
+            match std.hot.try_box_new<tls.TrustStore>(loaded) {
+                .Ok(h) => h,
+                .Err(orig) => {
+                    let _ = orig
+                    std.sys.Stdio.eprintln("bcore: initial root store box failed")
+                    0u64
+                },
+            }
         } catch {
             err => {
                 std.sys.Stdio.eprintln("bcore: initial trust store load warning: ${tls13_error_msg(err)}")
-                .None
+                0u64
             },
         }
         let rng = FastCsprng.new()
@@ -483,12 +491,13 @@ pub fn main() -> u8 {
             dns_policy: move dns_policy,
             proxies: move proxy_map,
             ca_file: cli.ca_file.clone(),
-            default_roots: move cached_roots,
+            root_box: root_box,
+            root_cache: Map.new(),
             routing_mark: cfg.routing_mark,
             rng: move rng,
-            scratch_rx: std.bytes.Bytes.with_capacity(RELAY_BUF_CAP),
-            scratch_tmp: std.bytes.Bytes.with_capacity(RELAY_BUF_CAP),
-            scratch_dgram: std.bytes.Bytes.with_capacity(RELAY_BUF_CAP),
+            scratch_rx: std.bytes.Bytes.with_capacity(READ_CHUNK_CAP),
+            scratch_tmp: std.bytes.Bytes.with_capacity(READ_CHUNK_CAP),
+            scratch_dgram: std.bytes.Bytes.with_capacity(READ_CHUNK_CAP),
             next_conn_id: 1u64,
             last_sweep_ns: 0u64,
             conns: Map.new(),
