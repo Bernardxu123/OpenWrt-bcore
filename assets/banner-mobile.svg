@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="428" viewBox="0 0 640 428" role="img" aria-labelledby="bannerTitle bannerDesc">
+  <title id="bannerTitle">OpenWrt-bcore</title>
+  <desc id="bannerDesc">Compact animated banner: bcore core mark, 2.45 MiB static binary, one thread, 10.4 to 11.1 MiB RSS and VLESS, VMess, REALITY, AnyTLS and Hysteria2 protocol pills.</desc>
+  <defs>
+    <clipPath id="cardClip">
+      <rect width="640" height="428" rx="24"/>
+    </clipPath>
+    <pattern id="dotGrid" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#223B58"/>
+    </pattern>
+    <style><![CDATA[
+      .sans { font-family: "Segoe UI", "Helvetica Neue", Arial, sans-serif; }
+      .mono { font-family: "Cascadia Code", "SFMono-Regular", Consolas, "Liberation Mono", monospace; }
+      .orbit-ring, .orbit-dots, .pulse { transform-box: fill-box; transform-origin: center; }
+      .pulse { opacity: 0; }
+      @keyframes spin { to { transform: rotate(360deg); } }
+      @keyframes pulseRing {
+        0% { transform: scale(1); opacity: 0.55; }
+        100% { transform: scale(1.38); opacity: 0; }
+      }
+      @keyframes blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+      @media (prefers-reduced-motion: no-preference) {
+        .orbit-ring { animation: spin 30s linear infinite; }
+        .orbit-dots { animation: spin 16s linear infinite; }
+        .pulse-a { animation: pulseRing 5s ease-out infinite; }
+        .pulse-b { animation: pulseRing 5s ease-out infinite -2.5s; }
+        .status-dot { animation: blink 3.8s ease-in-out infinite; }
+      }
+    ]]></style>
+  </defs>
+
+  <g clip-path="url(#cardClip)">
+    <rect width="640" height="428" fill="#09111E"/>
+    <rect x="360" width="280" height="428" fill="url(#dotGrid)" opacity="0.5"/>
+    <circle cx="552" cy="90" r="84" fill="#0C192B"/>
+  </g>
+  <rect x="1" y="1" width="638" height="426" rx="23" fill="none" stroke="#223B57" stroke-width="1.5"/>
+
+  <g class="sans">
+    <circle class="status-dot" cx="38" cy="33" r="3.5" fill="#58E6C4"/>
+    <text x="50" y="38" class="mono" font-size="18" font-weight="600" letter-spacing="1.4" fill="#93AAC3">PURE BLOOD · OPENWRT READY</text>
+    <text x="32" y="102" font-size="56" font-weight="800" letter-spacing="-1.8" fill="#F4F8FF">OpenWrt<tspan fill="#58E6C4">-bcore</tspan></text>
+    <text x="34" y="138" font-size="21" font-weight="500" fill="#D8E5F4">A compact proxy kernel written in Blood.</text>
+  </g>
+
+  <g transform="translate(552 90)">
+    <g class="orbit-ring">
+      <circle r="66" fill="none" stroke="#294766" stroke-width="1.5" stroke-dasharray="2 8" stroke-linecap="round"/>
+    </g>
+    <circle r="56" fill="none" stroke="#1C334B" stroke-width="1.2"/>
+    <g class="orbit-dots">
+      <circle r="56" fill="none" stroke="none"/>
+      <circle cx="52" cy="0" r="3.2" fill="#58E6C4"/>
+      <circle cx="-26" cy="45" r="2.8" fill="#7CC4FF"/>
+      <circle cx="-26" cy="-45" r="2.4" fill="#FFB454"/>
+    </g>
+    <rect class="pulse pulse-a" x="-43" y="-43" width="86" height="86" rx="21" fill="none" stroke="#58E6C4" stroke-width="1.4"/>
+    <rect class="pulse pulse-b" x="-43" y="-43" width="86" height="86" rx="21" fill="none" stroke="#58E6C4" stroke-width="1.4"/>
+    <rect x="-38" y="-38" width="76" height="76" rx="19" fill="#12253C" stroke="#58E6C4" stroke-width="1.4"/>
+    <rect x="-9" y="-20" width="18" height="2.6" rx="1.3" fill="#58E6C4"/>
+    <text x="0" y="8" text-anchor="middle" class="sans" font-size="18.5" font-weight="700" letter-spacing="-0.3" fill="#F4F8FF">bcore</text>
+  </g>
+
+  <g transform="translate(36 184)" class="sans">
+    <g>
+      <rect width="180" height="46" rx="13" fill="#0E1B2E" stroke="#223C59"/>
+      <circle cx="17" cy="23" r="3.2" fill="#58E6C4"/>
+      <text x="28" y="29" font-size="20" font-weight="600" fill="#F0F6FC">2.45 MiB <tspan fill="#AFC2D6" font-weight="500">binary</tspan></text>
+    </g>
+    <g transform="translate(192 0)">
+      <rect width="132" height="46" rx="13" fill="#0E1B2E" stroke="#223C59"/>
+      <circle cx="17" cy="23" r="3.2" fill="#7CC4FF"/>
+      <text x="28" y="29" font-size="20" font-weight="600" fill="#F0F6FC">1 thread</text>
+    </g>
+    <g transform="translate(336 0)">
+      <rect width="232" height="46" rx="13" fill="#0E1B2E" stroke="#223C59"/>
+      <circle cx="17" cy="23" r="3.2" fill="#FFB454"/>
+      <text x="28" y="29" font-size="20" font-weight="600" fill="#F0F6FC">10.4–11.1 MiB <tspan fill="#AFC2D6" font-weight="500">RSS</tspan></text>
+    </g>
+  </g>
+
+  <g class="sans" font-size="18.5" font-weight="600" fill="#DCE9F7" text-anchor="middle">
+    <g transform="translate(48 256)">
+      <rect width="84" height="36" rx="18" fill="#0E1B2E" stroke="#294562"/>
+      <text x="42" y="24">VLESS</text>
+    </g>
+    <g transform="translate(146 256)">
+      <rect width="86" height="36" rx="18" fill="#0E1B2E" stroke="#294562"/>
+      <text x="43" y="24">VMess</text>
+    </g>
+    <g transform="translate(246 256)">
+      <rect width="104" height="36" rx="18" fill="#0E1B2E" stroke="#294562"/>
+      <text x="52" y="24">REALITY</text>
+    </g>
+    <g transform="translate(364 256)">
+      <rect width="96" height="36" rx="18" fill="#0E1B2E" stroke="#294562"/>
+      <text x="48" y="24">AnyTLS</text>
+    </g>
+    <g transform="translate(474 256)">
+      <rect width="118" height="36" rx="18" fill="#0E1B2E" stroke="#294562"/>
+      <text x="59" y="24">Hysteria2</text>
+    </g>
+  </g>
+
+  <g class="sans">
+    <text x="36" y="338" font-size="18.5" font-weight="500" fill="#93AAC3">OpenWrt-nikki ready · Clash/Mihomo configs · zashboard built in</text>
+    <circle cx="41" cy="381" r="3.5" fill="#FFB454"/>
+    <text x="52" y="386" font-size="19" font-weight="500" fill="#A9BDD3">Experimental build — not security-audited.</text>
+    <text x="604" y="386" text-anchor="end" class="mono" font-size="14" font-weight="600" letter-spacing="1.2" fill="#7E97B3">MIT</text>
+  </g>
+</svg>

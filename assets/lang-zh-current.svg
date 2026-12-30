@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="132" height="34" viewBox="0 0 132 34" role="img" aria-label="简体中文 (current)">
+  <title>简体中文 (current)</title>
+  <rect x="0.75" y="0.75" width="130.5" height="32.5" rx="10" fill="#58E6C4" stroke="#58E6C4" stroke-width="1.5"/>
+  <g fill="none" stroke="#07121E" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="33" cy="17" r="6.4"/>
+    <path d="M30.2 17.2l2.1 2.1 4.2-4.7"/>
+  </g>
+  <text x="47.4" y="22.2" font-family="'Segoe UI', 'Helvetica Neue', 'PingFang SC', 'Microsoft YaHei', Arial, sans-serif" font-size="14.5" font-weight="700" fill="#07121E">简体中文</text>
+</svg>

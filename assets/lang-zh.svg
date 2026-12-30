@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="132" height="34" viewBox="0 0 132 34" role="img" aria-label="简体中文 — switch language">
+  <title>简体中文 — switch language</title>
+  <rect x="0.75" y="0.75" width="130.5" height="32.5" rx="10" fill="#0F1D31" stroke="#294562" stroke-width="1.5"/>
+  <g fill="none" stroke="#A9BDD3" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="33" cy="17" r="6.2"/>
+    <ellipse cx="33" cy="17" rx="2.8" ry="6.2"/>
+    <path d="M26.8 17h12.4"/>
+  </g>
+  <text x="47.4" y="22.2" font-family="'Segoe UI', 'Helvetica Neue', 'PingFang SC', 'Microsoft YaHei', Arial, sans-serif" font-size="14.5" font-weight="700" fill="#DCE9F7">简体中文</text>
+</svg>

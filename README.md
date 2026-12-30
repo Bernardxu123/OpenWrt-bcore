@@ -1,24 +1,57 @@
-# OpenWrt-bcore
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce) and (max-width: 640px)" srcset="assets/banner-mobile-static.svg">
+    <source media="(prefers-reduced-motion: reduce)" srcset="assets/banner-static.svg">
+    <source media="(max-width: 640px)" srcset="assets/banner-mobile.svg">
+    <img src="assets/banner.svg" width="1280" height="420" alt="OpenWrt-bcore — a compact proxy kernel written in Blood">
+  </picture>
+</p>
 
-`OpenWrt-bcore` is the public repository for **bcore**, an experimental proxy kernel written in Blood.
+<p align="center">
+  <img src="assets/lang-en-current.svg" width="132" height="34" alt="English (current)">
+  &nbsp;
+  <a href="README.zh-CN.md" title="Read this guide in Simplified Chinese"><img src="assets/lang-zh.svg" width="132" height="34" alt="切换到简体中文"></a>
+</p>
 
-> **Experimental · Not security-audited.** bcore is an experimental proxy kernel written in the [Blood](https://github.com/anomalyco/blood) programming language (`0.0.27`). Blood `0.0.27`'s `std.crypto` and `tls` packages are **pre-alpha and have not undergone a security audit**. Do not use bcore to protect sensitive or production traffic without understanding that risk.
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-58E6C4?style=flat-square&amp;labelColor=0B1220" alt="License: MIT" height="20"></a>
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.27-FFB454?style=flat-square&amp;labelColor=0B1220" alt="Blood: 0.0.27" height="20"></a>
+  <img src="https://img.shields.io/badge/Target-Linux%20ARM64-7CC4FF?style=flat-square&amp;labelColor=0B1220" alt="Target: Linux ARM64" height="20">
+  <a href="#real-hardware-benchmarks"><img src="https://img.shields.io/badge/Live%20RSS-10.4--11.1%20MiB-FFB454?style=flat-square&amp;labelColor=0B1220" alt="Live RSS: 10.4-11.1 MiB" height="20"></a>
+  <a href="#limitations"><img src="https://img.shields.io/badge/Status-experimental-FF7A8A?style=flat-square&amp;labelColor=0B1220" alt="Status: experimental" height="20"></a>
+</p>
 
-**bcore** is a compact, single-threaded, static proxy kernel compatible with **OpenWrt-nikki**, **Clash/Mihomo rule configurations**, and the **zashboard** web dashboard (`external-ui` + WebSocket).
+> [!WARNING]
+> **Experimental · Not security-audited.** bcore is an experimental proxy kernel written in [Blood](https://github.com/anomalyco/blood) `0.0.27`. The `std.crypto` and `tls` packages in Blood `0.0.27` are **pre-alpha and have not undergone a security audit**. Do not use bcore to protect sensitive or production traffic without understanding that risk.
 
-On a memory-constrained OpenWrt router (`4×Cortex-A53`, `410 MB` RAM, no swap), bcore ships a **2.45 MiB** fully static ARM64 musl binary (no OpenSSL, BoringSSL, or ngtcp2) and stays around **10.4–11.1 MiB** of active RAM under live traffic with 127 nodes and the dashboard connected.
+**OpenWrt-bcore** is the public repository for **bcore**, a compact, single-threaded, static proxy kernel compatible with **OpenWrt-nikki**, **Clash/Mihomo rule configurations**, and the **zashboard** web dashboard (`external-ui` + WebSocket).
+
+On a memory-constrained OpenWrt router (`4×Cortex-A53`, `410 MB` RAM, no swap), bcore ships as a **2.45 MiB** fully static ARM64 musl binary (no OpenSSL, BoringSSL, or ngtcp2) and stays around **10.4–11.1 MiB** of active RAM under live traffic with 127 nodes and the dashboard connected.
+
+## Contents
+
+- [Highlights](#highlights)
+- [Protocols and Features](#protocols-and-features)
+- [Cryptography and FFI Boundary](#cryptography-and-ffi-boundary)
+- [Real Hardware Benchmarks](#real-hardware-benchmarks)
+- [Limitations](#limitations)
+- [Repository Layout](#repository-layout)
+- [Building and Testing](#building-and-testing)
+- [Usage](#usage)
+- [License](#license)
+- [Acknowledgments](#acknowledgments)
 
 ---
 
 ## Highlights
 
-- **Pure Blood core, zero C crypto/TLS/QUIC libraries**: VLESS, VMess, REALITY, AnyTLS, Hysteria2 (QUIC/HTTP3), TLS 1.3, and WebSocket implemented in Blood, linking only musl and one small POSIX C shim for UDP TPROXY.
-- **Clash/Mihomo config compatibility**: YAML profiles with `proxies`, `proxy-groups` (`select`, `url-test`, `fallback`), `proxy-providers` (local cached files), `rule-providers` (`.mrs` binary sets and inline domain lists), rules, `mixed-port`, `redir-port`, `tproxy-port`, and `external-controller`.
-- **Full DNS pipeline on `:1053` (UDP + TCP, IPv4 + IPv6)**: Fake-IP, `fake-ip-filter` (including `rule-set:` filters), `nameserver-policy`, hosts override, and multi-upstream failover.
-- **Drop-in OpenWrt-nikki fit**: `bcore -v` prints `Mihomo Meta bcore-0.1.0-pure-blood`, so LuCI Nikki's version detection and core checks work without patching the web UI.
-- **zashboard out of the box**: serves static dashboard assets from `external-ui` plus WebSocket streams (`/traffic`, `/memory`, `/connections`, `/logs`) and delay-test APIs.
+- **Pure Blood core — zero C crypto/TLS/QUIC libraries.** VLESS, VMess, REALITY, AnyTLS, Hysteria2 (QUIC/HTTP3), TLS 1.3, and WebSocket are implemented in Blood, linking only musl and a small POSIX C shim for UDP TPROXY.
+- **Clash/Mihomo config compatibility.** YAML profiles with `proxies`, `proxy-groups` (`select`, `url-test`, `fallback`), `proxy-providers` (local cached files), `rule-providers` (`.mrs` binary sets and inline domain lists), rules, `mixed-port`, `redir-port`, `tproxy-port`, and `external-controller`.
+- **Full DNS pipeline on `:1053`.** UDP + TCP, IPv4 + IPv6, Fake-IP, `fake-ip-filter` (including `rule-set:` filters), `nameserver-policy`, hosts override, and multi-upstream failover.
+- **Drop-in OpenWrt-nikki fit.** `bcore -v` prints `Mihomo Meta bcore-0.1.0-pure-blood`, so LuCI Nikki version detection and core checks work without patching the web UI.
+- **zashboard out of the box.** Serves static dashboard assets from `external-ui` and exposes WebSocket streams (`/traffic`, `/memory`, `/connections`, `/logs`) plus delay-test APIs.
 
-## Protocols & Features
+## Protocols and Features
 
 ### Outbound protocols
 
@@ -48,15 +81,15 @@ On a memory-constrained OpenWrt router (`4×Cortex-A53`, `410 MB` RAM, no swap),
 
 ## Cryptography and FFI Boundary
 
-- **No external C crypto, TLS, or QUIC libraries** — no OpenSSL, BoringSSL, LibreSSL, or ngtcp2. Cryptographic primitives, TLS 1.3, REALITY, and QUIC/HTTP3 are written in Blood on top of Blood's `std.crypto` and the Blood `tls` package (`0.0.27`).
-- **Exactly one C source file on Linux**: [`src/tproxy_shim.c`](src/tproxy_shim.c), a pure POSIX socket shim (~231 lines) that wraps `setsockopt` (`IP_TRANSPARENT` / `IPV6_TRANSPARENT`, `IP_RECVORIGDSTADDR` / `IPV6_RECVORIGDSTADDR`) and `recvmsg` control-message parsing (cmsg `IP_ORIGDSTADDR` / `IPV6_ORIGDSTADDR`) for UDP TPROXY.
-- **Security status**: Blood `0.0.27` `std.crypto` and `tls` are **pre-alpha, unaudited** implementations. Expect side-channel, memory-safety, and protocol edge-case risks until the upstream language and crypto stack are audited.
+- **No external C crypto, TLS, or QUIC libraries** — no OpenSSL, BoringSSL, LibreSSL, or ngtcp2. Cryptographic primitives, TLS 1.3, REALITY, and QUIC/HTTP3 are written in Blood on top of the Blood `std.crypto` library and `tls` package (`0.0.27`).
+- **Exactly one C source file on Linux:** [`src/tproxy_shim.c`](src/tproxy_shim.c) — a pure POSIX socket shim (~231 lines) that wraps `setsockopt` (`IP_TRANSPARENT` / `IPV6_TRANSPARENT`, `IP_RECVORIGDSTADDR` / `IPV6_RECVORIGDSTADDR`) and `recvmsg` control-message parsing (`IP_ORIGDSTADDR` / `IPV6_ORIGDSTADDR` cmsg) for UDP TPROXY.
+- **Security status:** the Blood `0.0.27` `std.crypto` and `tls` packages are **pre-alpha, unaudited** implementations. Expect side-channel, memory-safety, and protocol edge-case risks until the upstream language and crypto stack are audited.
 
 ---
 
 ## Real Hardware Benchmarks
 
-Test environment: **4×Cortex-A53, 410 MB RAM, no swap, OpenWrt / kernel `5.4.302`**.
+Test environment: **4×Cortex-A53, 410 MB RAM, no swap, OpenWrt / kernel `5.4.302`**.<br>
 Reference baseline: **Go `mihomo v1.19.35` (`upx -d` decompressed, 56,375,872 B / 53.76 MiB)** with `GOMAXPROCS=3`.
 
 ### 1. Binary size and memory
@@ -70,6 +103,7 @@ Reference baseline: **Go `mihomo v1.19.35` (`upx -d` decompressed, 56,375,872 B 
 | `-v` cold start | Not re-measured in this round | ~1.5–1.6 ms (R1/R4 baseline; R21 not separately timed) | Reference only |
 
 Binary verification notes:
+
 - Statically linked musl ELF: no `PT_INTERP` and no `DT_NEEDED` entries.
 - Built with `BLOOD_CPU=generic` (no dot-product / ARMv8.2+ extensions): disassembly audited with `llvm-objdump` showing zero ARMv8.2+ instructions (`sdot`/`udot`/`ldadd`/`cas`/`swp`/`fmlal`/`bfdot` = 0), suitable for Cortex-A53.
 
@@ -86,7 +120,8 @@ Binary verification notes:
 
 ### 3. 20 MB single-stream throughput (historical side-by-side reference)
 
-> **Important context**: the R21 build itself was **not** re-run through 20 MB load tests. The bcore numbers below are **historical side-by-side bypass reference runs** taken on R1 / R3 / R10 / R16 / R17 over the same network and comparable nodes. Network throughput is bounded by upstream bandwidth and node quality: bcore is in the same order of magnitude as mihomo, **not** "100× faster".
+> [!NOTE]
+> **Historical reference, not an R21 re-run.** The R21 build was not re-run through 20 MB load tests. The bcore numbers below are historical side-by-side bypass reference runs from R1 / R3 / R10 / R16 / R17 on the same network and comparable nodes. Network throughput is bounded by upstream bandwidth and node quality: bcore is in the same order of magnitude as mihomo, **not "100× faster"**.
 
 | Protocol / scenario | mihomo | bcore | Comparison |
 |---|---|---|---|
@@ -100,16 +135,22 @@ Binary verification notes:
 
 ## Limitations
 
-1. **No built-in remote HTTP subscription fetcher**: bcore reads locally cached YAML provider files (e.g. files already populated by nikki or an external cron script). It does not download `proxy-providers` from remote URLs by itself.
-2. **Limited proxy UDP over TPROXY**: proxy-protocol UDP TPROXY currently only supports `DIRECT`, `REJECT`, and `Hysteria2`. UDP destined for VLESS / VMess / AnyTLS outbound nodes logs a warning and is skipped.
-3. **No EIP93 hardware crypto offload**: not wired to `AF_ALG` EIP93 acceleration (`eip93` hardware crypto), unlike patched mihomo builds on some OpenWrt targets.
-4. **Unproven longevity and unaudited crypto**: has not been soak-tested over multiple days of continuous operation, and the underlying Blood `0.0.27` crypto/TLS stack is pre-alpha and security-unaudited. Browser-level visual interaction with zashboard and long-horizon LuCI Nikki operations were not fully validated over multi-day runs either.
+1. **No built-in remote HTTP subscription fetcher.** bcore reads locally cached YAML provider files (e.g. files already populated by nikki or an external cron script). It does not download `proxy-providers` from remote URLs by itself.
+2. **Limited proxy UDP over TPROXY.** Proxy-protocol UDP TPROXY currently supports only `DIRECT`, `REJECT`, and `Hysteria2`. UDP destined for VLESS / VMess / AnyTLS outbound nodes logs a warning and is skipped.
+3. **No EIP93 hardware crypto offload.** Not wired to `AF_ALG` EIP93 acceleration (`eip93` hardware crypto), unlike patched mihomo builds on some OpenWrt targets.
+4. **Unproven longevity and unaudited crypto.** Not yet soak-tested over multiple days of continuous operation, and the underlying Blood `0.0.27` crypto/TLS stack is pre-alpha and security-unaudited. Browser-level visual interaction with zashboard and long-horizon LuCI Nikki operations were not fully validated over multi-day runs either.
 
 ---
 
 ## Repository Layout
 
 ```text
+assets/
+  banner.svg             Animated flat banner for desktop README
+  banner-mobile.svg      Compact animated banner for narrow viewports
+  banner-static.svg      Static desktop fallback for prefers-reduced-motion
+  banner-mobile-static.svg  Static mobile fallback for prefers-reduced-motion
+  lang-*.svg             Bilingual language-switch buttons
 main.blood               CLI entry point, listeners, configuration bootstrap
 package.blood            Blood package manifest (deps pinned to Blood v0.0.27)
 blood-lint.json          Lint configuration (allows unwired_export for the public test wrapper)
@@ -138,6 +179,8 @@ tests/                   51 Blood unit/integration tests
 testdata/                Synthetic test certificates (no private keys) and tiny .mrs fixtures
 ```
 
+---
+
 ## Building and Testing
 
 ### Prerequisites
@@ -155,6 +198,7 @@ blood lint
 ```
 
 Expected results on Blood `0.0.27`:
+
 - `blood check --all-errors`: `ok: check`
 - `blood test`: `51/51` passed (`passed=51 failed=0`)
 - `blood lint`: exits 0 (clean/advice-only). 11 style advices remain and zero `silent_catch` / `empty_catch_swallow` findings; `unwired_export` is allowed in `blood-lint.json` for the intentional public wrapper `build_client_hello` (production code calls `build_client_hello_ext` directly).
@@ -175,6 +219,8 @@ llvm-strip --strip-all bcore-aarch64-linux-musl
 ```
 
 `BLOOD_CPU=generic` is important for Cortex-A53 so LLVM does not emit dot-product or LSE instructions. After stripping, verify that the binary has no `PT_INTERP` / `DT_NEEDED` and inspect disassembly with `llvm-objdump -d` if targeting baseline ARMv8.0.
+
+---
 
 ## Usage
 
@@ -228,13 +274,23 @@ rules:
 
 With the config above, `zashboard` (placed in `./ui`) is served at `http://127.0.0.1:9090/ui/`. Pass `?token=change-me` (or your `secret`) on the login screen.
 
+---
+
 ## License
 
-MIT License — see [LICENSE](LICENSE). This matches the MIT license used by [mihomo](https://github.com/MetaCubeX/mihomo) and Blood.
+MIT License — see [LICENSE](LICENSE). This matches the MIT license used by [mihomo](https://github.com/MetaCubeX/mihomo) and [Blood](https://github.com/anomalyco/blood).
 
 ## Acknowledgments
 
 - [Blood](https://github.com/anomalyco/blood) — language, compiler, `std`, and the `yaml`, `trie`, `cache`, `regex`, and `tls` packages (`v0.0.27`).
 - [mihomo](https://github.com/MetaCubeX/mihomo) and Clash — configuration schema, API semantics, and reference kernel behavior.
 - [OpenWrt-nikki](https://github.com/morytyann/OpenWrt-nikki) — OpenWrt transparent proxy integration that bcore targets.
-- [zashboard](https://github.com/Zephyruso/zashboard) — dashboard UI hosted by bcore's `external-ui` and WebSocket API.
+- [zashboard](https://github.com/Zephyruso/zashboard) — dashboard UI hosted by the bcore `external-ui` and WebSocket API.
+
+---
+
+<p align="center">
+  <img src="assets/lang-en-current.svg" width="132" height="34" alt="English (current)">
+  &nbsp;
+  <a href="README.zh-CN.md" title="Read this guide in Simplified Chinese"><img src="assets/lang-zh.svg" width="132" height="34" alt="切换到简体中文"></a>
+</p>
