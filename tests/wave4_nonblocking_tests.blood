@@ -18,6 +18,7 @@ priv fn w4_http_response(body: str, content_type: str) -> Vec<u8> {
 }
 
 test "wave4 hung DoT upstream does not block healthy concurrent query and times out/fails over" {
+    provide { std.os.Libc } {
     provide { std.sys.Host } {
         let q = encode_dns_a_query(0x4101u16, "healthy.sim.example")
         let qv = q.view_of()
@@ -83,8 +84,10 @@ test "wave4 hung DoT upstream does not block healthy concurrent query and times 
         assert async_dns_release_slot(1u64) == 0u64
     }
 }
+}
 
 test "wave4 async dns bootstrap timeout advances to next default-nameserver" {
+    provide { std.os.Libc } {
     provide { std.sys.Host } {
         let domain = "dns.bootstrap.example"
         let q = encode_dns_a_query(0x4201u16, "bootstrap-target.example")
@@ -115,6 +118,7 @@ test "wave4 async dns bootstrap timeout advances to next default-nameserver" {
         assert d.test_feed(frame.view_of(), 1980u64) is .Done
         assert d.response == good && d.is_released()
     }
+}
 }
 
 test "wave4 async provider feed and timeout do not block, hot-swap updates nodes and rules" {

@@ -303,7 +303,7 @@ pub fn validate_proxy_provider_body(body: [u8]) -> Vec<ProxyNodeConfig> fails { 
         std.Malformed { at: _ } => fail .InvalidUtf8,
     }
     let doc = try {
-        yaml.parse(text)?
+        yaml.Doc.parse(text)?
     } catch {
         yaml.Error { .. } => fail .InvalidYaml,
     }
@@ -1123,14 +1123,14 @@ pub fn prepare_provider_fetch(cfg: ProviderFetchConfig, addrs: Vec<std.sys.Socke
     }
 }
 
-priv fn close_provider_fd(fd: i32) needs { std.sys.Net } {
+priv fn close_provider_fd(fd: i32) needs { std.sys.Net, std.os.Libc } {
     if fd >= 0 {
         let f = std.os.from_raw(fd)
         std.sys.Net.close_quiet(move f)
     }
 }
 
-priv fn close_provider_connection(mut f: AsyncProviderFetch) needs { std.sys.Net } {
+priv fn close_provider_connection(mut f: AsyncProviderFetch) needs { std.sys.Net, std.os.Libc } {
     if f.fd >= 0 {
         close_provider_fd(f.fd)
         f.fd = -1
@@ -1149,7 +1149,7 @@ priv fn close_provider_connection(mut f: AsyncProviderFetch) needs { std.sys.Net
 }
 
 /// Abort/cancel a fetch and release its socket/TLS resources idempotently.
-pub fn AsyncProviderFetch.abort(mut f: AsyncProviderFetch) needs { std.sys.Net } {
+pub fn AsyncProviderFetch.abort(mut f: AsyncProviderFetch) needs { std.sys.Net, std.os.Libc } {
     if f.phase != .Done && f.phase != .Failed {
         close_provider_connection(mut f)
         f.phase = .Failed
@@ -1203,7 +1203,7 @@ priv fn step_of_io_err(err: std.sys.IoError) -> FetchIo {
     }
 }
 
-priv fn raw_send_from(fd: i32, tx: std.bytes.Bytes, from: u64) -> FetchIo needs { std.sys.Net } {
+priv fn raw_send_from(fd: i32, tx: std.bytes.Bytes, from: u64) -> FetchIo needs { std.sys.Net, std.os.Libc } {
     let f = std.os.from_raw(fd)
     let r: FetchIo = try {
         let n = std.sys.Net.send_from(f, tx, from)?
@@ -1215,7 +1215,7 @@ priv fn raw_send_from(fd: i32, tx: std.bytes.Bytes, from: u64) -> FetchIo needs 
     r
 }
 
-priv fn raw_recv_upto(fd: i32, mut dst: std.bytes.Bytes, max_bytes: u64) -> FetchIo needs { std.sys.Net } {
+priv fn raw_recv_upto(fd: i32, mut dst: std.bytes.Bytes, max_bytes: u64) -> FetchIo needs { std.sys.Net, std.os.Libc } {
     let f = std.os.from_raw(fd)
     let r: FetchIo = try {
         let n = std.sys.Net.recv_upto(f, mut dst, max_bytes)?
@@ -1227,7 +1227,7 @@ priv fn raw_recv_upto(fd: i32, mut dst: std.bytes.Bytes, max_bytes: u64) -> Fetc
     r
 }
 
-priv fn set_fd_nonblocking(fd: i32) needs { std.sys.Net } {
+priv fn set_fd_nonblocking(fd: i32) needs { std.sys.Net, std.os.Libc } {
     let f = std.os.from_raw(fd)
     try {
         std.sys.Net.set_nonblocking(f, true)?
@@ -1237,7 +1237,7 @@ priv fn set_fd_nonblocking(fd: i32) needs { std.sys.Net } {
     let _ = std.os.into_raw(move f)
 }
 
-priv fn flush_provider_outbox(mut f: AsyncProviderFetch) -> bool needs { std.sys.Net } {
+priv fn flush_provider_outbox(mut f: AsyncProviderFetch) -> bool needs { std.sys.Net, std.os.Libc } {
     if !provider_fetch_outbox_pending(f) {
         if f.outbox.len() > 0u64 {
             f.outbox.clear()
@@ -1279,14 +1279,14 @@ priv enum PhaseAction {
     Failed { error: ProviderSyncError }
 }
 
-priv fn provider_fail(mut f: AsyncProviderFetch, error: ProviderSyncError) -> PhaseAction needs { std.sys.Net } {
+priv fn provider_fail(mut f: AsyncProviderFetch, error: ProviderSyncError) -> PhaseAction needs { std.sys.Net, std.os.Libc } {
     close_provider_connection(mut f)
     f.phase = .Failed
     f.last_error = .Some(error)
     PhaseAction.Failed { error: error }
 }
 
-priv fn begin_provider_tls(mut f: AsyncProviderFetch) -> PhaseAction needs { std.sys.Clock, std.sys.Net } {
+priv fn begin_provider_tls(mut f: AsyncProviderFetch) -> PhaseAction needs { std.sys.Clock, std.sys.Net, std.os.Libc } {
     if f.tls_handle != 0u64 {
         tls13_box_drop(f.tls_handle)
         f.tls_handle = 0u64
@@ -1326,7 +1326,7 @@ priv fn begin_provider_request_plain(mut f: AsyncProviderFetch) -> PhaseAction {
     PhaseAction.Continue
 }
 
-priv fn begin_provider_request_tls(mut f: AsyncProviderFetch) -> PhaseAction needs { std.sys.Net } {
+priv fn begin_provider_request_tls(mut f: AsyncProviderFetch) -> PhaseAction needs { std.sys.Net, std.os.Libc } {
     if f.tls_handle == 0u64 {
         return provider_fail(mut f, ProviderSyncError.TlsFailed)
     }
@@ -1352,7 +1352,7 @@ priv fn begin_provider_request_tls(mut f: AsyncProviderFetch) -> PhaseAction nee
     PhaseAction.Continue
 }
 
-priv fn begin_provider_target_protocol(mut f: AsyncProviderFetch) -> PhaseAction needs { std.sys.Clock, std.sys.Net } {
+priv fn begin_provider_target_protocol(mut f: AsyncProviderFetch) -> PhaseAction needs { std.sys.Clock, std.sys.Net, std.os.Libc } {
     if f.url.scheme == "https" {
         begin_provider_tls(mut f)
     } else {
@@ -1360,7 +1360,7 @@ priv fn begin_provider_target_protocol(mut f: AsyncProviderFetch) -> PhaseAction
     }
 }
 
-priv fn after_provider_tcp_connected(mut f: AsyncProviderFetch) -> PhaseAction needs { std.sys.Clock, std.sys.Net } {
+priv fn after_provider_tcp_connected(mut f: AsyncProviderFetch) -> PhaseAction needs { std.sys.Clock, std.sys.Net, std.os.Libc } {
     f.peer_eof = false
     let need_proxy_tunnel = match f.via_proxy {
         .Some(_) => !f.tunneled,
@@ -1378,7 +1378,7 @@ priv fn after_provider_tcp_connected(mut f: AsyncProviderFetch) -> PhaseAction n
     }
 }
 
-priv fn connect_provider_one(mut f: AsyncProviderFetch, saddr: std.sys.SocketAddr, is_proxy: bool) -> PhaseAction needs { std.sys.Net, std.sys.Clock } {
+priv fn connect_provider_one(mut f: AsyncProviderFetch, saddr: std.sys.SocketAddr, is_proxy: bool) -> PhaseAction needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     let cs_opt: Option<std.os.TcpConnectStart> = try {
         Option.Some(std.sys.Net.connect_start(saddr)?)
     } catch {
@@ -1404,7 +1404,7 @@ priv fn connect_provider_one(mut f: AsyncProviderFetch, saddr: std.sys.SocketAdd
     }
 }
 
-priv fn provider_connect_failure(mut f: AsyncProviderFetch, is_proxy: bool) -> PhaseAction needs { std.sys.Net } {
+priv fn provider_connect_failure(mut f: AsyncProviderFetch, is_proxy: bool) -> PhaseAction needs { std.sys.Net, std.os.Libc } {
     if f.fd >= 0 {
         close_provider_fd(f.fd)
         f.fd = -1
@@ -1420,7 +1420,7 @@ priv fn provider_connect_failure(mut f: AsyncProviderFetch, is_proxy: bool) -> P
     provider_fail(mut f, ProviderSyncError.ConnectFailed)
 }
 
-priv fn handle_provider_init(mut f: AsyncProviderFetch) -> PhaseAction needs { std.sys.Net, std.sys.Clock } {
+priv fn handle_provider_init(mut f: AsyncProviderFetch) -> PhaseAction needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     if f.via_proxy is .Some(_) {
         match f.proxy_addr {
             .Some(pa) => connect_provider_one(mut f, pa, true),
@@ -1437,7 +1437,7 @@ priv fn handle_provider_init(mut f: AsyncProviderFetch) -> PhaseAction needs { s
     }
 }
 
-priv fn handle_provider_connecting(mut f: AsyncProviderFetch, readable: bool, writable: bool) -> PhaseAction needs { std.sys.Net, std.sys.Clock } {
+priv fn handle_provider_connecting(mut f: AsyncProviderFetch, readable: bool, writable: bool) -> PhaseAction needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     if f.fd < 0 {
         return PhaseAction.Pending
     }
@@ -1466,7 +1466,7 @@ priv fn handle_provider_connecting(mut f: AsyncProviderFetch, readable: bool, wr
     after_provider_tcp_connected(mut f)
 }
 
-priv fn handle_provider_proxy_sending(mut f: AsyncProviderFetch) -> PhaseAction needs { std.sys.Net } {
+priv fn handle_provider_proxy_sending(mut f: AsyncProviderFetch) -> PhaseAction needs { std.sys.Net, std.os.Libc } {
     if !flush_provider_outbox(mut f) {
         return provider_fail(mut f, ProviderSyncError.ProxyUnavailable)
     }
@@ -1478,7 +1478,7 @@ priv fn handle_provider_proxy_sending(mut f: AsyncProviderFetch) -> PhaseAction 
     PhaseAction.Continue
 }
 
-priv fn handle_provider_proxy_reading(mut f: AsyncProviderFetch, readable: bool) -> PhaseAction needs { std.sys.Clock, std.sys.Net } {
+priv fn handle_provider_proxy_reading(mut f: AsyncProviderFetch, readable: bool) -> PhaseAction needs { std.sys.Clock, std.sys.Net, std.os.Libc } {
     if f.fd < 0 {
         return provider_fail(mut f, ProviderSyncError.ProxyUnavailable)
     }
@@ -1535,7 +1535,7 @@ priv fn handle_provider_proxy_reading(mut f: AsyncProviderFetch, readable: bool)
     PhaseAction.Pending
 }
 
-priv fn handle_provider_tls_handshake(mut f: AsyncProviderFetch, readable: bool) -> PhaseAction needs { std.sys.Net } {
+priv fn handle_provider_tls_handshake(mut f: AsyncProviderFetch, readable: bool) -> PhaseAction needs { std.sys.Net, std.os.Libc } {
     if f.fd < 0 {
         return provider_fail(mut f, ProviderSyncError.TlsFailed)
     }
@@ -1602,7 +1602,7 @@ priv fn handle_provider_tls_handshake(mut f: AsyncProviderFetch, readable: bool)
     PhaseAction.Pending
 }
 
-priv fn handle_provider_request_sending(mut f: AsyncProviderFetch) -> PhaseAction needs { std.sys.Net } {
+priv fn handle_provider_request_sending(mut f: AsyncProviderFetch) -> PhaseAction needs { std.sys.Net, std.os.Libc } {
     if !flush_provider_outbox(mut f) {
         return provider_fail(mut f, ProviderSyncError.IoFailed)
     }
@@ -1613,7 +1613,7 @@ priv fn handle_provider_request_sending(mut f: AsyncProviderFetch) -> PhaseActio
     PhaseAction.Continue
 }
 
-priv fn parse_and_handle_provider_response(mut f: AsyncProviderFetch) -> PhaseAction needs { std.sys.Net } {
+priv fn parse_and_handle_provider_response(mut f: AsyncProviderFetch) -> PhaseAction needs { std.sys.Net, std.os.Libc } {
     let cap = provider_response_cap(f.max_bytes)
     if f.resp_buf.len() > cap {
         return provider_fail(mut f, ProviderSyncError.TooLarge)
@@ -1660,7 +1660,7 @@ priv fn parse_and_handle_provider_response(mut f: AsyncProviderFetch) -> PhaseAc
     }
 }
 
-priv fn handle_provider_reading(mut f: AsyncProviderFetch, readable: bool) -> PhaseAction needs { std.sys.Net } {
+priv fn handle_provider_reading(mut f: AsyncProviderFetch, readable: bool) -> PhaseAction needs { std.sys.Net, std.os.Libc } {
     if f.fd < 0 {
         return provider_fail(mut f, ProviderSyncError.IoFailed)
     }
@@ -1792,7 +1792,7 @@ priv fn handle_provider_reading(mut f: AsyncProviderFetch, readable: bool) -> Ph
 /// for deterministic tests without sockets).  Appends only if the bounded
 /// buffer can hold the bytes, then runs the same parse/redirect/complete logic
 /// as socket reads.  Enforces the overall deadline too.
-pub fn AsyncProviderFetch.feed_response_bytes(mut f: AsyncProviderFetch, data: [u8], now_ns: u64) -> AsyncProviderStep needs { std.sys.Net } {
+pub fn AsyncProviderFetch.feed_response_bytes(mut f: AsyncProviderFetch, data: [u8], now_ns: u64) -> AsyncProviderStep needs { std.sys.Net, std.os.Libc } {
     if f.phase == .Done {
         return .Done { body: [], status: 0u16, content_type: "", final_url: format_http_url(f.url), redirects: f.redirects }
     }
@@ -1841,7 +1841,7 @@ pub fn AsyncProviderFetch.feed_response_bytes(mut f: AsyncProviderFetch, data: [
 ///   * on NeedResolve, resolve host:port and call provide_addrs() then
 ///     on_event() again (deadline keeps running);
 ///   * on Done/Failed/abort, f.fd == -1 and TLS resources are released.
-pub fn AsyncProviderFetch.on_event(mut f: AsyncProviderFetch, readable: bool, writable: bool, now_ns: u64) -> AsyncProviderStep needs { std.sys.Net, std.sys.Clock } {
+pub fn AsyncProviderFetch.on_event(mut f: AsyncProviderFetch, readable: bool, writable: bool, now_ns: u64) -> AsyncProviderStep needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     if f.phase == .Done {
         return .Done { body: [], status: 0u16, content_type: "", final_url: format_http_url(f.url), redirects: f.redirects }
     }

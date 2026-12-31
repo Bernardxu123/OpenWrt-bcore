@@ -185,6 +185,7 @@ test "provider redirect resolution absolute relative and limit" {
 }
 
 test "provider state machine follows redirect via feed and resolves next host" {
+    provide { std.os.Libc } {
     provide { std.sys.Host } {
         let cfg = ps_fetch_cfg("https://a.test/p/nodes.yaml", "proxy", 1024u64, 1000u32, 2u32)
         let f = ps_prepare(cfg, 100u64)?
@@ -225,6 +226,7 @@ test "provider state machine follows redirect via feed and resolves next host" {
         assert f.phase == .Failed
         assert f.fd == -1
     }
+}
 }
 
 // ---------------------------------------------------------------------------
@@ -295,6 +297,7 @@ test "provider http response parser max_bytes boundary and header limit" {
 }
 
 test "provider state machine max_bytes exact passes and plus one fails without buffering" {
+    provide { std.os.Libc } {
     provide { std.sys.Host } {
         let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n"
         let good_cfg = ps_fetch_cfg("https://a.test/p.yaml", "proxy", 8u64, 1000u32, 5u32)
@@ -367,12 +370,14 @@ test "provider state machine max_bytes exact passes and plus one fails without b
         assert fv.phase == .Init && fv.fd == -1
     }
 }
+}
 
 // ---------------------------------------------------------------------------
 // Timeouts (blackhole connect and stalled body)
 // ---------------------------------------------------------------------------
 
 test "provider timeout advances to error at deadline for blackhole and stalled body" {
+    provide { std.os.Libc } {
     provide { std.sys.Host } {
         // Direct URL with no addresses enters NeedResolve; deadline still runs.
         let cfg = ps_fetch_cfg("https://a.test/p.yaml", "proxy", 1024u64, 500u32, 5u32)
@@ -452,6 +457,7 @@ test "provider timeout advances to error at deadline for blackhole and stalled b
         fa.abort()
         assert fa.fd == -1
     }
+}
 }
 
 test "provider prepare rejects invalid configs and proxy hosts" {

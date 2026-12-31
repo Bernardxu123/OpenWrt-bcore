@@ -134,6 +134,7 @@ test "async dns upstream parsing and bootstrap filtering" {
 }
 
 test "async dns quota admission and graceful rejection" {
+    provide { std.os.Libc } {
     assert async_dns_admit(0u64)
     assert async_dns_admit(63u64)
     assert !async_dns_admit(64u64)
@@ -170,6 +171,7 @@ test "async dns quota admission and graceful rejection" {
         active = async_dns_release_slot(slot)
         assert active == MAX_ASYNC_DNS_CONNS - 1u64
     }
+}
 }
 
 test "async dns request encoding for dot doh and udp" {
@@ -424,6 +426,7 @@ test "async dns doh parser content length chunked partial sticky and errors" {
 // ---------------------------------------------------------------------------
 
 test "async dns simulated dot roundtrip fragmented byte by byte" {
+    provide { std.os.Libc } {
     provide { std.sys.Host } {
         let q = encode_dns_a_query(0x2222u16, "dot.sim.example")
         let qv = q.view_of()
@@ -468,8 +471,10 @@ test "async dns simulated dot roundtrip fragmented byte by byte" {
         assert d.on_event(true, true, 9999u64) is .Done
     }
 }
+}
 
 test "async dns simulated doh roundtrip chunked failover and rejection" {
+    provide { std.os.Libc } {
     provide { std.sys.Host } {
         let q = encode_dns_a_query(0x3333u16, "doh.sim.example")
         let qv = q.view_of()
@@ -555,8 +560,10 @@ test "async dns simulated doh roundtrip chunked failover and rejection" {
         assert d5.is_released()
     }
 }
+}
 
 test "async dns timeout exact deadlines handshake and response stalls" {
+    provide { std.os.Libc } {
     provide { std.sys.Host } {
         let q = encode_dns_a_query(0x4444u16, "timeout.sim.example")
         let qv = q.view_of()
@@ -612,8 +619,10 @@ test "async dns timeout exact deadlines handshake and response stalls" {
         assert d3.is_released() && d3.response.is_empty()
     }
 }
+}
 
 test "async dns servfail refused failover mixed and non-retryable" {
+    provide { std.os.Libc } {
     provide { std.sys.Host } {
         let q = encode_dns_a_query(0x5555u16, "retry.sim.example")
         let qv = q.view_of()
@@ -660,8 +669,10 @@ test "async dns servfail refused failover mixed and non-retryable" {
         assert d2.phase == .Done && d2.response == nx
     }
 }
+}
 
 test "async dns bootstrap recursion guard and retry within attempt" {
+    provide { std.os.Libc } {
     provide { std.sys.Host } {
         let q = encode_dns_a_query(0x6666u16, "boot.sim.example")
         let qv = q.view_of()
@@ -707,8 +718,10 @@ test "async dns bootstrap recursion guard and retry within attempt" {
         assert d2.response == body && d2.upstream_index == 1u64
     }
 }
+}
 
 test "async dns failover error stages and resource release" {
+    provide { std.os.Libc } {
     provide { std.sys.Host } {
         let q = encode_dns_a_query(0x7777u16, "release.sim.example")
         let qv = q.view_of()
@@ -784,8 +797,10 @@ test "async dns failover error stages and resource release" {
         assert d2.is_released()
     }
 }
+}
 
 test "async dns production loopback udp timeout failover and guards" {
+    provide { std.os.Libc } {
     provide { std.sys.Host } {
         let q = encode_dns_a_query(0x8888u16, "prod.sim.example")
         let qv = q.view_of()
@@ -841,6 +856,7 @@ test "async dns production loopback udp timeout failover and guards" {
         assert d5.phase == .Failed && d5.error == .BadUpstream && d5.is_released()
     }
 }
+}
 
 
 
@@ -880,6 +896,7 @@ priv fn dna_roots_box_alive(h: u64) -> bool {
 }
 
 test "async dns resource release on success and timeout paths" {
+    provide { std.os.Libc } {
     provide { std.sys.Host } {
         let q = encode_dns_a_query(0x9991u16, "boxes.sim.example")
         let qv = q.view_of()
@@ -925,8 +942,10 @@ test "async dns resource release on success and timeout paths" {
         assert !dna_roots_box_alive(rh2)
     }
 }
+}
 
 test "async dns production loopback udp normal response closes fd" {
+    provide { std.os.Libc } {
     provide { std.sys.Host } {
         let q = encode_dns_a_query(0x8889u16, "loopback.sim.example")
         let qv = q.view_of()
@@ -958,4 +977,5 @@ test "async dns production loopback udp normal response closes fd" {
         assert d.take_response() == resp
         assert d.response.is_empty()
     }
+}
 }

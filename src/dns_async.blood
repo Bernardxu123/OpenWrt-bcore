@@ -487,7 +487,7 @@ priv fn async_dns_color_error(kind: AsyncDnsParseError) -> AsyncDnsError {
     }
 }
 
-priv fn async_dns_close_fd(mut d: AsyncDnsUpstream) needs { std.sys.Net } {
+priv fn async_dns_close_fd(mut d: AsyncDnsUpstream) needs { std.sys.Net, std.os.Libc } {
     if d.fd >= 0 {
         let f = std.os.from_raw(d.fd)
         std.sys.Net.close_quiet(move f)
@@ -496,7 +496,7 @@ priv fn async_dns_close_fd(mut d: AsyncDnsUpstream) needs { std.sys.Net } {
     }
 }
 
-priv fn async_dns_close_attempt(mut d: AsyncDnsUpstream) needs { std.sys.Net } {
+priv fn async_dns_close_attempt(mut d: AsyncDnsUpstream) needs { std.sys.Net, std.os.Libc } {
     async_dns_close_fd(mut d)
     if d.tls_handle != 0u64 {
         tls13_box_drop(d.tls_handle)
@@ -515,7 +515,7 @@ priv fn async_dns_close_attempt(mut d: AsyncDnsUpstream) needs { std.sys.Net } {
     d.parser.consumed = 0u64
 }
 
-pub fn AsyncDnsUpstream.close(mut d: AsyncDnsUpstream) needs { std.sys.Net } {
+pub fn AsyncDnsUpstream.close(mut d: AsyncDnsUpstream) needs { std.sys.Net, std.os.Libc } {
     async_dns_close_attempt(mut d)
     d.current = .None
     if d.phase != .Done && d.phase != .Failed {
@@ -581,7 +581,7 @@ priv fn async_dns_random_seed() -> Option<[u8; 32]> needs { std.sys.Random } {
     .Some(seed)
 }
 
-priv fn async_dns_flush_tx(mut d: AsyncDnsUpstream) -> AsyncDnsSendStatus needs { std.sys.Net } {
+priv fn async_dns_flush_tx(mut d: AsyncDnsUpstream) -> AsyncDnsSendStatus needs { std.sys.Net, std.os.Libc } {
     if d.fd < 0 {
         return .Failed
     }
@@ -614,7 +614,7 @@ priv fn async_dns_flush_tx(mut d: AsyncDnsUpstream) -> AsyncDnsSendStatus needs 
     }
 }
 
-priv fn async_dns_start_tls(mut d: AsyncDnsUpstream, now_ns: u64) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+priv fn async_dns_start_tls(mut d: AsyncDnsUpstream, now_ns: u64) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     let _ = now_ns
     let .Some(target) = d.current.clone() else {
         d.error = .TlsFailed
@@ -686,7 +686,7 @@ priv fn async_dns_start_tls(mut d: AsyncDnsUpstream, now_ns: u64) -> bool needs 
     }
 }
 
-priv fn async_dns_recv_into_tls_rx(mut d: AsyncDnsUpstream) -> (bool, bool, bool) needs { std.sys.Net } {
+priv fn async_dns_recv_into_tls_rx(mut d: AsyncDnsUpstream) -> (bool, bool, bool) needs { std.sys.Net, std.os.Libc } {
     // Returns (got_data, eof, failed).
     let got = false
     let eof = false
@@ -743,7 +743,7 @@ priv fn async_dns_prepare_attempt(mut d: AsyncDnsUpstream, target: AsyncDnsTarge
     d.sim_request = []
 }
 
-priv fn async_dns_prod_bootstrap_send(mut d: AsyncDnsUpstream, now_ns: u64) -> bool needs { std.sys.Net } {
+priv fn async_dns_prod_bootstrap_send(mut d: AsyncDnsUpstream, now_ns: u64) -> bool needs { std.sys.Net, std.os.Libc } {
     let _ = now_ns
     let .Some(target) = d.current.clone() else {
         d.error = .ResolveFailed
@@ -838,7 +838,7 @@ priv fn async_dns_prod_send_udp(mut d: AsyncDnsUpstream, addr: std.sys.SocketAdd
     return true
 }
 
-priv fn async_dns_prod_connect_tcp(mut d: AsyncDnsUpstream, addr: std.sys.SocketAddr, now_ns: u64) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+priv fn async_dns_prod_connect_tcp(mut d: AsyncDnsUpstream, addr: std.sys.SocketAddr, now_ns: u64) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     let cs_opt: Option<std.os.TcpConnectStart> = try {
         Option.Some(std.sys.Net.connect_start(addr)?)
     } catch {
@@ -887,7 +887,7 @@ priv fn async_dns_prod_connect_tcp(mut d: AsyncDnsUpstream, addr: std.sys.Socket
     }
 }
 
-priv fn async_dns_finish_connect(mut d: AsyncDnsUpstream, now_ns: u64) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+priv fn async_dns_finish_connect(mut d: AsyncDnsUpstream, now_ns: u64) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     if d.fd < 0 {
         d.error = .ConnectFailed
         return false
@@ -907,7 +907,7 @@ priv fn async_dns_finish_connect(mut d: AsyncDnsUpstream, now_ns: u64) -> bool n
     async_dns_start_tls(mut d, now_ns)
 }
 
-priv fn async_dns_finish_success(mut d: AsyncDnsUpstream, move wire: Vec<u8>) -> AsyncDnsStep needs { std.sys.Net } {
+priv fn async_dns_finish_success(mut d: AsyncDnsUpstream, move wire: Vec<u8>) -> AsyncDnsStep needs { std.sys.Net, std.os.Libc } {
     async_dns_close_attempt(mut d)
     d.current = .None
     d.response = move wire
@@ -916,7 +916,7 @@ priv fn async_dns_finish_success(mut d: AsyncDnsUpstream, move wire: Vec<u8>) ->
     .Done
 }
 
-priv fn async_dns_finish_failed(mut d: AsyncDnsUpstream, err: AsyncDnsError) -> AsyncDnsStep needs { std.sys.Net } {
+priv fn async_dns_finish_failed(mut d: AsyncDnsUpstream, err: AsyncDnsError) -> AsyncDnsStep needs { std.sys.Net, std.os.Libc } {
     async_dns_close_attempt(mut d)
     d.current = .None
     d.error = err
@@ -989,7 +989,7 @@ priv fn async_dns_build_common(
     }
 }
 
-priv fn async_dns_sim_start_current(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+priv fn async_dns_sim_start_current(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     loop {
         if d.upstream_index >= d.targets.len() {
             let e: AsyncDnsError = if d.error == .None { .NoUpstreams } else { d.error }
@@ -1018,7 +1018,7 @@ priv fn async_dns_sim_start_current(mut d: AsyncDnsUpstream, now_ns: u64) -> Asy
     }
 }
 
-priv fn async_dns_prod_try_begin(mut d: AsyncDnsUpstream, target: AsyncDnsTarget, now_ns: u64) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+priv fn async_dns_prod_try_begin(mut d: AsyncDnsUpstream, target: AsyncDnsTarget, now_ns: u64) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     let lit = async_dns_ip_literal(target.host, target.port)
     if lit is .Some(addr) {
         if target.scheme == .Udp {
@@ -1033,7 +1033,7 @@ priv fn async_dns_prod_try_begin(mut d: AsyncDnsUpstream, target: AsyncDnsTarget
     async_dns_prod_bootstrap_send(mut d, now_ns)
 }
 
-priv fn async_dns_prod_start_current(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+priv fn async_dns_prod_start_current(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     loop {
         if d.upstream_index >= d.targets.len() {
             let e: AsyncDnsError = if d.error == .None { .NoUpstreams } else { d.error }
@@ -1055,7 +1055,7 @@ priv fn async_dns_prod_start_current(mut d: AsyncDnsUpstream, now_ns: u64) -> As
     }
 }
 
-priv fn async_dns_launch(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+priv fn async_dns_launch(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     d.overall_deadline_ns = now_ns + d.overall_timeout_ns
     if d.query.len() < 12u64 {
         return async_dns_finish_failed(mut d, .BadQuery)
@@ -1070,39 +1070,20 @@ priv fn async_dns_launch(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep n
     async_dns_prod_start_current(mut d, now_ns)
 }
 
-pub fn async_dns_start(
-    query: [u8],
-    upstreams: [str],
-    default_servers: [str],
-    ca_file: str,
-    skip_verify: bool,
-    now_ns: u64,
-    upstream_timeout_ns: u64,
-    overall_timeout_ns: u64,
-) -> AsyncDnsUpstream needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+pub fn async_dns_start( query: [u8], upstreams: [str], default_servers: [str], ca_file: str, skip_verify: bool, now_ns: u64, upstream_timeout_ns: u64, overall_timeout_ns: u64, ) -> AsyncDnsUpstream needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     let d = async_dns_build_common(query, upstreams, default_servers, ca_file, skip_verify, upstream_timeout_ns, overall_timeout_ns, false)
     let _ = async_dns_launch(mut d, now_ns)
     d
 }
 
-pub fn async_dns_try_start(
-    active: u64,
-    query: [u8],
-    upstreams: [str],
-    default_servers: [str],
-    ca_file: str,
-    skip_verify: bool,
-    now_ns: u64,
-    upstream_timeout_ns: u64,
-    overall_timeout_ns: u64,
-) -> Option<AsyncDnsUpstream> needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+pub fn async_dns_try_start( active: u64, query: [u8], upstreams: [str], default_servers: [str], ca_file: str, skip_verify: bool, now_ns: u64, upstream_timeout_ns: u64, overall_timeout_ns: u64, ) -> Option<AsyncDnsUpstream> needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     if !async_dns_admit(active) {
         return .None
     }
     .Some(async_dns_start(query, upstreams, default_servers, ca_file, skip_verify, now_ns, upstream_timeout_ns, overall_timeout_ns))
 }
 
-priv fn async_dns_fail_attempt(mut d: AsyncDnsUpstream, err: AsyncDnsError, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+priv fn async_dns_fail_attempt(mut d: AsyncDnsUpstream, err: AsyncDnsError, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     d.error = err
     async_dns_close_attempt(mut d)
     d.upstream_index += 1u64
@@ -1116,7 +1097,7 @@ priv fn async_dns_fail_attempt(mut d: AsyncDnsUpstream, err: AsyncDnsError, now_
 // Protocol response handling
 // ---------------------------------------------------------------------------
 
-priv fn async_dns_eval_parser(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+priv fn async_dns_eval_parser(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     match d.parser.parse(d.query.view_of()) {
         .NeedMore => .InProgress,
         .Response { wire } => async_dns_finish_success(mut d, move wire),
@@ -1141,7 +1122,7 @@ priv fn async_dns_parse_bootstrap_reply(data: [u8]) -> Option<std.sys.Ipv4Addr> 
     extract_dns_first_a(data)
 }
 
-priv fn async_dns_bootstrap_success(mut d: AsyncDnsUpstream, ip: std.sys.Ipv4Addr, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+priv fn async_dns_bootstrap_success(mut d: AsyncDnsUpstream, ip: std.sys.Ipv4Addr, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     async_dns_close_fd(mut d)
     d.bootstrap_addr = .None
     d.resolved_ip = .Some(ip)
@@ -1165,7 +1146,7 @@ priv fn async_dns_bootstrap_success(mut d: AsyncDnsUpstream, ip: std.sys.Ipv4Add
     async_dns_fail_attempt(mut d, e, now_ns)
 }
 
-priv fn async_dns_bootstrap_retry_next(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+priv fn async_dns_bootstrap_retry_next(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     async_dns_close_fd(mut d)
     if now_ns >= d.overall_deadline_ns {
         return async_dns_finish_failed(mut d, .OverallTimeout)
@@ -1189,13 +1170,13 @@ priv fn async_dns_bootstrap_retry_next(mut d: AsyncDnsUpstream, now_ns: u64) -> 
     async_dns_fail_attempt(mut d, .ResolveFailed, now_ns)
 }
 
-priv fn async_dns_attempt_timeout(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+priv fn async_dns_attempt_timeout(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     if d.phase == .Bootstrapping && d.bootstrap_idx + 1u64 < d.bootstrap_servers.len() {
         return async_dns_bootstrap_retry_next(mut d, now_ns)
     }
     async_dns_fail_attempt(mut d, .Timeout, now_ns)
 }
-priv fn async_dns_bootstrap_failed(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+priv fn async_dns_bootstrap_failed(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     async_dns_close_fd(mut d)
     d.bootstrap_idx += 1u64
     if d.bootstrap_idx >= d.bootstrap_servers.len() {
@@ -1216,14 +1197,14 @@ priv fn async_dns_bootstrap_failed(mut d: AsyncDnsUpstream, now_ns: u64) -> Asyn
     async_dns_fail_attempt(mut d, .ResolveFailed, now_ns)
 }
 
-priv fn async_dns_handle_bootstrap_datagram(mut d: AsyncDnsUpstream, data: [u8], now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+priv fn async_dns_handle_bootstrap_datagram(mut d: AsyncDnsUpstream, data: [u8], now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     match async_dns_parse_bootstrap_reply(data) {
         .Some(ip) => async_dns_bootstrap_success(mut d, ip, now_ns),
         .None => async_dns_bootstrap_failed(mut d, now_ns),
     }
 }
 
-priv fn async_dns_handle_bootstrap_readable(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+priv fn async_dns_handle_bootstrap_readable(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     if d.fd < 0 {
         return async_dns_fail_attempt(mut d, .ResolveFailed, now_ns)
     }
@@ -1250,7 +1231,7 @@ priv fn async_dns_handle_bootstrap_readable(mut d: AsyncDnsUpstream, now_ns: u64
     }
 }
 
-priv fn async_dns_handle_tls_handshake_readable(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+priv fn async_dns_handle_tls_handshake_readable(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     let (got, eof, failed) = async_dns_recv_into_tls_rx(mut d)
     if failed {
         return async_dns_fail_attempt(mut d, .RecvFailed, now_ns)
@@ -1330,7 +1311,7 @@ priv fn async_dns_handle_tls_handshake_readable(mut d: AsyncDnsUpstream, now_ns:
     }
 }
 
-priv fn async_dns_handle_tls_response_readable(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+priv fn async_dns_handle_tls_response_readable(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     let (got, eof, failed) = async_dns_recv_into_tls_rx(mut d)
     if failed {
         return async_dns_fail_attempt(mut d, .RecvFailed, now_ns)
@@ -1409,7 +1390,7 @@ priv fn async_dns_handle_tls_response_readable(mut d: AsyncDnsUpstream, now_ns: 
     .InProgress
 }
 
-priv fn async_dns_handle_udp_readable(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+priv fn async_dns_handle_udp_readable(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     if d.fd < 0 {
         return async_dns_fail_attempt(mut d, .RecvFailed, now_ns)
     }
@@ -1442,7 +1423,7 @@ priv fn async_dns_handle_udp_readable(mut d: AsyncDnsUpstream, now_ns: u64) -> A
 // Event driver
 // ---------------------------------------------------------------------------
 
-pub fn AsyncDnsUpstream.on_event(mut d: AsyncDnsUpstream, readable: bool, writable: bool, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+pub fn AsyncDnsUpstream.on_event(mut d: AsyncDnsUpstream, readable: bool, writable: bool, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     if d.phase == .Done {
         return .Done
     }
@@ -1496,7 +1477,7 @@ pub fn AsyncDnsUpstream.on_event(mut d: AsyncDnsUpstream, readable: bool, writab
     .InProgress
 }
 
-pub fn AsyncDnsUpstream.on_timeout(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+pub fn AsyncDnsUpstream.on_timeout(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     d.on_event(false, false, now_ns)
 }
 
@@ -1504,20 +1485,13 @@ pub fn AsyncDnsUpstream.on_timeout(mut d: AsyncDnsUpstream, now_ns: u64) -> Asyn
 // Fault-injection / deterministic simulation hooks (no sockets, no TLS)
 // ---------------------------------------------------------------------------
 
-pub fn async_dns_test_start(
-    query: [u8],
-    upstreams: [str],
-    default_servers: [str],
-    now_ns: u64,
-    upstream_timeout_ns: u64,
-    overall_timeout_ns: u64,
-) -> AsyncDnsUpstream needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+pub fn async_dns_test_start( query: [u8], upstreams: [str], default_servers: [str], now_ns: u64, upstream_timeout_ns: u64, overall_timeout_ns: u64, ) -> AsyncDnsUpstream needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     let d = async_dns_build_common(query, upstreams, default_servers, "", true, upstream_timeout_ns, overall_timeout_ns, true)
     let _ = async_dns_launch(mut d, now_ns)
     d
 }
 
-pub fn async_dns_test_connect_ready(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+pub fn async_dns_test_connect_ready(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     if d.phase != .Connecting || !d.sim_mode {
         return .InProgress
     }
@@ -1531,7 +1505,7 @@ pub fn async_dns_test_connect_ready(mut d: AsyncDnsUpstream, now_ns: u64) -> Asy
     .InProgress
 }
 
-pub fn async_dns_test_tls_established(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+pub fn async_dns_test_tls_established(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     if d.phase != .TlsHandshake || !d.sim_mode {
         return .InProgress
     }
@@ -1553,7 +1527,7 @@ pub fn async_dns_test_tls_established(mut d: AsyncDnsUpstream, now_ns: u64) -> A
     .InProgress
 }
 
-pub fn async_dns_test_feed(mut d: AsyncDnsUpstream, data: [u8], now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+pub fn async_dns_test_feed(mut d: AsyncDnsUpstream, data: [u8], now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     if !d.sim_mode || d.phase != .Receiving {
         return .InProgress
     }
@@ -1567,7 +1541,7 @@ pub fn async_dns_test_feed(mut d: AsyncDnsUpstream, data: [u8], now_ns: u64) -> 
     async_dns_eval_parser(mut d, now_ns)
 }
 
-pub fn async_dns_test_bootstrap_reply(mut d: AsyncDnsUpstream, datagram: [u8], now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+pub fn async_dns_test_bootstrap_reply(mut d: AsyncDnsUpstream, datagram: [u8], now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     if !d.sim_mode || d.phase != .Bootstrapping {
         return .InProgress
     }
@@ -1580,7 +1554,7 @@ pub fn async_dns_test_bootstrap_reply(mut d: AsyncDnsUpstream, datagram: [u8], n
     async_dns_handle_bootstrap_datagram(mut d, datagram, now_ns)
 }
 
-pub fn async_dns_test_fail_current(mut d: AsyncDnsUpstream, err: AsyncDnsError, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+pub fn async_dns_test_fail_current(mut d: AsyncDnsUpstream, err: AsyncDnsError, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     if d.phase == .Done || d.phase == .Failed {
         return if d.phase == .Done { .Done } else { .Failed }
     }
@@ -1601,23 +1575,23 @@ pub fn async_dns_test_attach_roots(mut d: AsyncDnsUpstream, h: u64) {
 
 
 
-pub fn AsyncDnsUpstream.test_connect_ready(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+pub fn AsyncDnsUpstream.test_connect_ready(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     async_dns_test_connect_ready(mut d, now_ns)
 }
 
-pub fn AsyncDnsUpstream.test_tls_established(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+pub fn AsyncDnsUpstream.test_tls_established(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     async_dns_test_tls_established(mut d, now_ns)
 }
 
-pub fn AsyncDnsUpstream.test_feed(mut d: AsyncDnsUpstream, data: [u8], now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+pub fn AsyncDnsUpstream.test_feed(mut d: AsyncDnsUpstream, data: [u8], now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     async_dns_test_feed(mut d, data, now_ns)
 }
 
-pub fn AsyncDnsUpstream.test_bootstrap_reply(mut d: AsyncDnsUpstream, datagram: [u8], now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+pub fn AsyncDnsUpstream.test_bootstrap_reply(mut d: AsyncDnsUpstream, datagram: [u8], now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     async_dns_test_bootstrap_reply(mut d, datagram, now_ns)
 }
 
-pub fn AsyncDnsUpstream.test_fail_current(mut d: AsyncDnsUpstream, err: AsyncDnsError, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+pub fn AsyncDnsUpstream.test_fail_current(mut d: AsyncDnsUpstream, err: AsyncDnsError, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     async_dns_test_fail_current(mut d, err, now_ns)
 }
 

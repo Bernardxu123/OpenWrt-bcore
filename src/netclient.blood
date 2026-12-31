@@ -4,7 +4,7 @@ namespace bcore
 // provider refreshes and encrypted DNS upstreams. Reuses the pure-Blood
 // HTTP/1.1 codecs (http_client.blood) and TLS 1.3 client (tls13.blood).
 
-priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+priv fn close_raw_fd(raw: i32) needs { std.sys.Net, std.os.Libc } {
     if raw >= 0 {
         let f = std.os.from_raw(raw)
         std.sys.Net.close_quiet(move f)
@@ -61,12 +61,12 @@ pub struct SyncConn {
     pub ready: Vec<std.sys.PollEvent>
 }
 
-pub fn SyncConn.close(mut c: SyncConn) needs { std.sys.Net, std.sys.Poll } {
+pub fn SyncConn.close(mut c: SyncConn) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     close_raw_fd(c.raw)
     std.sys.Poll.close(mut c.poll) ?? ()
 }
 
-pub fn connect_sync(saddr: std.sys.SocketAddr, deadline_ns: u64) -> Option<SyncConn> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn connect_sync(saddr: std.sys.SocketAddr, deadline_ns: u64) -> Option<SyncConn> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
     let poll = try { std.sys.Poll.open()? } catch { std.sys.IoError { kind: _, path: _ } => return .None }
     let timers = std.sys.TimerHeap.new()
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
@@ -116,7 +116,7 @@ pub fn connect_sync(saddr: std.sys.SocketAddr, deadline_ns: u64) -> Option<SyncC
     }
 }
 
-priv fn raw_send_once(raw: i32, tx: std.bytes.Bytes, off: u64) -> i32 needs { std.sys.Net } {
+priv fn raw_send_once(raw: i32, tx: std.bytes.Bytes, off: u64) -> i32 needs { std.sys.Net, std.os.Libc } {
     let f = std.os.from_raw(raw)
     let out: i32 = try {
         std.sys.Net.send_from(f, tx, off)?.to_i32()
@@ -130,7 +130,7 @@ priv fn raw_send_once(raw: i32, tx: std.bytes.Bytes, off: u64) -> i32 needs { st
     out
 }
 
-priv fn raw_recv_once(raw: i32, mut dst: std.bytes.Bytes, max_bytes: u64) -> i32 needs { std.sys.Net } {
+priv fn raw_recv_once(raw: i32, mut dst: std.bytes.Bytes, max_bytes: u64) -> i32 needs { std.sys.Net, std.os.Libc } {
     let f = std.os.from_raw(raw)
     let out: i32 = try {
         std.sys.Net.recv_upto(f, mut dst, max_bytes)?.to_i32()
@@ -144,7 +144,7 @@ priv fn raw_recv_once(raw: i32, mut dst: std.bytes.Bytes, max_bytes: u64) -> i32
     out
 }
 
-pub fn conn_write_all(mut c: SyncConn, data: [u8], deadline_ns: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+pub fn conn_write_all(mut c: SyncConn, data: [u8], deadline_ns: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.os.Libc } {
     if data.len == 0u64 {
         return true
     }
@@ -172,7 +172,7 @@ pub fn conn_write_all(mut c: SyncConn, data: [u8], deadline_ns: u64) -> bool nee
     ok
 }
 
-pub fn conn_read_once(mut c: SyncConn, mut dst: std.bytes.Bytes, max_bytes: u64, deadline_ns: u64) -> i32 needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+pub fn conn_read_once(mut c: SyncConn, mut dst: std.bytes.Bytes, max_bytes: u64, deadline_ns: u64) -> i32 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.os.Libc } {
     // Returns >0 bytes read, 0 on EOF, -1 on timeout, -2 on error.
     if !register_read(mut c.poll, c.raw) {
         return -2

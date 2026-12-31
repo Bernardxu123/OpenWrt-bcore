@@ -741,7 +741,7 @@ priv fn map_entries_keys(doc: yaml.Doc, map_id: yaml.NodeId) -> Vec<(str, yaml.N
 }
 
 pub fn parse_config_yaml(text: str) -> CoreConfig fails { yaml.Error } {
-    let doc = yaml.parse(text)?
+    let doc = yaml.Doc.parse(text)?
     let cfg = CoreConfig {
         mode: "rule",
         log_level: "warning",
@@ -1221,7 +1221,7 @@ pub fn load_proxy_providers(mut cfg: CoreConfig, work_dir: str) needs { std.sys.
         }
         let .Some(text) = text_opt else { continue }
         let doc_opt: Option<yaml.Doc> = try {
-            .Some(yaml.parse(text)?)
+            .Some(yaml.Doc.parse(text)?)
         } catch {
             yaml.Error { .. } => {
                 std.sys.Stdio.eprintln("bcore: provider yaml parse failed: ${pp.name}")
