@@ -1,0 +1,1891 @@
+namespace bcore
+
+// Provider refresh support for runtime proxy/rule providers:
+//   * non-blocking HTTPS/HTTP provider fetcher (direct or through the local
+//     mixed-port HTTP CONNECT proxy), driven by poll events only;
+//   * strict size/deadline limits and bounded response buffers;
+//   * pure body validators, atomic cache replacement and rollback protection;
+//   * immutable hot-swap snapshots, deterministic diffs and group repair that
+//     never leaves dangling group/selection references.
+//
+// Pure Blood, no external libraries.  No blocking net calls are performed by
+// AsyncProviderFetch: only connect_start/connect_finish/recv_upto/send_from and
+// set_nonblocking are used.  DNS resolution is deliberately external: a direct
+// fetch starts from caller-supplied SocketAddrs; a redirect to another host
+// returns AsyncProviderStep.NeedResolve { host, port } so the caller can resolve
+// (or use a cache) and call provide_addrs() without blocking this state machine.
+// The overall deadline is fixed at prepare_provider_fetch() time, so time spent
+// resolving before provide_addrs() is counted against the deadline.
+
+pub const PROVIDER_PROXY_DEFAULT_MAX_BYTES: u64 = 4_194_304u64
+pub const PROVIDER_RULE_DEFAULT_MAX_BYTES: u64 = 16_777_216u64
+pub const PROVIDER_DEFAULT_TIMEOUT_MS: u32 = 10_000u32
+pub const PROVIDER_DEFAULT_REDIRECT_LIMIT: u32 = 5u32
+// Bound for raw response buffering: decoded body (max_bytes) + max HTTP header
+// (64 KiB) + conservative chunked framing / TLS record slack.  A server that
+// streams more than this is rejected before unbounded memory is consumed.
+pub const PROVIDER_RESPONSE_SLACK_BYTES: u64 = 262_144u64
+pub const PROVIDER_CONNECT_MAX_HEADER_BYTES: u64 = 65_536u64
+const PROVIDER_FETCH_LOOP_GUARD: u32 = 64u32
+const PROVIDER_IO_CHUNK: u64 = 16_384u64
+
+@derive(Copy, Eq)
+pub enum ProviderSyncError {
+    BadConfig
+    BadUrl
+    UnsupportedScheme
+    InvalidKind
+    InvalidProxyHost
+    TrustStoreMissing
+    ConnectFailed
+    ProxyUnavailable
+    ProxyConnectFailed { status: u16 }
+    ProxyHandshakeTooLarge
+    TlsFailed
+    HttpError
+    BadStatus { status: u16 }
+    TooLarge
+    TooManyRedirects
+    Timeout
+    Truncated
+    IoFailed
+    InvalidUtf8
+    InvalidYaml
+    InvalidProxyList
+    InvalidProviderEntry
+    DuplicateNode
+    InvalidMrs
+    UnsupportedFormat
+    CacheWriteFailed
+}
+
+pub fn provider_sync_error_msg(e: ProviderSyncError) -> str {
+    match e {
+        .BadConfig => "bad provider fetch configuration",
+        .BadUrl => "bad provider url",
+        .UnsupportedScheme => "unsupported provider url scheme",
+        .InvalidKind => "invalid provider kind (expected proxy or rule)",
+        .InvalidProxyHost => "proxy host must be an IP literal or localhost",
+        .TrustStoreMissing => "trust store handle required unless skip_verify is enabled",
+        .ConnectFailed => "provider connect failed",
+        .ProxyUnavailable => "local proxy unavailable",
+        .ProxyConnectFailed { status } => "proxy CONNECT failed with status $status",
+        .ProxyHandshakeTooLarge => "proxy CONNECT response too large or malformed",
+        .TlsFailed => "provider TLS handshake failed",
+        .HttpError => "malformed provider HTTP response",
+        .BadStatus { status } => "provider HTTP status $status",
+        .TooLarge => "provider response exceeds max_bytes",
+        .TooManyRedirects => "provider redirect limit exceeded",
+        .Timeout => "provider fetch timed out",
+        .Truncated => "provider response truncated",
+        .IoFailed => "provider network I/O failed",
+        .InvalidUtf8 => "provider body is not valid utf-8",
+        .InvalidYaml => "provider yaml parse failed",
+        .InvalidProxyList => "provider yaml has no valid proxies list",
+        .InvalidProviderEntry => "provider yaml contains an invalid proxy entry",
+        .DuplicateNode => "provider yaml contains duplicate node names",
+        .InvalidMrs => "provider mrs body is invalid",
+        .UnsupportedFormat => "unsupported rule-provider format (only mrs is supported)",
+        .CacheWriteFailed => "provider cache write failed",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ProviderKind {
+    Proxy
+    Rule
+}
+
+pub fn parse_provider_kind(kind: str) -> Option<ProviderKind> {
+    let k = std.text.ascii_lower_str(kind.trim())
+    if k == "proxy" {
+        .Some(.Proxy)
+    } else if k == "rule" {
+        .Some(.Rule)
+    } else {
+        .None
+    }
+}
+
+pub fn provider_default_max_bytes(kind: str) -> u64 {
+    match parse_provider_kind(kind) {
+        .Some(.Proxy) => PROVIDER_PROXY_DEFAULT_MAX_BYTES,
+        .Some(.Rule) => PROVIDER_RULE_DEFAULT_MAX_BYTES,
+        .None => 0u64,
+    }
+}
+
+pub fn provider_effective_max_bytes(kind: str, override_max: u64) -> u64 {
+    if override_max > 0u64 {
+        override_max
+    } else {
+        provider_default_max_bytes(kind)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ProxyVia: local mixed-port HTTP CONNECT tunnel
+// ---------------------------------------------------------------------------
+
+pub struct ProxyVia {
+    pub host: str
+    pub port: u16
+    pub username: str
+    pub password: str
+}
+
+pub fn ProxyVia.local(port: u16) -> ProxyVia {
+    ProxyVia { host: "127.0.0.1".clone(), port: port, username: "", password: "" }
+}
+
+pub fn ProxyVia.with_auth(host: str, port: u16, username: str, password: str) -> ProxyVia {
+    ProxyVia { host: host.clone(), port: port, username: username.clone(), password: password.clone() }
+}
+
+pub fn parse_proxy_via_addr(via: ProxyVia) -> Option<std.sys.SocketAddr> {
+    let raw = via.host.trim()
+    let host = if raw.starts_with("[") && raw.ends_with("]") && raw.len() >= 2u64 {
+        raw[1u64..raw.len() - 1u64].clone()
+    } else {
+        raw.clone()
+    }
+    if std.text.eq_ignore_ascii_case(host, "localhost") {
+        return .Some(std.sys.SocketAddr.localhost(via.port))
+    }
+    let v4_opt: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse(host)?, via.port))
+    } catch {
+        std.Malformed { at: _ } => .None,
+    }
+    if v4_opt is .Some(sa) {
+        return .Some(sa)
+    }
+    let v6_opt: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.v6(std.sys.Ipv6Addr.parse(host)?, via.port))
+    } catch {
+        std.Malformed { at: _ } => .None,
+    }
+    v6_opt
+}
+
+pub fn provider_target_addr(host: str, port: u16) -> TargetAddr {
+    let v4_opt: Option<std.sys.Ipv4Addr> = try {
+        .Some(std.sys.Ipv4Addr.parse(host)?)
+    } catch {
+        std.Malformed { at: _ } => .None,
+    }
+    if v4_opt is .Some(ip4) {
+        return TargetAddr { host: .V4 { addr: ip4 }, port: port }
+    }
+    let v6_opt: Option<std.sys.Ipv6Addr> = try {
+        .Some(std.sys.Ipv6Addr.parse(host)?)
+    } catch {
+        std.Malformed { at: _ } => .None,
+    }
+    if v6_opt is .Some(ip6) {
+        return TargetAddr { host: .V6 { addr: ip6 }, port: port }
+    }
+    TargetAddr { host: .Domain { name: host.clone() }, port: port }
+}
+
+/// Pure helper: build the HTTP CONNECT request bytes sent to the local mixed
+/// listener for `host:port` (includes Proxy-Authorization when username is
+/// non-empty, Host header, and optional extra headers).
+pub fn build_provider_connect_request(host: str, port: u16, username: str, password: str) -> Vec<u8> {
+    let target = provider_target_addr(host, port)
+    build_http_connect_request(target, username, password, [])
+}
+
+pub enum ProviderConnectParse {
+    NeedMore
+    Connected { status: u16, consumed: u64, rest: Vec<u8> }
+    Failed { status: u16 }
+}
+
+/// Bounded HTTP CONNECT response parser.  `Connected.rest` holds any bytes
+/// received after the CONNECT header terminator (sticky early TLS bytes) that
+/// must be retained as the start of the tunneled stream.
+pub fn parse_provider_connect_response(buf: [u8]) -> ProviderConnectParse {
+    match parse_http_connect_response(buf) {
+        .NeedMore => .NeedMore,
+        .Connected { status, consumed } => {
+            let rest: Vec<u8> = if consumed <= buf.len {
+                buf[consumed..buf.len].to_vec()
+            } else {
+                []
+            }
+            .Connected { status: status, consumed: consumed, rest: move rest }
+        },
+        .Failed { status } => .Failed { status: status },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure HTTP response / redirect helpers
+// ---------------------------------------------------------------------------
+
+pub enum ProviderHttpParse {
+    NeedMore
+    Complete { status: u16, body: Vec<u8>, content_type: str, location: str }
+    TooLarge
+    BadHttp
+}
+
+pub fn parse_provider_http_response(buf: [u8], max_body: u64) -> ProviderHttpParse {
+    let parsed: Option<HttpResponse> = try {
+        parse_http_response(buf, max_body)?
+    } catch {
+        err => match err {
+            HttpClientError.BodyTooLarge => return .TooLarge,
+            HttpClientError.HeaderTooLarge => return .BadHttp,
+            _ => return .BadHttp,
+        },
+    }
+    match parsed {
+        .None => .NeedMore,
+        .Some(resp) => {
+            if resp.body.len() > max_body {
+                return .TooLarge
+            }
+            let status = resp.status
+            let body = std.mem.replace(mut resp.body, [])
+            let content_type = resp.content_type.clone()
+            let location = resp.location.clone()
+            .Complete { status: status, body: move body, content_type: move content_type, location: move location }
+        },
+    }
+}
+
+/// Pure redirect resolver.  `redirects_used` is the number of redirects
+/// already followed; following is rejected once it reaches `redirect_limit`.
+pub fn resolve_provider_redirect(current: HttpUrl, location: str, redirects_used: u32, redirect_limit: u32) -> HttpUrl fails { ProviderSyncError } {
+    if redirects_used >= redirect_limit {
+        fail .TooManyRedirects
+    }
+    let next = try {
+        resolve_http_redirect(current, location)?
+    } catch {
+        err => match err {
+            HttpClientError.TooManyRedirects => fail .TooManyRedirects,
+            HttpClientError.UnsupportedScheme => fail .UnsupportedScheme,
+            _ => fail .BadUrl,
+        },
+    }
+    if next.scheme != "http" && next.scheme != "https" {
+        fail .UnsupportedScheme
+    }
+    next
+}
+
+pub fn format_http_url(u: HttpUrl) -> str {
+    let host_part = if u.host.contains(":") {
+        "[${u.host}]"
+    } else {
+        u.host.clone()
+    }
+    let default_port = (u.scheme == "http" && u.port == 80u16) || (u.scheme == "https" && u.port == 443u16)
+    let path = if u.path.is_empty() { "/".clone() } else { u.path.clone() }
+    if default_port {
+        "${u.scheme}://${host_part}${path}"
+    } else {
+        "${u.scheme}://${host_part}:${u.port}${path}"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure provider body validators
+// ---------------------------------------------------------------------------
+
+pub fn validate_proxy_provider_body(body: [u8]) -> Vec<ProxyNodeConfig> fails { ProviderSyncError } {
+    let text = try {
+        std.text.from_utf8_slice(body)?
+    } catch {
+        std.Malformed { at: _ } => fail .InvalidUtf8,
+    }
+    let doc = try {
+        yaml.parse(text)?
+    } catch {
+        yaml.Error { .. } => fail .InvalidYaml,
+    }
+    let .Some(root_raw) = doc.doc_root(0u64) else { fail .InvalidYaml }
+    let root = doc.resolve(root_raw) ?? root_raw
+    if doc.kind(root) != yaml.NodeKind.Map {
+        fail .InvalidYaml
+    }
+    let .Some(proxies_raw) = doc.get(root, "proxies") else { fail .InvalidProxyList }
+    let proxies_node = doc.resolve(proxies_raw) ?? proxies_raw
+    if doc.kind(proxies_node) != yaml.NodeKind.Seq {
+        fail .InvalidProxyList
+    }
+    let cfg = try {
+        parse_config_yaml(text)?
+    } catch {
+        yaml.Error { .. } => fail .InvalidYaml,
+    }
+    let names: Set<str> = Set.new()
+    for i in 0..cfg.proxies.len() {
+        let n = cfg.proxies[i]
+        if n.name.trim().is_empty() || n.kind.is_empty() || n.server.is_empty() || n.port == 0u16 {
+            fail .InvalidProviderEntry
+        }
+        if names.contains(n.name) {
+            fail .DuplicateNode
+        }
+        let _ = names.insert(n.name.clone())
+    }
+    cfg.proxies
+}
+
+/// Validate a rule-provider body.  Only the binary `.mrs` format is supported
+/// by this worker; non-mrs formats are rejected with UnsupportedFormat.
+/// Returns the number of entries in the validated set.
+pub fn validate_rule_provider_body(format: str, body: [u8]) -> u64 fails { ProviderSyncError } {
+    let fmt = std.text.ascii_lower_str(format.trim())
+    if !fmt.is_empty() && fmt != "mrs" {
+        fail .UnsupportedFormat
+    }
+    let set = try {
+        parse_mrs(body)?
+    } catch {
+        MrsError.BadMagic {} => fail .InvalidMrs,
+        MrsError.UnsupportedBehavior {} => fail .InvalidMrs,
+        MrsError.UnsupportedVersion {} => fail .InvalidMrs,
+        MrsError.Truncated {} => fail .InvalidMrs,
+        MrsError.DecompressFailed { msg: _ } => fail .InvalidMrs,
+        MrsError.CorruptTrie {} => fail .InvalidMrs,
+        MrsError.InvalidRange {} => fail .InvalidMrs,
+    }
+    match set {
+        .Domain { set: ds } => ds.count,
+        .IpCidr { set: cs } => cs.count,
+    }
+}
+
+pub fn body_signature(body: [u8]) -> str {
+    let d = std.crypto.sha256(body)
+    std.enc.hex_str(d)
+}
+
+// ---------------------------------------------------------------------------
+// Immutable snapshots, diffs, hot-swap and group repair
+// ---------------------------------------------------------------------------
+
+pub struct ProxyProviderSnapshot {
+    pub name: str
+    pub nodes: Vec<ProxyNodeConfig>
+    pub signature: str
+    pub node_fingerprints: Map<str, str>,
+    pub source_len: u64
+}
+
+pub struct RuleProviderSnapshot {
+    pub name: str
+    pub behavior: str
+    pub format: str
+    pub payload: Vec<u8>
+    pub signature: str
+    pub entry_count: u64
+}
+
+pub struct ProviderDiff {
+    pub added: Vec<str>
+    pub removed: Vec<str>
+    pub changed: Vec<str>
+}
+
+pub fn empty_provider_diff() -> ProviderDiff {
+    ProviderDiff { added: [], removed: [], changed: [] }
+}
+
+pub fn provider_diff_is_empty(d: ProviderDiff) -> bool {
+    d.added.is_empty() && d.removed.is_empty() && d.changed.is_empty()
+}
+
+priv fn push_fp_str(mut b: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    b.push_u64_be(bs.len)
+    b.push_bytes(bs)
+}
+
+priv fn push_fp_u64(mut b: std.bytes.Bytes, v: u64) {
+    b.push_u64_be(v)
+}
+
+priv fn push_fp_bool(mut b: std.bytes.Bytes, v: bool) {
+    b.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+priv fn proxy_node_fingerprint(n: ProxyNodeConfig) -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    push_fp_str(mut b, n.name)
+    push_fp_str(mut b, n.kind)
+    push_fp_str(mut b, n.server)
+    push_fp_u64(mut b, n.port.to_u64())
+    push_fp_str(mut b, n.uuid)
+    push_fp_str(mut b, n.password)
+    push_fp_bool(mut b, n.tls)
+    push_fp_str(mut b, n.sni)
+    for i in 0..n.alpn.len() {
+        push_fp_str(mut b, n.alpn[i])
+    }
+    push_fp_str(mut b, n.network)
+    push_fp_str(mut b, n.flow)
+    push_fp_str(mut b, n.obfs)
+    push_fp_str(mut b, n.client_fp)
+    push_fp_bool(mut b, n.reality)
+    push_fp_bool(mut b, n.skip_cert_verify)
+    push_fp_str(mut b, n.ca_file)
+    push_fp_bool(mut b, n.udp)
+    push_fp_str(mut b, n.cipher)
+    push_fp_str(mut b, n.ws_path)
+    push_fp_str(mut b, n.ws_host)
+    push_fp_u64(mut b, n.max_early_data.to_u64())
+    push_fp_str(mut b, n.early_data_header)
+    push_fp_u64(mut b, n.alter_id.to_u64())
+    push_fp_str(mut b, n.reality_public_key)
+    push_fp_str(mut b, n.reality_short_id)
+    push_fp_str(mut b, n.obfs_password)
+    push_fp_u64(mut b, n.obfs_min_size.to_u64())
+    push_fp_u64(mut b, n.obfs_max_size.to_u64())
+    push_fp_str(mut b, n.dialer_proxy)
+    push_fp_str(mut b, n.username)
+    push_fp_str(mut b, n.udp_relay_mode)
+    push_fp_str(mut b, n.congestion_controller)
+    push_fp_bool(mut b, n.reduce_rtt)
+    push_fp_u64(mut b, n.heartbeat_interval.to_u64())
+    push_fp_str(mut b, n.httpupgrade_opts.path)
+    push_fp_str(mut b, n.httpupgrade_opts.host)
+    for i in 0..n.httpupgrade_opts.headers.len() {
+        push_fp_str(mut b, n.httpupgrade_opts.headers[i])
+    }
+    let d = std.crypto.sha256(b.view_of())
+    std.enc.hex_str(d)
+}
+
+priv fn compile_provider_regex(pat: str) -> Option<regex.Matcher> {
+    if pat.is_empty() {
+        return .None
+    }
+    let opts = regex.CompileOptions { budget: regex.BudgetMode.Runtime }
+    try {
+        .Some(regex.Matcher.compile(pat, opts)?)
+    } catch {
+        regex.Refused { .. } => .None,
+    }
+}
+
+priv fn provider_regex_matches(re: Option<regex.Matcher>, pat: str, name: str) -> bool {
+    if pat.is_empty() {
+        return false
+    }
+    match re {
+        .Some(m) => regex.is_match(m, name),
+        .None => name.contains(pat),
+    }
+}
+
+priv fn apply_provider_name_replace(name: str, re: Option<regex.Matcher>, target: str) -> str {
+    let .Some(m) = re else { return name.clone() }
+    let .Some(sp) = regex.find(m, name) else { return name.clone() }
+    if sp.lo > sp.hi || sp.hi > name.len() {
+        return name.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(name.len() + target.len())
+    let nb = std.bytes.of_str(name)
+    let nv = nb.view_of()
+    out.push_bytes(nv[0..sp.lo])
+    out.push_str(target)
+    out.push_bytes(nv[sp.hi..nv.len])
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { at: _ } => name.clone(),
+    }
+}
+
+/// Construct a zeroed ProxyProviderConfig for callers/tests that only need a
+/// provider name (no filter/override rules).
+pub fn default_proxy_provider_config(name: str) -> ProxyProviderConfig {
+    ProxyProviderConfig {
+        name: name.clone(),
+        kind: "http".clone(),
+        path: "",
+        url: "",
+        proxy: "",
+        filter: "",
+        exclude_filter: "",
+        interval_s: 3600u32,
+        override_prefix: "",
+        override_suffix: "",
+        name_replaces: [],
+        loaded_nodes: [],
+    }
+}
+
+/// Build a new immutable proxy-provider snapshot from a fetched YAML body,
+/// applying the provider spec's filter/exclude-filter/regex name replacements,
+/// override prefix/suffix, and duplicate-name suppression (mirrors
+/// config.load_proxy_providers semantics for a single provider).
+pub fn build_proxy_provider_snapshot(name: str, spec: ProxyProviderConfig, body: [u8]) -> ProxyProviderSnapshot fails { ProviderSyncError } {
+    let raw_nodes = validate_proxy_provider_body(body)?
+    let filter_re = compile_provider_regex(spec.filter)
+    let excl_re = compile_provider_regex(spec.exclude_filter)
+    let rep_res: Vec<Option<regex.Matcher>> = []
+    for i in 0..spec.name_replaces.len() {
+        rep_res.push(compile_provider_regex(spec.name_replaces[i].pattern))
+    }
+    let nodes: Vec<ProxyNodeConfig> = []
+    let fps: Map<str, str> = Map.new()
+    let seen: Set<str> = Set.new()
+    for i in 0..raw_nodes.len() {
+        let node = raw_nodes[i].clone()
+        if node.name.is_empty() {
+            continue
+        }
+        if !spec.filter.is_empty() && !provider_regex_matches(filter_re, spec.filter, node.name) {
+            continue
+        }
+        if !spec.exclude_filter.is_empty() && provider_regex_matches(excl_re, spec.exclude_filter, node.name) {
+            continue
+        }
+        let final_name = node.name.clone()
+        let renamed = loop (r: u64 = 0u64, cur: str = final_name) {
+            if r >= spec.name_replaces.len() {
+                break cur
+            }
+            let nxt = apply_provider_name_replace(cur, rep_res[r], spec.name_replaces[r].target)
+            continue(r + 1u64, move nxt)
+        }
+        let with_affix = if !spec.override_prefix.is_empty() || !spec.override_suffix.is_empty() {
+            "${spec.override_prefix}${renamed}${spec.override_suffix}"
+        } else {
+            renamed.clone()
+        }
+        if seen.contains(with_affix) {
+            continue
+        }
+        let _ = seen.insert(with_affix.clone())
+        let mut_node = node.clone()
+        mut_node.name = with_affix.clone()
+        let fp = proxy_node_fingerprint(mut_node)
+        fps.insert(with_affix.clone(), move fp)
+        nodes.push(move mut_node)
+    }
+    let sig = body_signature(body)
+    ProxyProviderSnapshot {
+        name: name.clone(),
+        nodes: move nodes,
+        signature: move sig,
+        node_fingerprints: move fps,
+        source_len: body.len,
+    }
+}
+
+pub fn build_rule_provider_snapshot(name: str, behavior: str, format: str, body: [u8]) -> RuleProviderSnapshot fails { ProviderSyncError } {
+    let count = validate_rule_provider_body(format, body)?
+    let fmt = std.text.ascii_lower_str(format.trim())
+    let final_fmt = if fmt.is_empty() { "mrs".clone() } else { fmt }
+    let sig = body_signature(body)
+    RuleProviderSnapshot {
+        name: name.clone(),
+        behavior: behavior.clone(),
+        format: final_fmt,
+        payload: body.to_vec(),
+        signature: sig,
+        entry_count: count,
+    }
+}
+
+pub fn RuleProviderSnapshot.parse_set(s: RuleProviderSnapshot) -> MrsSet fails { ProviderSyncError } {
+    let parsed: Option<MrsSet> = try {
+        Option.Some(parse_mrs(s.payload.view_of())?)
+    } catch {
+        _ => Option.None,
+    }
+    let .Some(set) = parsed else { fail .InvalidMrs }
+    set
+}
+
+pub fn ProxyProviderSnapshot.node_names(s: ProxyProviderSnapshot) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(s.nodes.len())
+    for i in 0..s.nodes.len() {
+        out.push(s.nodes[i].name.clone())
+    }
+    out
+}
+
+pub fn ProxyProviderSnapshot.node_set(s: ProxyProviderSnapshot) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for i in 0..s.nodes.len() {
+        let _ = out.insert(s.nodes[i].name.clone())
+    }
+    out
+}
+
+priv fn sort_str_vec(mut v: Vec<str>) {
+    v.sort_by { a, b => std.text.cmp(a, b) }
+}
+
+pub fn empty_proxy_snapshot(name: str) -> ProxyProviderSnapshot {
+    ProxyProviderSnapshot {
+        name: name.clone(),
+        nodes: [],
+        signature: "",
+        node_fingerprints: Map.new(),
+        source_len: 0u64,
+    }
+}
+
+pub fn diff_proxy_snapshots(old: ProxyProviderSnapshot, new: ProxyProviderSnapshot) -> ProviderDiff {
+    let new_set: Set<str> = Set.new()
+    for i in 0..new.nodes.len() {
+        let _ = new_set.insert(new.nodes[i].name.clone())
+    }
+    let added: Vec<str> = []
+    let changed: Vec<str> = []
+    for i in 0..new.nodes.len() {
+        let nm = new.nodes[i].name.clone()
+        match old.node_fingerprints.get_view(nm) {
+            .None => added.push(nm.clone()),
+            .Some(old_fp) => {
+                let new_fp = new.node_fingerprints.get_view(nm) ?? ""
+                if old_fp != new_fp {
+                    changed.push(nm.clone())
+                }
+            },
+        }
+    }
+    let removed: Vec<str> = []
+    for i in 0..old.nodes.len() {
+        let nm = old.nodes[i].name.clone()
+        if !new_set.contains(nm) {
+            removed.push(nm.clone())
+        }
+    }
+    sort_str_vec(mut added)
+    sort_str_vec(mut removed)
+    sort_str_vec(mut changed)
+    ProviderDiff { added: move added, removed: move removed, changed: move changed }
+}
+
+pub fn diff_rule_snapshots(old: Option<RuleProviderSnapshot>, new: RuleProviderSnapshot) -> ProviderDiff {
+    let added: Vec<str> = []
+    let removed: Vec<str> = []
+    let changed: Vec<str> = []
+    match old {
+        .None => added.push(new.name.clone()),
+        .Some(o) => {
+            if o.name != new.name {
+                removed.push(o.name.clone())
+                added.push(new.name.clone())
+            } else if o.signature != new.signature {
+                changed.push(new.name.clone())
+            }
+        },
+    }
+    ProviderDiff { added: move added, removed: move removed, changed: move changed }
+}
+
+// Pure hot-swap map builders: existing maps are never mutated; a fresh Map is
+// returned.  Snapshots are immutable value objects, so open connections that
+// already cloned a ProxyNodeConfig keep using their old copy unaffected.
+pub fn hot_swap_proxy_provider(old_providers: Map<str, ProxyProviderSnapshot>, move snapshot: ProxyProviderSnapshot) -> (Map<str, ProxyProviderSnapshot>, ProviderDiff) {
+    let pname = snapshot.name.clone()
+    let old_snap = old_providers.get_cloned(pname) ?? empty_proxy_snapshot(pname.clone())
+    let diff = diff_proxy_snapshots(old_snap, snapshot)
+    let next: Map<str, ProxyProviderSnapshot> = Map.new()
+    let entries = old_providers.entries()
+    for i in 0..entries.len() {
+        let (k, v) = entries[i]
+        if k != pname {
+            let kk = k.clone()
+            let vv = v.clone()
+            next.insert(move kk, move vv)
+        }
+    }
+    next.insert(pname.clone(), move snapshot)
+    (move next, move diff)
+}
+
+pub fn hot_swap_rule_provider(old_rules: Map<str, RuleProviderSnapshot>, move snapshot: RuleProviderSnapshot) -> (Map<str, RuleProviderSnapshot>, ProviderDiff) {
+    let name = snapshot.name.clone()
+    let old_opt = old_rules.get_cloned(name)
+    let diff = diff_rule_snapshots(old_opt, snapshot)
+    let next: Map<str, RuleProviderSnapshot> = Map.new()
+    let entries = old_rules.entries()
+    for i in 0..entries.len() {
+        let (k, v) = entries[i]
+        if k != name {
+            let kk = k.clone()
+            let vv = v.clone()
+            next.insert(move kk, move vv)
+        }
+    }
+    next.insert(name.clone(), move snapshot)
+    (move next, move diff)
+}
+
+pub fn proxy_provider_valid_targets(providers: Map<str, ProxyProviderSnapshot>, groups: [ProxyGroup]) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let _ = out.insert("DIRECT".clone())
+    let _ = out.insert("REJECT".clone())
+    for i in 0..groups.len() {
+        let _ = out.insert(groups[i].name.clone())
+    }
+    let entries = providers.entries()
+    for i in 0..entries.len() {
+        let (_, snap) = entries[i]
+        for j in 0..snap.nodes.len() {
+            let _ = out.insert(snap.nodes[j].name.clone())
+        }
+    }
+    out
+}
+
+priv fn str_vec_contains(v: Vec<str>, want: str) -> bool {
+    for i in 0..v.len() {
+        if v[i] == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn clone_proxy_group(g: ProxyGroup) -> ProxyGroup {
+    ProxyGroup {
+        name: g.name.clone(),
+        kind: g.kind,
+        hidden: g.hidden,
+        lazy: g.lazy,
+        interval_s: g.interval_s,
+        timeout_ms: g.timeout_ms,
+        tolerance_ms: g.tolerance_ms,
+        expected_status: g.expected_status,
+        max_failed_times: g.max_failed_times,
+        url: g.url.clone(),
+        strategy: g.strategy.clone(),
+        members: g.members.clone(),
+        selected: g.selected.clone(),
+        fixed: g.fixed.clone(),
+    }
+}
+
+/// Repair one group against the new set of valid targets (new provider node
+/// names + surviving group names + DIRECT/REJECT).  Members that are no longer
+/// valid are removed, selected is preserved when it is still a member and
+/// otherwise falls back to the first remaining member (or "" when empty), and
+/// a fixed pin is preserved if still a member or cleared when removed.
+pub fn repair_group_for_node_set(g: ProxyGroup, valid_targets: Set<str>) -> ProxyGroup {
+    let ng = clone_proxy_group(g)
+    let members: Vec<str> = []
+    for i in 0..g.members.len() {
+        let m = g.members[i]
+        if valid_targets.contains(m) {
+            members.push(m.clone())
+        }
+    }
+    ng.members = move members
+    if ng.members.is_empty() {
+        ng.selected = ""
+        ng.fixed = .None
+        return ng
+    }
+    if ng.selected.is_empty() || !str_vec_contains(ng.members, ng.selected.clone()) {
+        ng.selected = ng.members[0].clone()
+    }
+    match ng.fixed {
+        .Some(pin) => {
+            if !str_vec_contains(ng.members, pin) {
+                ng.fixed = .None
+            }
+        },
+        .None => (),
+    }
+    ng
+}
+
+pub fn repair_groups_for_node_set(old_groups: [ProxyGroup], valid_targets: Set<str>) -> Vec<ProxyGroup> {
+    let out: Vec<ProxyGroup> = Vec.with_capacity(old_groups.len)
+    for i in 0..old_groups.len {
+        out.push(repair_group_for_node_set(old_groups[i], valid_targets))
+    }
+    out
+}
+
+pub fn repair_groups_after_hot_swap(old_groups: [ProxyGroup], new_providers: Map<str, ProxyProviderSnapshot>) -> Vec<ProxyGroup> {
+    let valid = proxy_provider_valid_targets(new_providers, old_groups)
+    repair_groups_for_node_set(old_groups, valid)
+}
+
+// ---------------------------------------------------------------------------
+// Validated body union + atomic cache commit
+// ---------------------------------------------------------------------------
+
+pub enum ValidatedProviderBody {
+    ProxyYaml { nodes: Vec<ProxyNodeConfig>, signature: str }
+    RuleMrs { payload: Vec<u8>, signature: str, entry_count: u64 }
+}
+
+pub fn validate_provider_body(kind: str, format: str, body: [u8]) -> ValidatedProviderBody fails { ProviderSyncError } {
+    let .Some(k) = parse_provider_kind(kind) else { fail .InvalidKind }
+    match k {
+        .Proxy => {
+            let nodes = validate_proxy_provider_body(body)?
+            let sig = body_signature(body)
+            ValidatedProviderBody.ProxyYaml { nodes: move nodes, signature: move sig }
+        },
+        .Rule => {
+            let count = validate_rule_provider_body(format, body)?
+            let sig = body_signature(body)
+            ValidatedProviderBody.RuleMrs { payload: body.to_vec(), signature: move sig, entry_count: count }
+        },
+    }
+}
+
+pub fn ensure_provider_parent_dir(path: str) needs { std.sys.Fs } {
+    let normalized = path.replace("\\", "/")
+    let dir = try {
+        std.path.parent(normalized)?
+    } catch {
+        std.NotFound {} => "",
+    }
+    if dir.is_empty() {
+        return
+    }
+    let exists = std.sys.Fs.exists(dir) catch { std.sys.IoError { kind: _, path: _ } => false }
+    if exists {
+        return
+    }
+    let n = dir.len()
+    for idx in 1..=n {
+        if idx == n || dir.byte(idx) == '/' || dir.byte(idx) == '\\' {
+            let part = dir[0..idx].clone()
+            let pexists = std.sys.Fs.exists(part) catch { std.sys.IoError { kind: _, path: _ } => false }
+            if !pexists {
+                try {
+                    std.sys.Fs.create_dir(part)?
+                } catch {
+                    std.sys.IoError { kind: _, path: _ } => (),
+                }
+            }
+        }
+    }
+}
+
+/// Validate first, then atomically replace the cache file:
+///   1. body must pass the proxy-YAML or rule-.mrs validator;
+///   2. parent directories are created if missing;
+///   3. body is written to `path + ".tmp"` and renamed over `path`.
+/// On any failure the previous cache file is left byte-identical and the tmp
+/// file is removed.  Uses std.sys.Fs + std.os.rename, portable to Windows dev
+/// and aarch64-linux-musl.
+pub fn commit_provider_cache(path: str, kind: str, format: str, body: [u8]) -> ValidatedProviderBody needs { std.sys.Fs, std.os.Libc } fails { ProviderSyncError } {
+    if path.trim().is_empty() {
+        fail .BadConfig
+    }
+    let validated = validate_provider_body(kind, format, body)?
+    ensure_provider_parent_dir(path)
+    let tmp = "${path}.tmp"
+    let wrote = try {
+        std.sys.Fs.write_atomic(tmp, body)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !wrote {
+        std.os.unlink_quiet(tmp)
+        fail .CacheWriteFailed
+    }
+    let renamed = try {
+        std.os.rename(tmp, path)?
+        true
+    } catch {
+        std.os.Errno { code: _ } => false,
+    }
+    if !renamed {
+        std.os.unlink_quiet(tmp)
+        fail .CacheWriteFailed
+    }
+    validated
+}
+
+pub fn load_provider_trust_handle(ca_file: str) -> u64 needs { std.sys.Fs, std.sys.TlsRoots } fails { ProviderSyncError } {
+    let store = try {
+        load_trust_store(ca_file)?
+    } catch {
+        _ => fail .TlsFailed,
+    }
+    match std.hot.try_box_new<tls.TrustStore>(store) {
+        .Ok(h) => h,
+        .Err(orig) => {
+            let _ = orig
+            fail .TlsFailed
+        },
+    }
+}
+
+/// Release a trust-store handle returned by load_provider_trust_handle().
+/// Do not call this while any fetch using the handle is still alive.
+pub fn drop_provider_trust_handle(handle: u64) {
+    if handle == 0u64 {
+        return
+    }
+    let _ = std.hot.try_box_drop<tls.TrustStore>(handle)
+}
+
+// ---------------------------------------------------------------------------
+// Non-blocking provider fetch state machine
+// ---------------------------------------------------------------------------
+
+pub struct ProviderFetchConfig {
+    pub url: str
+    pub cache_path: str
+    pub kind: str
+    pub max_bytes: u64,
+    pub timeout_ms: u32,
+    pub redirect_limit: u32,
+    pub ca_file: str,
+    pub skip_verify: bool,
+}
+
+pub fn ProviderFetchConfig.defaults(url: str, cache_path: str, kind: str) -> ProviderFetchConfig {
+    ProviderFetchConfig {
+        url: url.clone(),
+        cache_path: cache_path.clone(),
+        kind: kind.clone(),
+        max_bytes: 0u64,
+        timeout_ms: 0u32,
+        redirect_limit: 0u32,
+        ca_file: "",
+        skip_verify: false,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ProviderFetchPhase {
+    Init
+    Connecting
+    ProxyConnectSending
+    ProxyConnectReading
+    TlsHandshake
+    RequestSending
+    ReadingResponse
+    NeedResolve
+    Done
+    Failed
+}
+
+pub enum AsyncProviderStep {
+    Pending
+    NeedResolve { host: str, port: u16 }
+    Done { body: Vec<u8>, status: u16, content_type: str, final_url: str, redirects: u32 }
+    Failed { error: ProviderSyncError }
+}
+
+pub struct AsyncProviderFetch {
+    pub fd: i32
+    pub phase: ProviderFetchPhase
+    pub max_bytes: u64
+    pub deadline_ns: u64
+    pub redirects: u32
+    pub last_error: Option<ProviderSyncError>
+    cfg: ProviderFetchConfig
+    kind: ProviderKind
+    url: HttpUrl
+    via_proxy: Option<ProxyVia>
+    proxy_addr: Option<std.sys.SocketAddr>
+    tunneled: bool
+    addrs: Vec<std.sys.SocketAddr>
+    addr_idx: u64
+    resolve_host: str
+    resolve_port: u16
+    redirect_limit: u32
+    roots_handle: u64
+    seed: [u8; 32]
+    tls_handle: u64
+    outbox: std.bytes.Bytes
+    outbox_off: u64
+    wire_rx: std.bytes.Bytes
+    resp_buf: std.bytes.Bytes
+    proxy_buf: std.bytes.Bytes
+    peer_eof: bool
+}
+
+priv fn clone_provider_url(u: HttpUrl) -> HttpUrl {
+    HttpUrl { scheme: u.scheme.clone(), host: u.host.clone(), port: u.port, path: u.path.clone() }
+}
+
+priv fn provider_response_cap(max_bytes: u64) -> u64 {
+    let extra = HTTP_MAX_HEADER_BYTES + PROVIDER_RESPONSE_SLACK_BYTES
+    if max_bytes > std.u64.MAX - extra {
+        std.u64.MAX
+    } else {
+        max_bytes + extra
+    }
+}
+
+priv fn provider_fetch_outbox_pending(f: AsyncProviderFetch) -> bool {
+    f.outbox_off < f.outbox.len()
+}
+
+priv fn queue_provider_outbox(mut f: AsyncProviderFetch, data: [u8]) {
+    if data.len == 0u64 {
+        return
+    }
+    if f.outbox_off > 0u64 {
+        let off = f.outbox_off
+        f.outbox.consume(off)
+        f.outbox_off = 0u64
+    }
+    f.outbox.push_bytes(data)
+}
+
+priv fn derive_hop_seed(base: [u8; 32], hop: u32, host: str) -> [u8; 32] {
+    let b = std.bytes.Bytes.with_capacity(32u64 + 4u64 + host.len())
+    b.push_bytes(base)
+    b.push_u32_be(hop)
+    let hb: [u8] = host
+    b.push_bytes(hb)
+    std.crypto.sha256(b.view_of())
+}
+
+/// Prepare a fetch state machine.  No network I/O occurs here.  `now_ns` is
+/// the caller's monotonic clock base for the single overall deadline;
+/// `addrs` may be empty for direct mode, in which case the machine starts in
+/// NeedResolve and emits NeedResolve on the first on_event call.  For proxy
+/// mode `addrs` is ignored for the initial hop (the local mixed listener is
+/// dialed directly); redirects stay inside the same tunnel.
+pub fn prepare_provider_fetch(cfg: ProviderFetchConfig, addrs: Vec<std.sys.SocketAddr>, roots_handle: u64, seed: [u8; 32], now_ns: u64, via_proxy: Option<ProxyVia>) -> AsyncProviderFetch fails { ProviderSyncError } {
+    let .Some(kind) = parse_provider_kind(cfg.kind) else { fail .InvalidKind }
+    let url = try {
+        parse_http_url(cfg.url)?
+    } catch {
+        err => match err {
+            HttpClientError.UnsupportedScheme => fail .UnsupportedScheme,
+            _ => fail .BadUrl,
+        },
+    }
+    if url.scheme != "http" && url.scheme != "https" {
+        fail .UnsupportedScheme
+    }
+    if url.scheme == "https" && !cfg.skip_verify && roots_handle == 0u64 {
+        fail .TrustStoreMissing
+    }
+    let max_bytes = provider_effective_max_bytes(cfg.kind, cfg.max_bytes)
+    if max_bytes == 0u64 {
+        fail .InvalidKind
+    }
+    let timeout_ms: u64 = if cfg.timeout_ms == 0u32 { PROVIDER_DEFAULT_TIMEOUT_MS.to_u64() } else { cfg.timeout_ms.to_u64() }
+    let timeout_ns = timeout_ms * 1_000_000u64
+    let deadline = if now_ns > std.u64.MAX - timeout_ns { std.u64.MAX } else { now_ns + timeout_ns }
+    let redirect_limit = if cfg.redirect_limit == 0u32 { PROVIDER_DEFAULT_REDIRECT_LIMIT } else { cfg.redirect_limit }
+    let proxy_addr_opt: Option<std.sys.SocketAddr> = match via_proxy {
+        .Some(via) => {
+            let .Some(pa) = parse_proxy_via_addr(via) else { fail .InvalidProxyHost }
+            .Some(pa)
+        },
+        .None => .None,
+    }
+    let init_phase = if via_proxy is .Some(_) || !addrs.is_empty() {
+        ProviderFetchPhase.Init
+    } else {
+        ProviderFetchPhase.NeedResolve
+    }
+    let resolve_host = if init_phase == .NeedResolve { url.host.clone() } else { "" }
+    let resolve_port = if init_phase == .NeedResolve { url.port } else { 0u16 }
+    AsyncProviderFetch {
+        fd: -1,
+        phase: init_phase,
+        max_bytes: max_bytes,
+        deadline_ns: deadline,
+        redirects: 0u32,
+        last_error: .None,
+        kind: kind,
+        url: url,
+        via_proxy: via_proxy.clone(),
+        proxy_addr: proxy_addr_opt,
+        tunneled: false,
+        addrs: addrs.clone(),
+        addr_idx: 0u64,
+        resolve_host: resolve_host,
+        resolve_port: resolve_port,
+        redirect_limit: redirect_limit,
+        roots_handle: roots_handle,
+        seed: seed,
+        tls_handle: 0u64,
+        outbox: std.bytes.Bytes.with_capacity(1024u64),
+        outbox_off: 0u64,
+        wire_rx: std.bytes.Bytes.with_capacity(16_384u64),
+        resp_buf: std.bytes.Bytes.with_capacity(4096u64),
+        proxy_buf: std.bytes.Bytes.with_capacity(1024u64),
+        peer_eof: false,
+        cfg: cfg.clone(),
+    }
+}
+
+priv fn close_provider_fd(fd: i32) needs { std.sys.Net } {
+    if fd >= 0 {
+        let f = std.os.from_raw(fd)
+        std.sys.Net.close_quiet(move f)
+    }
+}
+
+priv fn close_provider_connection(mut f: AsyncProviderFetch) needs { std.sys.Net } {
+    if f.fd >= 0 {
+        close_provider_fd(f.fd)
+        f.fd = -1
+    }
+    if f.tls_handle != 0u64 {
+        tls13_box_drop(f.tls_handle)
+        f.tls_handle = 0u64
+    }
+    f.outbox.clear()
+    f.outbox_off = 0u64
+    f.wire_rx.clear()
+    f.resp_buf.clear()
+    f.proxy_buf.clear()
+    f.peer_eof = false
+    f.tunneled = false
+}
+
+/// Abort/cancel a fetch and release its socket/TLS resources idempotently.
+pub fn AsyncProviderFetch.abort(mut f: AsyncProviderFetch) needs { std.sys.Net } {
+    if f.phase != .Done && f.phase != .Failed {
+        close_provider_connection(mut f)
+        f.phase = .Failed
+        f.last_error = .Some(ProviderSyncError.BadConfig)
+    } else {
+        close_provider_connection(mut f)
+    }
+}
+
+pub fn AsyncProviderFetch.current_url(f: AsyncProviderFetch) -> str {
+    format_http_url(f.url)
+}
+
+pub fn AsyncProviderFetch.want_write(f: AsyncProviderFetch) -> bool {
+    match f.phase {
+        .Connecting => true,
+        .ProxyConnectSending => true,
+        .TlsHandshake => provider_fetch_outbox_pending(f),
+        .RequestSending => true,
+        .ReadingResponse => provider_fetch_outbox_pending(f),
+        _ => false,
+    }
+}
+
+/// Supply resolved addresses for the current NeedResolve host.  Returns false
+/// if the machine is not waiting for addresses or the list is empty.
+pub fn AsyncProviderFetch.provide_addrs(mut f: AsyncProviderFetch, addrs: Vec<std.sys.SocketAddr>) -> bool {
+    if f.phase != .NeedResolve || addrs.is_empty() {
+        return false
+    }
+    f.addrs = addrs.clone()
+    f.addr_idx = 0u64
+    f.resolve_host = ""
+    f.resolve_port = 0u16
+    f.phase = .Init
+    true
+}
+
+priv enum FetchIo {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+priv fn step_of_io_err(err: std.sys.IoError) -> FetchIo {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+priv fn raw_send_from(fd: i32, tx: std.bytes.Bytes, from: u64) -> FetchIo needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let r: FetchIo = try {
+        let n = std.sys.Net.send_from(f, tx, from)?
+        if n == 0u64 { .Blocked } else { .Moved { n: n } }
+    } catch {
+        err => step_of_io_err(err),
+    }
+    let _ = std.os.into_raw(move f)
+    r
+}
+
+priv fn raw_recv_upto(fd: i32, mut dst: std.bytes.Bytes, max_bytes: u64) -> FetchIo needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let r: FetchIo = try {
+        let n = std.sys.Net.recv_upto(f, mut dst, max_bytes)?
+        if n == 0u64 { .Ended } else { .Moved { n: n } }
+    } catch {
+        err => step_of_io_err(err),
+    }
+    let _ = std.os.into_raw(move f)
+    r
+}
+
+priv fn set_fd_nonblocking(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    try {
+        std.sys.Net.set_nonblocking(f, true)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => (),
+    }
+    let _ = std.os.into_raw(move f)
+}
+
+priv fn flush_provider_outbox(mut f: AsyncProviderFetch) -> bool needs { std.sys.Net } {
+    if !provider_fetch_outbox_pending(f) {
+        if f.outbox.len() > 0u64 {
+            f.outbox.clear()
+            f.outbox_off = 0u64
+        }
+        return true
+    }
+    if f.fd < 0 {
+        return false
+    }
+    loop {
+        if !provider_fetch_outbox_pending(f) {
+            f.outbox.clear()
+            f.outbox_off = 0u64
+            break true
+        }
+        match raw_send_from(f.fd, f.outbox, f.outbox_off) {
+            .Moved { n } => {
+                f.outbox_off += n
+                continue
+            },
+            .Blocked => break true,
+            .Ended => break false,
+            .Failed => break false,
+        }
+    }
+}
+
+priv fn provider_request_bytes(u: HttpUrl) -> Vec<u8> {
+    let path = if u.path.is_empty() { "/".clone() } else { u.path.clone() }
+    http_build_request("GET", u.host.clone(), u.port, path, ["User-Agent: bcore/0.1", "Accept: */*"], [])
+}
+
+priv enum PhaseAction {
+    Continue
+    Pending
+    Resolve { host: str, port: u16 }
+    Done { body: Vec<u8>, status: u16, content_type: str }
+    Failed { error: ProviderSyncError }
+}
+
+priv fn provider_fail(mut f: AsyncProviderFetch, error: ProviderSyncError) -> PhaseAction needs { std.sys.Net } {
+    close_provider_connection(mut f)
+    f.phase = .Failed
+    f.last_error = .Some(error)
+    PhaseAction.Failed { error: error }
+}
+
+priv fn begin_provider_tls(mut f: AsyncProviderFetch) -> PhaseAction needs { std.sys.Clock, std.sys.Net } {
+    if f.tls_handle != 0u64 {
+        tls13_box_drop(f.tls_handle)
+        f.tls_handle = 0u64
+    }
+    let sni = f.url.host.clone()
+    let alpn: Vec<str> = ["http/1.1"]
+    let params = default_tls_params(sni, .Chrome, move alpn, f.cfg.skip_verify, f.cfg.ca_file.clone())
+    let hop = f.redirects
+    let seed = derive_hop_seed(f.seed, hop, f.url.host.clone())
+    let hs_tx = std.bytes.Bytes.with_capacity(4096u64)
+    let started: Option<Tls13Client> = try {
+        Option.Some(tls13_client_start_shared(params, f.roots_handle, seed, std.sys.Clock.wall(), mut hs_tx)?)
+    } catch {
+        _ => Option.None,
+    }
+    let .Some(tls_c) = started else {
+        return provider_fail(mut f, ProviderSyncError.TlsFailed)
+    }
+    let boxed: Option<u64> = try {
+        Option.Some(tls13_box_new(move tls_c)?)
+    } catch {
+        _ => Option.None,
+    }
+    let .Some(h) = boxed else {
+        return provider_fail(mut f, ProviderSyncError.TlsFailed)
+    }
+    f.tls_handle = h
+    queue_provider_outbox(mut f, hs_tx.view_of())
+    f.phase = .TlsHandshake
+    PhaseAction.Continue
+}
+
+priv fn begin_provider_request_plain(mut f: AsyncProviderFetch) -> PhaseAction {
+    let req = provider_request_bytes(clone_provider_url(f.url))
+    queue_provider_outbox(mut f, req.view_of())
+    f.phase = .RequestSending
+    PhaseAction.Continue
+}
+
+priv fn begin_provider_request_tls(mut f: AsyncProviderFetch) -> PhaseAction needs { std.sys.Net } {
+    if f.tls_handle == 0u64 {
+        return provider_fail(mut f, ProviderSyncError.TlsFailed)
+    }
+    let .Some(tls_c) = tls13_box_take(f.tls_handle) else {
+        return provider_fail(mut f, ProviderSyncError.TlsFailed)
+    }
+    let req = provider_request_bytes(clone_provider_url(f.url))
+    let enc = std.bytes.Bytes.with_capacity(req.len() + 256u64)
+    let sealed = try {
+        tls_c.seal(req.view_of(), mut enc)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !sealed {
+        tls13_box_abort(f.tls_handle, move tls_c)
+        f.tls_handle = 0u64
+        return provider_fail(mut f, ProviderSyncError.TlsFailed)
+    }
+    tls13_box_put(f.tls_handle, move tls_c)
+    queue_provider_outbox(mut f, enc.view_of())
+    f.phase = .RequestSending
+    PhaseAction.Continue
+}
+
+priv fn begin_provider_target_protocol(mut f: AsyncProviderFetch) -> PhaseAction needs { std.sys.Clock, std.sys.Net } {
+    if f.url.scheme == "https" {
+        begin_provider_tls(mut f)
+    } else {
+        begin_provider_request_plain(mut f)
+    }
+}
+
+priv fn after_provider_tcp_connected(mut f: AsyncProviderFetch) -> PhaseAction needs { std.sys.Clock, std.sys.Net } {
+    f.peer_eof = false
+    let need_proxy_tunnel = match f.via_proxy {
+        .Some(_) => !f.tunneled,
+        .None => false,
+    }
+    if need_proxy_tunnel {
+        let .Some(via) = f.via_proxy else { return provider_fail(mut f, ProviderSyncError.InvalidProxyHost) }
+        let req = build_provider_connect_request(f.url.host.clone(), f.url.port, via.username.clone(), via.password.clone())
+        queue_provider_outbox(mut f, req.view_of())
+        f.phase = .ProxyConnectSending
+        PhaseAction.Continue
+    } else {
+        f.tunneled = false
+        begin_provider_target_protocol(mut f)
+    }
+}
+
+priv fn connect_provider_one(mut f: AsyncProviderFetch, saddr: std.sys.SocketAddr, is_proxy: bool) -> PhaseAction needs { std.sys.Net, std.sys.Clock } {
+    let cs_opt: Option<std.os.TcpConnectStart> = try {
+        Option.Some(std.sys.Net.connect_start(saddr)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => Option.None,
+    }
+    let .Some(cs) = cs_opt else {
+        return provider_connect_failure(mut f, is_proxy)
+    }
+    match move cs {
+        .Connected { fd } => {
+            let raw = std.os.into_raw(move fd)
+            set_fd_nonblocking(raw)
+            f.fd = raw
+            after_provider_tcp_connected(mut f)
+        },
+        .InProgress { fd } => {
+            let raw = std.os.into_raw(move fd)
+            set_fd_nonblocking(raw)
+            f.fd = raw
+            f.phase = .Connecting
+            PhaseAction.Continue
+        },
+    }
+}
+
+priv fn provider_connect_failure(mut f: AsyncProviderFetch, is_proxy: bool) -> PhaseAction needs { std.sys.Net } {
+    if f.fd >= 0 {
+        close_provider_fd(f.fd)
+        f.fd = -1
+    }
+    if is_proxy {
+        return provider_fail(mut f, ProviderSyncError.ProxyUnavailable)
+    }
+    if f.addr_idx + 1u64 < f.addrs.len() {
+        f.addr_idx += 1u64
+        f.phase = .Init
+        return PhaseAction.Continue
+    }
+    provider_fail(mut f, ProviderSyncError.ConnectFailed)
+}
+
+priv fn handle_provider_init(mut f: AsyncProviderFetch) -> PhaseAction needs { std.sys.Net, std.sys.Clock } {
+    if f.via_proxy is .Some(_) {
+        match f.proxy_addr {
+            .Some(pa) => connect_provider_one(mut f, pa, true),
+            .None => provider_fail(mut f, ProviderSyncError.InvalidProxyHost),
+        }
+    } else if f.addr_idx >= f.addrs.len() {
+        f.resolve_host = f.url.host.clone()
+        f.resolve_port = f.url.port
+        f.phase = .NeedResolve
+        PhaseAction.Resolve { host: f.resolve_host.clone(), port: f.resolve_port }
+    } else {
+        let saddr = f.addrs[f.addr_idx]
+        connect_provider_one(mut f, saddr, false)
+    }
+}
+
+priv fn handle_provider_connecting(mut f: AsyncProviderFetch, readable: bool, writable: bool) -> PhaseAction needs { std.sys.Net, std.sys.Clock } {
+    if f.fd < 0 {
+        return PhaseAction.Pending
+    }
+    if !readable && !writable {
+        return PhaseAction.Pending
+    }
+    let ffd = std.os.from_raw(f.fd)
+    let state: i32 = try {
+        std.sys.Net.connect_finish(ffd)?
+        1
+    } catch {
+        err => match err.kind {
+            .WouldBlock => 0,
+            .Other(code) => if code == std.os.EINPROGRESS || code == std.os.EINTR { 0 } else { -1 },
+            _ => -1,
+        },
+    }
+    let _ = std.os.into_raw(move ffd)
+    if state == 0 {
+        return PhaseAction.Pending
+    }
+    if state < 0 {
+        let is_proxy = f.via_proxy is .Some(_) && !f.tunneled
+        return provider_connect_failure(mut f, is_proxy)
+    }
+    after_provider_tcp_connected(mut f)
+}
+
+priv fn handle_provider_proxy_sending(mut f: AsyncProviderFetch) -> PhaseAction needs { std.sys.Net } {
+    if !flush_provider_outbox(mut f) {
+        return provider_fail(mut f, ProviderSyncError.ProxyUnavailable)
+    }
+    if provider_fetch_outbox_pending(f) {
+        return PhaseAction.Pending
+    }
+    f.proxy_buf.clear()
+    f.phase = .ProxyConnectReading
+    PhaseAction.Continue
+}
+
+priv fn handle_provider_proxy_reading(mut f: AsyncProviderFetch, readable: bool) -> PhaseAction needs { std.sys.Clock, std.sys.Net } {
+    if f.fd < 0 {
+        return provider_fail(mut f, ProviderSyncError.ProxyUnavailable)
+    }
+    if !readable {
+        return PhaseAction.Pending
+    }
+    let cap = PROVIDER_CONNECT_MAX_HEADER_BYTES + 4u64
+    loop {
+        let have = f.proxy_buf.len()
+        let want = if have >= cap {
+            break
+        } else {
+            let room = cap - have
+            if room > 4096u64 { 4096u64 } else { room }
+        }
+        match raw_recv_upto(f.fd, mut f.proxy_buf, want) {
+            .Moved { n: _ } => {
+                match parse_provider_connect_response(f.proxy_buf.view_of()) {
+                    .NeedMore => {
+                        if f.proxy_buf.len() > PROVIDER_CONNECT_MAX_HEADER_BYTES {
+                            return provider_fail(mut f, ProviderSyncError.ProxyHandshakeTooLarge)
+                        }
+                        continue
+                    },
+                    .Connected { status: _, consumed: _, rest } => {
+                        let scheme = f.url.scheme.clone()
+                        if scheme == "https" {
+                            if rest.len() > 0u64 {
+                                f.wire_rx.push_bytes(rest.view_of())
+                            }
+                        } else if rest.len() > 0u64 {
+                            f.resp_buf.push_bytes(rest.view_of())
+                        }
+                        f.proxy_buf.clear()
+                        f.tunneled = true
+                        return begin_provider_target_protocol(mut f)
+                    },
+                    .Failed { status } => {
+                        if status == 0u16 {
+                            return provider_fail(mut f, ProviderSyncError.ProxyHandshakeTooLarge)
+                        }
+                        return provider_fail(mut f, ProviderSyncError.ProxyConnectFailed { status: status })
+                    },
+                }
+            },
+            .Blocked => return PhaseAction.Pending,
+            .Ended => return provider_fail(mut f, ProviderSyncError.ProxyConnectFailed { status: 0u16 }),
+            .Failed => return provider_fail(mut f, ProviderSyncError.ProxyUnavailable),
+        }
+    }
+    if f.proxy_buf.len() > PROVIDER_CONNECT_MAX_HEADER_BYTES {
+        return provider_fail(mut f, ProviderSyncError.ProxyHandshakeTooLarge)
+    }
+    PhaseAction.Pending
+}
+
+priv fn handle_provider_tls_handshake(mut f: AsyncProviderFetch, readable: bool) -> PhaseAction needs { std.sys.Net } {
+    if f.fd < 0 {
+        return provider_fail(mut f, ProviderSyncError.TlsFailed)
+    }
+    if !flush_provider_outbox(mut f) {
+        return provider_fail(mut f, ProviderSyncError.TlsFailed)
+    }
+    if readable {
+        match raw_recv_upto(f.fd, mut f.wire_rx, PROVIDER_IO_CHUNK) {
+            .Moved { n: _ } => {
+                let cap = provider_response_cap(f.max_bytes) + 131_072u64
+                if f.wire_rx.len() > cap {
+                    return provider_fail(mut f, ProviderSyncError.TooLarge)
+                }
+            },
+            .Blocked => (),
+            .Ended => f.peer_eof = true,
+            .Failed => return provider_fail(mut f, ProviderSyncError.TlsFailed),
+        }
+    }
+    if f.peer_eof && f.wire_rx.is_empty() {
+        return provider_fail(mut f, ProviderSyncError.TlsFailed)
+    }
+    if !f.wire_rx.is_empty() {
+        let .Some(tls_c) = tls13_box_take(f.tls_handle) else {
+            return provider_fail(mut f, ProviderSyncError.TlsFailed)
+        }
+        let hs_tx = std.bytes.Bytes.with_capacity(4096u64)
+        let step_opt: Option<TlsStep> = try {
+            Option.Some(tls_c.step(mut f.wire_rx, mut hs_tx)?)
+        } catch {
+            _ => Option.None,
+        }
+        let .Some(step) = step_opt else {
+            tls13_box_abort(f.tls_handle, move tls_c)
+            f.tls_handle = 0u64
+            return provider_fail(mut f, ProviderSyncError.TlsFailed)
+        }
+        if hs_tx.len() > 0u64 {
+            queue_provider_outbox(mut f, hs_tx.view_of())
+        }
+        match step {
+            .NeedMore => {
+                tls13_box_put(f.tls_handle, move tls_c)
+                if provider_fetch_outbox_pending(f) {
+                    return PhaseAction.Continue
+                }
+                if readable {
+                    return PhaseAction.Continue
+                }
+                return PhaseAction.Pending
+            },
+            .Established => {
+                tls13_box_put(f.tls_handle, move tls_c)
+                return begin_provider_request_tls(mut f)
+            },
+        }
+    }
+    if provider_fetch_outbox_pending(f) {
+        return PhaseAction.Pending
+    }
+    if readable {
+        return PhaseAction.Continue
+    }
+    PhaseAction.Pending
+}
+
+priv fn handle_provider_request_sending(mut f: AsyncProviderFetch) -> PhaseAction needs { std.sys.Net } {
+    if !flush_provider_outbox(mut f) {
+        return provider_fail(mut f, ProviderSyncError.IoFailed)
+    }
+    if provider_fetch_outbox_pending(f) {
+        return PhaseAction.Pending
+    }
+    f.phase = .ReadingResponse
+    PhaseAction.Continue
+}
+
+priv fn parse_and_handle_provider_response(mut f: AsyncProviderFetch) -> PhaseAction needs { std.sys.Net } {
+    let cap = provider_response_cap(f.max_bytes)
+    if f.resp_buf.len() > cap {
+        return provider_fail(mut f, ProviderSyncError.TooLarge)
+    }
+    match parse_provider_http_response(f.resp_buf.view_of(), f.max_bytes) {
+        .NeedMore => PhaseAction.Pending,
+        .TooLarge => provider_fail(mut f, ProviderSyncError.TooLarge),
+        .BadHttp => provider_fail(mut f, ProviderSyncError.HttpError),
+        .Complete { status, body, content_type, location } => {
+            if status >= 200u16 && status < 300u16 {
+                if body.len() > f.max_bytes {
+                    return provider_fail(mut f, ProviderSyncError.TooLarge)
+                }
+                let st = status
+                let ct = content_type
+                close_provider_connection(mut f)
+                f.phase = .Done
+                f.last_error = .None
+                return PhaseAction.Done { body: move body, status: st, content_type: move ct }
+            }
+            if http_is_redirect(status) && !location.is_empty() {
+                if f.redirects >= f.redirect_limit {
+                    return provider_fail(mut f, ProviderSyncError.TooManyRedirects)
+                }
+                let next = try {
+                    resolve_provider_redirect(clone_provider_url(f.url), location, f.redirects, f.redirect_limit)?
+                } catch {
+                    err => return provider_fail(mut f, err),
+                }
+                f.url = clone_provider_url(next)
+                f.redirects += 1u32
+                close_provider_connection(mut f)
+                if f.via_proxy is .Some(_) {
+                    f.phase = .Init
+                    return PhaseAction.Continue
+                }
+                f.resolve_host = f.url.host.clone()
+                f.resolve_port = f.url.port
+                f.phase = .NeedResolve
+                return PhaseAction.Resolve { host: f.resolve_host.clone(), port: f.resolve_port }
+            }
+            provider_fail(mut f, ProviderSyncError.BadStatus { status: status })
+        },
+    }
+}
+
+priv fn handle_provider_reading(mut f: AsyncProviderFetch, readable: bool) -> PhaseAction needs { std.sys.Net } {
+    if f.fd < 0 {
+        return provider_fail(mut f, ProviderSyncError.IoFailed)
+    }
+    if provider_fetch_outbox_pending(f) {
+        if !flush_provider_outbox(mut f) {
+            return provider_fail(mut f, ProviderSyncError.IoFailed)
+        }
+    }
+    if !readable {
+        return parse_and_handle_provider_response(mut f)
+    }
+    let tls_mode = f.tls_handle != 0u64
+    let cap = provider_response_cap(f.max_bytes)
+    let guard = 0u32
+    loop {
+        if guard >= PROVIDER_FETCH_LOOP_GUARD {
+            break
+        }
+        guard += 1u32
+        if tls_mode {
+            match raw_recv_upto(f.fd, mut f.wire_rx, PROVIDER_IO_CHUNK) {
+                .Blocked => break,
+                .Ended => {
+                    f.peer_eof = true
+                    break
+                },
+                .Failed => return provider_fail(mut f, ProviderSyncError.TlsFailed),
+                .Moved { n: _ } => {
+                    if f.wire_rx.len() > cap + 131_072u64 {
+                        return provider_fail(mut f, ProviderSyncError.TooLarge)
+                    }
+                    let .Some(tls_c) = tls13_box_take(f.tls_handle) else {
+                        return provider_fail(mut f, ProviderSyncError.TlsFailed)
+                    }
+                    let ktx = std.bytes.Bytes.with_capacity(128u64)
+                    let open_opt: Option<TlsOpenResult> = try {
+                        Option.Some(tls_c.open(mut f.wire_rx, mut f.resp_buf, mut ktx)?)
+                    } catch {
+                        _ => Option.None,
+                    }
+                    let .Some(ores) = open_opt else {
+                        tls13_box_abort(f.tls_handle, move tls_c)
+                        f.tls_handle = 0u64
+                        return provider_fail(mut f, ProviderSyncError.TlsFailed)
+                    }
+                    tls13_box_put(f.tls_handle, move tls_c)
+                    if ktx.len() > 0u64 {
+                        queue_provider_outbox(mut f, ktx.view_of())
+                    }
+                    if f.resp_buf.len() > cap {
+                        return provider_fail(mut f, ProviderSyncError.TooLarge)
+                    }
+                    if ores is .PeerClosed {
+                        f.peer_eof = true
+                    }
+                    match parse_and_handle_provider_response(mut f) {
+                        .Continue => {
+                            if f.phase != .ReadingResponse {
+                                return PhaseAction.Continue
+                            }
+                            continue
+                        },
+                        .Pending => {
+                            if f.peer_eof {
+                                return provider_fail(mut f, ProviderSyncError.Truncated)
+                            }
+                            if ores is .PeerClosed {
+                                return provider_fail(mut f, ProviderSyncError.Truncated)
+                            }
+                            continue
+                        },
+                        other => return other,
+                    }
+                },
+            }
+        } else {
+            let have = f.resp_buf.len()
+            if have >= cap {
+                return provider_fail(mut f, ProviderSyncError.TooLarge)
+            }
+            let room = cap - have
+            let want = if room > PROVIDER_IO_CHUNK { PROVIDER_IO_CHUNK } else { room }
+            match raw_recv_upto(f.fd, mut f.resp_buf, want) {
+                .Blocked => break,
+                .Ended => {
+                    f.peer_eof = true
+                    break
+                },
+                .Failed => return provider_fail(mut f, ProviderSyncError.IoFailed),
+                .Moved { n: _ } => {
+                    if f.resp_buf.len() > cap {
+                        return provider_fail(mut f, ProviderSyncError.TooLarge)
+                    }
+                    match parse_and_handle_provider_response(mut f) {
+                        .Continue => {
+                            if f.phase != .ReadingResponse {
+                                return PhaseAction.Continue
+                            }
+                            continue
+                        },
+                        .Pending => {
+                            if f.peer_eof {
+                                return provider_fail(mut f, ProviderSyncError.Truncated)
+                            }
+                            continue
+                        },
+                        other => return other,
+                    }
+                },
+            }
+        }
+    }
+    if f.peer_eof && f.resp_buf.len() == 0u64 {
+        return provider_fail(mut f, ProviderSyncError.Truncated)
+    }
+    match parse_and_handle_provider_response(mut f) {
+        .Pending => {
+            if f.peer_eof {
+                provider_fail(mut f, ProviderSyncError.Truncated)
+            } else {
+                PhaseAction.Pending
+            }
+        },
+        other => other,
+    }
+}
+
+/// Caller-supplied response bytes for the ReadingResponse phase (also useful
+/// for deterministic tests without sockets).  Appends only if the bounded
+/// buffer can hold the bytes, then runs the same parse/redirect/complete logic
+/// as socket reads.  Enforces the overall deadline too.
+pub fn AsyncProviderFetch.feed_response_bytes(mut f: AsyncProviderFetch, data: [u8], now_ns: u64) -> AsyncProviderStep needs { std.sys.Net } {
+    if f.phase == .Done {
+        return .Done { body: [], status: 0u16, content_type: "", final_url: format_http_url(f.url), redirects: f.redirects }
+    }
+    if f.phase == .Failed {
+        let err = f.last_error ?? ProviderSyncError.BadConfig
+        return .Failed { error: err }
+    }
+    if now_ns >= f.deadline_ns {
+        let _ = provider_fail(mut f, ProviderSyncError.Timeout)
+        return .Failed { error: ProviderSyncError.Timeout }
+    }
+    f.phase = .ReadingResponse
+    let cap = provider_response_cap(f.max_bytes)
+    if data.len > cap || f.resp_buf.len() > cap - data.len {
+        let _ = provider_fail(mut f, ProviderSyncError.TooLarge)
+        return .Failed { error: ProviderSyncError.TooLarge }
+    }
+    f.resp_buf.push_bytes(data)
+    match parse_and_handle_provider_response(mut f) {
+        .Pending => {
+            if f.peer_eof {
+                let _ = provider_fail(mut f, ProviderSyncError.Truncated)
+                .Failed { error: ProviderSyncError.Truncated }
+            } else {
+                .Pending
+            }
+        },
+        .Continue => .Pending,
+        .Resolve { host, port } => .NeedResolve { host: host, port: port },
+        .Done { body, status, content_type } => {
+            .Done { body: move body, status: status, content_type: move content_type, final_url: format_http_url(f.url), redirects: f.redirects }
+        },
+        .Failed { error } => .Failed { error: error },
+    }
+}
+
+/// Drive the state machine from poll events or a periodic timeout tick.
+/// Never blocks.  Caller contract:
+///   * call once after prepare_provider_fetch()/provide_addrs() to start the
+///     TCP connect, then register f.fd with poll using want_write();
+///   * after every call read f.fd and f.want_write() and update poll interest
+///     whenever fd or direction changes (a redirect/proxy hop closes the old
+///     fd and creates a new one; the proxy->TLS transition reuses the same fd);
+///   * on Pending, call periodically with (false,false,now_ns) to enforce the
+///     single overall deadline (covers stalled connects/handshakes/body);
+///   * on NeedResolve, resolve host:port and call provide_addrs() then
+///     on_event() again (deadline keeps running);
+///   * on Done/Failed/abort, f.fd == -1 and TLS resources are released.
+pub fn AsyncProviderFetch.on_event(mut f: AsyncProviderFetch, readable: bool, writable: bool, now_ns: u64) -> AsyncProviderStep needs { std.sys.Net, std.sys.Clock } {
+    if f.phase == .Done {
+        return .Done { body: [], status: 0u16, content_type: "", final_url: format_http_url(f.url), redirects: f.redirects }
+    }
+    if f.phase == .Failed {
+        let err = f.last_error ?? ProviderSyncError.BadConfig
+        return .Failed { error: err }
+    }
+    let guard = 0u32
+    loop {
+        if now_ns >= f.deadline_ns {
+            let _ = provider_fail(mut f, ProviderSyncError.Timeout)
+            return .Failed { error: ProviderSyncError.Timeout }
+        }
+        if guard >= PROVIDER_FETCH_LOOP_GUARD {
+            break
+        }
+        guard += 1u32
+        let act: PhaseAction = match f.phase {
+            .Init => handle_provider_init(mut f),
+            .Connecting => handle_provider_connecting(mut f, readable, writable),
+            .ProxyConnectSending => handle_provider_proxy_sending(mut f),
+            .ProxyConnectReading => handle_provider_proxy_reading(mut f, readable),
+            .TlsHandshake => handle_provider_tls_handshake(mut f, readable),
+            .RequestSending => handle_provider_request_sending(mut f),
+            .ReadingResponse => handle_provider_reading(mut f, readable),
+            .NeedResolve => PhaseAction.Resolve { host: f.resolve_host.clone(), port: f.resolve_port },
+            .Done => break,
+            .Failed => break,
+        }
+        match act {
+            .Continue => continue,
+            .Pending => return .Pending,
+            .Resolve { host, port } => return .NeedResolve { host: host, port: port },
+            .Done { body, status, content_type } => {
+                return .Done { body: move body, status: status, content_type: move content_type, final_url: format_http_url(f.url), redirects: f.redirects }
+            },
+            .Failed { error } => return .Failed { error: error },
+        }
+    }
+    if f.phase == .Failed {
+        .Failed { error: f.last_error ?? ProviderSyncError.BadConfig }
+    } else if f.phase == .Done {
+        .Done { body: [], status: 0u16, content_type: "", final_url: format_http_url(f.url), redirects: f.redirects }
+    } else {
+        .Pending
+    }
+}

@@ -272,7 +272,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         let cli = parse_cli_args(std.os.args().view_of())
         if cli.show_version {
-            std.sys.Stdio.write_out("Mihomo Meta bcore-0.1.0-pure-blood\n") ?? ()
+            std.sys.Stdio.write_out("Mihomo Meta bcore-0.2.0-tsubasa\n") ?? ()
             return 0u8
         }
         if !cli.probe_tls.is_empty() {
@@ -329,6 +329,7 @@ pub fn main() -> u8 {
                 return 1u8
             },
         }
+        let provider_runtime = prepare_providers(mut cfg, cli.work_dir.clone(), cli.ca_file.clone(), std.sys.Clock.now())
         load_proxy_providers(mut cfg, cli.work_dir)
         let report = validate_config(cfg)
         if !report.ok {
@@ -341,6 +342,7 @@ pub fn main() -> u8 {
             std.sys.Stdio.write_out("bcore: configuration file $cfg_path test is successful (groups=${cfg.groups.len()} rules=${cfg.rules.len()} proxies=${cfg.proxies.len()})\n") ?? ()
             return 0u8
         }
+        resolve_tsubasa_nodes(mut cfg)
         let sets = load_rule_sets(cfg, cli.work_dir)
         let bind_host = if !cfg.bind_address.is_empty() && cfg.bind_address != "*" {
             cfg.bind_address.clone()
@@ -399,6 +401,15 @@ pub fn main() -> u8 {
                 name: pp.name.clone(),
                 kind: if pp.kind.is_empty() { "File" } else { pp.kind.clone() },
                 proxies: pp.loaded_nodes.clone(),
+                url: pp.url.clone(),
+                proxy: pp.proxy.clone(),
+                interval_s: pp.interval_s,
+                status: if pp.url.is_empty() { "local" } else { "idle" },
+                last_error: "",
+                last_refresh_ns: 0u64,
+                next_refresh_ns: 0u64,
+                last_bytes: 0u64,
+                refresh_count: 0u64,
             })
         }
         let proxy_leaves: Vec<ProxyLeafInfo> = []
@@ -412,11 +423,20 @@ pub fn main() -> u8 {
                 name: rp.name.clone(),
                 behavior: rp.behavior.clone(),
                 format: rp.format.clone(),
+                url: rp.url.clone(),
+                proxy: rp.proxy.clone(),
+                interval_s: rp.interval_s,
+                status: if rp.url.is_empty() { "local" } else { "idle" },
+                last_error: "",
+                last_refresh_ns: 0u64,
+                next_refresh_ns: 0u64,
+                last_bytes: 0u64,
+                refresh_count: 0u64,
             })
         }
         let rules_copy = cfg.rules.clone()
         let proxy_map = build_proxy_map(cfg.proxies.view_of())
-        let fake_pool = FakeIpPool.new(0xc6120000u32, 16u8, cfg.dns.fake_ip_ttl)
+        let fake_pool = fake_ip_pool_from_range(cfg.dns.fake_ip_range, cfg.dns.fake_ip_ttl)
         let dns_cache = try {
             DnsCache.new(if cfg.dns.cache_max_size > 0u64 { cfg.dns.cache_max_size } else { 8192u64 })?
         } catch {
@@ -459,6 +479,7 @@ pub fn main() -> u8 {
             kill_ids: [],
             kill_all: false,
             probe_requests: [],
+            provider_refresh_requests: [],
         }
         let root_box: u64 = try {
             let loaded = load_trust_store(cli.ca_file)?
@@ -519,7 +540,15 @@ pub fn main() -> u8 {
             active_probes: Map.new(),
             probe_waiters: [],
             saved_probe_oks: [],
+            default_nameservers: cfg.dns.default_nameservers,
+            provider_runtime: move provider_runtime,
+            preconnected: Map.new(),
+            async_dns_active: 0u64,
+            provider_jobs: Map.new(),
+            proxy_snapshots: Map.new(),
+            rule_snapshots: Map.new(),
         }
+        sync_provider_summaries(mut st)
         let err = provide { std.os.Libc } {
             provide { TproxyShim } {
                 run_event_loop(mut st, api_fd, mixed_fd, dns_udp_fd, dns_tcp_fd, redir_fd, tproxy_fd)

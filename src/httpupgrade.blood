@@ -1,0 +1,244 @@
+namespace bcore
+
+// HTTPUpgrade transport handshake helpers (VLESS / VMess / Trojan network:
+// httpupgrade).  Pure Blood, uses std.crypto.sha1 and std.enc.base64.
+
+pub const HTTPUPGRADE_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+pub const HTTPUPGRADE_MAX_HEADER_BYTES: u64 = 65536u64
+
+@derive(Copy, Eq)
+pub enum HttpUpgradeError {
+    BadResponse
+    BadStatus
+    BadUpgrade
+    BadConnection
+    BadAccept
+    BadRequest
+    HeaderTooLarge
+    Truncated
+}
+
+pub struct HttpUpgradeResponse {
+    pub status: u16
+    pub consumed: u64
+    pub remaining: Vec<u8>
+}
+
+pub fn httpupgrade_accept_for_key(key: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(key.len() + 36u64)
+    buf.push_str(key)
+    buf.push_str(HTTPUPGRADE_GUID)
+    let digest = std.crypto.sha1(buf.view_of())
+    std.enc.base64_str(digest, std.enc.Base64.Standard)
+}
+
+priv fn uq_has_crlf_nul(s: str) -> bool {
+    let bs: [u8] = s
+    for i in 0..bs.len {
+        let b = bs[i]
+        if b == '\r' || b == '\n' || b == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn uq_strip_crlf_nul(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for i in 0..bs.len {
+        let b = bs[i]
+        if b != '\r' && b != '\n' && b != 0u8 {
+            out.push_byte(b)
+        }
+    }
+    try { out.into_str()? } catch { std.Malformed { at: _ } => "" }
+}
+
+priv fn uq_is_token_char(b: u8) -> bool {
+    if b >= 'a' && b <= 'z' { return true }
+    if b >= 'A' && b <= 'Z' { return true }
+    if b >= '0' && b <= '9' { return true }
+    if b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' {
+        return true
+    }
+    if b == '*' || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' {
+        return true
+    }
+    if b == '`' || b == '|' || b == '~' {
+        return true
+    }
+    false
+}
+
+priv fn uq_key_ok(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len == 0u64 { return false }
+    try {
+        let decoded = std.enc.base64_decode_vec_with(bs, std.enc.Base64.Standard, std.enc.Base64Mode.Strict)?
+        decoded.len() == 16u64
+    } catch {
+        std.Malformed { at: _ } => false
+    }
+}
+
+priv fn uq_header_ok(h: str) -> bool {
+    if h.is_empty() || uq_has_crlf_nul(h) { return false }
+    let hb: [u8] = h
+    let colon = std.bytes.find_byte(hb, 0u64, hb.len, ':')
+    if colon == 0u64 || colon >= hb.len { return false }
+    for i in 0..colon {
+        if !uq_is_token_char(hb[i]) { return false }
+    }
+    for i in colon + 1u64..hb.len {
+        let b = hb[i]
+        if b < 0x20u8 && b != '\t' { return false }
+        if b == 0x7fu8 { return false }
+    }
+    true
+}
+
+pub fn build_httpupgrade_request_with_key(host: str, path: str, extra_headers: [str], key: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let clean_host = uq_strip_crlf_nul(host).trim().clone()
+    let p_raw = uq_strip_crlf_nul(path).trim().clone()
+    let p = if p_raw.is_empty() {
+        "/".clone()
+    } else if p_raw.starts_with("/") {
+        p_raw.clone()
+    } else {
+        std.text.concat("/", p_raw)
+    }
+    out.push_str("GET ")
+    out.push_str(p)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    out.push_str(clean_host)
+    out.push_str("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n")
+    if uq_key_ok(key) {
+        out.push_str("Sec-WebSocket-Key: ")
+        out.push_str(key)
+        out.push_str("\r\n")
+    }
+    out.push_str("Sec-WebSocket-Version: 13\r\n")
+    for i in 0..extra_headers.len {
+        let h = extra_headers[i]
+        if !uq_header_ok(h) { continue }
+        out.push_str(h)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    out.into_vec()
+}
+
+pub fn build_httpupgrade_request(host: str, path: str, extra_headers: [str]) -> Vec<u8> needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(16u64)?
+    let key = std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard)
+    build_httpupgrade_request_with_key(host, path, extra_headers, key)
+}
+
+priv fn uq_trim_bytes(b: [u8]) -> [u8] {
+    // Trim ASCII spaces/tabs/CR/LF from both ends; return borrowed slice.
+    let lo = 0u64
+    let hi = b.len
+    loop {
+        if lo >= hi { break }
+        let c = b[lo]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            lo += 1u64
+        } else {
+            break
+        }
+    }
+    loop {
+        if hi <= lo { break }
+        let c = b[hi - 1u64]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            hi -= 1u64
+        } else {
+            break
+        }
+    }
+    b[lo..hi]
+}
+
+priv fn uq_contains_token(value: str, token: str) -> bool {
+    let parts = value.split(",")
+    for i in 0..parts.len() {
+        let t = parts[i].trim()
+        if std.text.eq_ignore_ascii_case(t, token) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn parse_httpupgrade_response(buf: [u8], expected_key: str) -> Option<HttpUpgradeResponse> fails { HttpUpgradeError } {
+    let hdr_end = std.bytes.find(buf, 0u64, buf.len, "\r\n\r\n")
+    if hdr_end >= buf.len {
+        if buf.len >= HTTPUPGRADE_MAX_HEADER_BYTES { fail .HeaderTooLarge }
+        return .None
+    }
+    if hdr_end + 4u64 > HTTPUPGRADE_MAX_HEADER_BYTES { fail .HeaderTooLarge }
+
+    let eol = std.bytes.find(buf, 0u64, hdr_end + 2u64, "\r\n")
+    if eol >= hdr_end + 2u64 { fail .BadResponse }
+    let status_line = buf[0..eol]
+    let status_opt = parse_http_status_code(status_line)
+    let status = match status_opt {
+        .Some(v) => v,
+        .None => fail .BadResponse,
+    }
+    if status_line.len > 12u64 && status_line[12u64] != ' ' { fail .BadResponse }
+    if status != 101u16 { fail .BadStatus }
+
+    let upgrade_ok = false
+    let connection_ok = false
+    let accept_ok = false
+    let accept_seen = false
+    let pos = eol + 2u64
+    loop {
+        if pos >= hdr_end { break }
+        let line_end = std.bytes.find(buf, pos, hdr_end + 2u64, "\r\n")
+        if line_end > hdr_end { fail .BadResponse }
+        let line = buf[pos..line_end]
+        if line.len == 0u64 { fail .BadResponse }
+        let colon = std.bytes.find_byte(line, 0u64, line.len, ':')
+        if colon == 0u64 || colon >= line.len { fail .BadResponse }
+        let name_raw = try {
+            std.text.from_utf8_slice(line[0..colon])?
+        } catch { std.Malformed { at: _ } => fail .BadResponse }
+        let value_raw = try {
+            std.text.from_utf8_slice(line[colon + 1u64..line.len])?
+        } catch { std.Malformed { at: _ } => fail .BadResponse }
+        let name = std.text.ascii_lower_str(name_raw.trim())
+        let value = value_raw.trim().clone()
+        if name == "upgrade" {
+            if uq_contains_token(value, "websocket") {
+                upgrade_ok = true
+            }
+        } else if name == "connection" {
+            if uq_contains_token(value, "upgrade") {
+                connection_ok = true
+            }
+        } else if name == "sec-websocket-accept" {
+            accept_seen = true
+            let expected = httpupgrade_accept_for_key(expected_key)
+            if value == expected {
+                accept_ok = true
+            }
+        }
+        pos = line_end + 2u64
+    }
+
+    if !upgrade_ok { fail .BadUpgrade }
+    if !connection_ok { fail .BadConnection }
+    if !accept_seen || !accept_ok { fail .BadAccept }
+
+    let body_start = hdr_end + 4u64
+    let remaining = buf[body_start..buf.len].to_vec()
+    .Some(HttpUpgradeResponse {
+        status: 101u16,
+        consumed: body_start,
+        remaining: move remaining,
+    })
+}

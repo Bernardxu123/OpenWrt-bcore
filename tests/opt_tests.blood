@@ -5,7 +5,7 @@ test "rewrite_plain_request strips proxy headers and body preserved" {
     let bs: [u8] = raw.view_of()
     let hdr_end = std.bytes.find(bs, 0u64, bs.len, "\r\n\r\n")
     let out = rewrite_plain_request(bs, hdr_end + 4u64, "POST", "/a?b=1")
-    let txt = std.text.from_utf8_slice(out.view_of())?
+    let txt = try { std.text.from_utf8_slice(out.view_of())? } catch { std.Malformed { at: _ } => "" }
     assert txt.starts_with("POST /a?b=1 HTTP/1.1\r\n")
     assert !txt.contains("Proxy-Authorization")
     assert !txt.contains("Proxy-Connection")

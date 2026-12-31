@@ -101,7 +101,7 @@ pub fn AnyTlsState.new(stream_id: u32) -> AnyTlsState {
 
 pub fn anytls_build_open(password: str, stream_id: u32, padding_len: u16, target: TargetAddr, initial: [u8], mut out: std.bytes.Bytes) fails { AnyTlsError } {
     encode_anytls_auth(password, padding_len, mut out)
-    let settings = "v=2\nclient=bcore/0.1.0\npadding-md5="
+    let settings = "v=2\nclient=bcore/0.2.0\npadding-md5="
     let sb = std.bytes.of_str(settings)
     encode_anytls_frame(ANYTLS_CMD_SETTINGS, 0u32, sb.view_of(), mut out)?
     encode_anytls_frame(ANYTLS_CMD_SYN, stream_id, [], mut out)?

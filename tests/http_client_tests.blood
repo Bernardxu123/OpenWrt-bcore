@@ -1,0 +1,679 @@
+namespace bcore
+
+priv fn t_find_opt(s: str, needle: str) -> Option<u64> {
+    try { .Some(s.find(needle)?) } catch { std.NotFound {} => .None }
+}
+
+priv fn t_url_err(raw: str, want: HttpClientError) -> bool {
+    try {
+        let _ = parse_http_url(raw)?
+        false
+    } catch {
+        e => e == want
+    }
+}
+
+priv fn t_parse_err(buf: [u8], max_body: u64, want: HttpClientError) -> bool {
+    try {
+        let _ = parse_http_response(buf, max_body)?
+        false
+    } catch {
+        e => e == want
+    }
+}
+
+priv fn t_dot_err(buf: [u8], want: HttpClientError) -> bool {
+    try {
+        let _ = decode_dot_frame(buf)?
+        false
+    } catch {
+        e => e == want
+    }
+}
+
+priv fn t_upgrade_err(buf: [u8], key: str, want: HttpUpgradeError) -> bool {
+    try {
+        let _ = parse_httpupgrade_response(buf, key)?
+        false
+    } catch {
+        e => e == want
+    }
+}
+
+priv fn t_extract_ws_key(s: str) -> Option<str> {
+    let ks = match t_find_opt(s, "Sec-WebSocket-Key: ") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let rest = s[ks + 19u64..s.len()].clone()
+    let ke = match t_find_opt(rest, "\r\n") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some(rest[0..ke].clone())
+}
+
+test "http url parsing forms and rejects" {
+    let u1 = parse_http_url("http://example.com")?
+    assert u1.scheme == "http" && u1.host == "example.com" && u1.port == 80u16 && u1.path == "/"
+
+    let u2 = parse_http_url("https://example.com/a/b?x=1&y=2")?
+    assert u2.scheme == "https" && u2.host == "example.com" && u2.port == 443u16
+    assert u2.path == "/a/b?x=1&y=2"
+
+    let u3 = parse_http_url("HTTP://Example.COM:8080/p")?
+    assert u3.scheme == "http" && u3.host == "Example.COM" && u3.port == 8080u16 && u3.path == "/p"
+
+    let u4 = parse_http_url("http://[::1]:8080/v6?q=1")?
+    assert u4.scheme == "http" && u4.host == "::1" && u4.port == 8080u16 && u4.path == "/v6?q=1"
+
+    let u5 = parse_http_url("https://[2001:db8::1]/")?
+    assert u5.host == "2001:db8::1" && u5.port == 443u16 && u5.path == "/"
+
+    let u6 = parse_http_url("http://example.com?x=1")?
+    assert u6.path == "/?x=1"
+
+    let u7 = parse_http_url("https://example.com:443/#frag")?
+    assert u7.port == 443u16 && u7.path == "/"
+
+    assert t_url_err("example.com/path", HttpClientError.BadUrl)
+    assert t_url_err("", HttpClientError.BadUrl)
+    assert t_url_err("http://", HttpClientError.BadUrl)
+    assert t_url_err("http:///path", HttpClientError.BadUrl)
+    assert t_url_err("http://example.com:0/", HttpClientError.BadUrl)
+    assert t_url_err("http://example.com:65536/", HttpClientError.BadUrl)
+    assert t_url_err("http://example.com:abc/", HttpClientError.BadUrl)
+    assert t_url_err("http://[::1/", HttpClientError.BadUrl)
+    assert t_url_err("http://[::1]x/", HttpClientError.BadUrl)
+    assert t_url_err("http://exa mple.com/", HttpClientError.BadUrl)
+    assert t_url_err("http://example.com/a b", HttpClientError.BadUrl)
+    assert t_url_err("ftp://example.com/x", HttpClientError.UnsupportedScheme)
+}
+
+test "http request building get post basic and header injection" {
+    let get_req = http_build_request("GET", "example.com", 80u16, "/generate_204", [], [])
+    let get_s = std.text.from_utf8_slice(get_req.view_of())?
+    assert get_s == "GET /generate_204 HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+
+    let port_req = http_build_request("GET", "example.com", 8080u16, "/x", [], [])
+    let port_s = std.text.from_utf8_slice(port_req.view_of())?
+    assert port_s.contains("Host: example.com:8080\r\n")
+
+    let v6_req = http_build_request("GET", "::1", 443u16, "/", [], [])
+    let v6_s = std.text.from_utf8_slice(v6_req.view_of())?
+    assert v6_s.contains("Host: [::1]\r\n")
+    assert !v6_s.contains(":443\r\n")
+
+    let body = std.bytes.of_str("abc")
+    let hdrs = ["User-Agent: bcore/1.0", "Content-Type: application/dns-message", "Authorization: Basic dXNlcjpwYXNz"]
+    let post_req = http_build_request("POST", "dns.example", 443u16, "/dns-query", hdrs, body.view_of())
+    let post_s = std.text.from_utf8_slice(post_req.view_of())?
+    assert post_s.starts_with("POST /dns-query HTTP/1.1\r\n")
+    assert post_s.contains("Host: dns.example\r\n")
+    assert post_s.contains("User-Agent: bcore/1.0\r\n")
+    assert post_s.contains("Content-Type: application/dns-message\r\n")
+    assert post_s.contains("Authorization: Basic dXNlcjpwYXNz\r\n")
+    assert post_s.contains("Content-Length: 3\r\n")
+    assert post_s.contains("Connection: close\r\n\r\n")
+    assert post_s.ends_with("\r\n\r\nabc")
+
+    let empty_post = http_build_request("POST", "example.com", 80u16, "/", [], [])
+    let empty_post_s = std.text.from_utf8_slice(empty_post.view_of())?
+    assert empty_post_s.contains("Content-Length: 0\r\n")
+
+    let get_body = http_build_request("GET", "example.com", 80u16, "/", [], body.view_of())
+    let get_body_s = std.text.from_utf8_slice(get_body.view_of())?
+    assert get_body_s.contains("Content-Length: 3\r\n")
+    assert get_body_s.ends_with("\r\n\r\nabc")
+
+    let inj_hdrs = ["X-Ok: yes", "X-Bad: ok\r\nInjected: yes", "X-Bad2: ok\nInjected2: yes", "Host: custom.example"]
+    let inj_req = http_build_request("GET", "example.com", 80u16, "/p", inj_hdrs, [])
+    let inj_s = std.text.from_utf8_slice(inj_req.view_of())?
+    assert inj_s.contains("X-Ok: yes\r\n")
+    assert inj_s.contains("Host: custom.example\r\n")
+    assert !inj_s.contains("Host: example.com")
+    assert !inj_s.contains("Injected")
+    assert std.text.count(inj_s, "Host:") == 1u64
+
+    let chunk_hdrs = ["Transfer-Encoding: chunked"]
+    let chunk_body = std.bytes.of_str("hello")
+    let chunk_req = http_build_request("POST", "example.com", 80u16, "/c", chunk_hdrs, chunk_body.view_of())
+    let chunk_s = std.text.from_utf8_slice(chunk_req.view_of())?
+    assert chunk_s.contains("Transfer-Encoding: chunked\r\n")
+    assert !chunk_s.contains("Content-Length")
+    assert chunk_s.ends_with("\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+
+    let enc = http_encode_request_headers(["A: 1", "Bad: x\r\nY: z", "B: 2"])
+    let enc_s = std.text.from_utf8_slice(enc.view_of())?
+    assert enc_s == "A: 1\r\nB: 2\r\n"
+}
+
+test "http response content length sticky and header lookup" {
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: 5\r\nX-Test: AbC\r\n\r\n"
+    let full = std.text.concat(hdr, "helloSTICKY")
+    let buf = std.bytes.of_str(full)
+    let .Some(resp) = parse_http_response(buf.view_of(), 1024u64)? else { assert false; return }
+    assert resp.status == 200u16
+    assert resp.chunked == false
+    assert resp.location == ""
+    assert resp.content_type == "application/dns-message"
+    assert resp.consumed == hdr.len() + 5u64
+    assert std.text.from_utf8_slice(resp.body.view_of())? == "hello"
+    let hv = http_header_get(resp, "X-TEST")
+    let .Some(hv_s) = hv else { assert false; return }
+    assert hv_s == "AbC"
+
+    let hdr_only = std.bytes.of_str(hdr)
+    assert parse_http_response(hdr_only.view_of(), 1024u64)? is .None
+    let partial = std.text.concat(hdr, "hel")
+    let partial_b = std.bytes.of_str(partial)
+    assert parse_http_response(partial_b.view_of(), 1024u64)? is .None
+    let exact = std.text.concat(hdr, "hello")
+    let exact_b = std.bytes.of_str(exact)
+    let .Some(resp2) = parse_http_response(exact_b.view_of(), 1024u64)? else { assert false; return }
+    assert resp2.consumed == exact.len()
+    assert std.text.from_utf8_slice(resp2.body.view_of())? == "hello"
+}
+
+test "http response chunked partial byte by byte and trailers" {
+    let core = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n"
+    let full = std.text.concat(core, "TAIL")
+    let buf = std.bytes.of_str(full)
+    let .Some(resp) = parse_http_response(buf.view_of(), 1024u64)? else { assert false; return }
+    assert resp.status == 200u16 && resp.chunked
+    assert std.text.from_utf8_slice(resp.body.view_of())? == "hello world"
+    assert resp.consumed == core.len()
+
+    let trailer_core = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n0\r\nX-Trailer: abc\r\nAnother: 1\r\n\r\n"
+    let trailer_full = std.text.concat(trailer_core, "AFTER")
+    let tb = std.bytes.of_str(trailer_full)
+    let .Some(tresp) = parse_http_response(tb.view_of(), 1024u64)? else { assert false; return }
+    assert std.text.from_utf8_slice(tresp.body.view_of())? == "Wiki"
+    assert tresp.consumed == trailer_core.len()
+
+    let upper_core = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nA\r\n0123456789\r\n0\r\n\r\n"
+    let ub = std.bytes.of_str(upper_core)
+    let .Some(uresp) = parse_http_response(ub.view_of(), 1024u64)? else { assert false; return }
+    assert std.text.from_utf8_slice(uresp.body.view_of())? == "0123456789"
+    assert uresp.consumed == upper_core.len()
+
+    let bb = std.bytes.of_str(core)
+    let view = bb.view_of()
+    let i = 0u64
+    loop {
+        if i >= view.len { break }
+        assert parse_http_response(view[0..i], 1024u64)? is .None
+        i += 1u64
+    }
+    let .Some(done) = parse_http_response(view, 1024u64)? else { assert false; return }
+    assert std.text.from_utf8_slice(done.body.view_of())? == "hello world"
+}
+
+test "http response no body statuses and limits" {
+    let h204 = "HTTP/1.1 204 No Content\r\nContent-Length: 10\r\n\r\n"
+    let f204 = std.text.concat(h204, "NEXT")
+    let b204 = std.bytes.of_str(f204)
+    let .Some(r204) = parse_http_response(b204.view_of(), 0u64)? else { assert false; return }
+    assert r204.status == 204u16 && r204.body.is_empty() && r204.consumed == h204.len()
+
+    let h304 = "HTTP/1.1 304 Not Modified\r\n\r\n"
+    let f304 = std.text.concat(h304, "NEXT")
+    let b304 = std.bytes.of_str(f304)
+    let .Some(r304) = parse_http_response(b304.view_of(), 0u64)? else { assert false; return }
+    assert r304.status == 304u16 && r304.body.is_empty() && r304.consumed == h304.len()
+
+    let h100 = "HTTP/1.1 100 Continue\r\n\r\n"
+    let f100 = std.text.concat(h100, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+    let b100 = std.bytes.of_str(f100)
+    let .Some(r100) = parse_http_response(b100.view_of(), 0u64)? else { assert false; return }
+    assert r100.status == 100u16 && r100.body.is_empty() && r100.consumed == h100.len()
+
+    let h4 = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabcd"
+    let b4 = std.bytes.of_str(h4)
+    let .Some(r4) = parse_http_response(b4.view_of(), 4u64)? else { assert false; return }
+    assert std.text.from_utf8_slice(r4.body.view_of())? == "abcd"
+    assert t_parse_err(b4.view_of(), 3u64, HttpClientError.BodyTooLarge)
+
+    let h0 = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+    let b0 = std.bytes.of_str(h0)
+    let .Some(r0) = parse_http_response(b0.view_of(), 0u64)? else { assert false; return }
+    assert r0.body.is_empty() && r0.consumed == h0.len()
+
+    let hchunk = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n"
+    let bchunk = std.bytes.of_str(hchunk)
+    let .Some(rc) = parse_http_response(bchunk.view_of(), 4u64)? else { assert false; return }
+    assert std.text.from_utf8_slice(rc.body.view_of())? == "abcd"
+    assert t_parse_err(bchunk.view_of(), 3u64, HttpClientError.BodyTooLarge)
+
+    let big = std.text.repeat("a", 70000u64)
+    let prefix = "HTTP/1.1 200 OK\r\nX-Big: "
+    let suffix = "\r\n\r\n"
+    let too_big = std.text.concat(std.text.concat(prefix, big.clone()), suffix)
+    let tb = std.bytes.of_str(too_big)
+    assert t_parse_err(tb.view_of(), 1024u64, HttpClientError.HeaderTooLarge)
+    let no_term = std.text.concat(prefix, big)
+    let nt = std.bytes.of_str(no_term)
+    assert t_parse_err(nt.view_of(), 1024u64, HttpClientError.HeaderTooLarge)
+
+    let fill = 65536u64 - prefix.len() - suffix.len()
+    let exact_hdr = std.text.concat(std.text.concat(prefix, std.text.repeat("a", fill)), suffix)
+    let eh = std.bytes.of_str(exact_hdr)
+    let .Some(re) = parse_http_response(eh.view_of(), 1024u64)? else { assert false; return }
+    assert re.consumed == 65536u64
+    let over_hdr = std.text.concat(std.text.concat(prefix, std.text.repeat("a", fill + 1u64)), suffix)
+    let oh = std.bytes.of_str(over_hdr)
+    assert t_parse_err(oh.view_of(), 1024u64, HttpClientError.HeaderTooLarge)
+}
+
+test "http response malformed lengths and chunks" {
+    let neg = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n")
+    assert t_parse_err(neg.view_of(), 1024u64, HttpClientError.BadContentLength)
+    let nan = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 12x\r\n\r\n")
+    assert t_parse_err(nan.view_of(), 1024u64, HttpClientError.BadContentLength)
+    let dup = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nab")
+    assert t_parse_err(dup.view_of(), 1024u64, HttpClientError.BadContentLength)
+    let same = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nab")
+    let .Some(rs) = parse_http_response(same.view_of(), 1024u64)? else { assert false; return }
+    assert std.text.from_utf8_slice(rs.body.view_of())? == "ab"
+
+    let bad_chunk = std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")
+    assert t_parse_err(bad_chunk.view_of(), 1024u64, HttpClientError.BadChunk)
+    let over_chunk = std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffffffff\r\n")
+    assert t_parse_err(over_chunk.view_of(), 1024u64, HttpClientError.BadChunk)
+    let bad_crlf = std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX")
+    assert t_parse_err(bad_crlf.view_of(), 1024u64, HttpClientError.BadChunk)
+
+    let bad_status = std.bytes.of_str("HTP/1.1 200 OK\r\n\r\n")
+    assert t_parse_err(bad_status.view_of(), 1024u64, HttpClientError.BadStatus)
+    let bad_code = std.bytes.of_str("HTTP/1.1 abc\r\n\r\n")
+    assert t_parse_err(bad_code.view_of(), 1024u64, HttpClientError.BadStatus)
+    let bad_hdr = std.bytes.of_str("HTTP/1.1 200 OK\r\nBadHeader\r\n\r\n")
+    assert t_parse_err(bad_hdr.view_of(), 1024u64, HttpClientError.InvalidHeader)
+    let partial_hdr = std.bytes.of_str("HTTP/1.1 200 OK\r\n")
+    assert parse_http_response(partial_hdr.view_of(), 1024u64)? is .None
+}
+
+test "http redirects predicate and resolution" {
+    assert http_is_redirect(301u16)
+    assert http_is_redirect(302u16)
+    assert http_is_redirect(307u16)
+    assert http_is_redirect(308u16)
+    assert !http_is_redirect(200u16)
+    assert !http_is_redirect(300u16)
+    assert !http_is_redirect(303u16)
+    assert !http_is_redirect(304u16)
+    assert !http_is_redirect(404u16)
+
+    let b1 = parse_http_url("https://example.com/a/b?x=1")?
+    let r1 = resolve_http_redirect(b1, "http://other.example:8080/z?q=1")?
+    assert r1.scheme == "http" && r1.host == "other.example" && r1.port == 8080u16 && r1.path == "/z?q=1"
+
+    let b2 = parse_http_url("https://example.com/a/b?x=1")?
+    let r2 = resolve_http_redirect(b2, "https://x.test")?
+    assert r2.scheme == "https" && r2.host == "x.test" && r2.port == 443u16 && r2.path == "/"
+
+    let b3 = parse_http_url("https://example.com/a/b?x=1")?
+    let r3 = resolve_http_redirect(b3, "//cdn.example:8443/p")?
+    assert r3.scheme == "https" && r3.host == "cdn.example" && r3.port == 8443u16 && r3.path == "/p"
+
+    let b4 = parse_http_url("http://example.com/a/b")?
+    let r4 = resolve_http_redirect(b4, "//cdn.example/p")?
+    assert r4.scheme == "http" && r4.host == "cdn.example" && r4.port == 80u16 && r4.path == "/p"
+
+    let b5 = parse_http_url("https://example.com/a/b?x=1")?
+    let r5 = resolve_http_redirect(b5, "/root/path?y=2")?
+    assert r5.scheme == "https" && r5.host == "example.com" && r5.port == 443u16 && r5.path == "/root/path?y=2"
+
+    let b6 = parse_http_url("https://example.com/a/b?x=1")?
+    let r6 = resolve_http_redirect(b6, "c/d?z=3")?
+    assert r6.path == "/a/c/d?z=3"
+
+    let b7 = parse_http_url("https://example.com/a/b?x=1")?
+    let r7 = resolve_http_redirect(b7, "../up")?
+    assert r7.path == "/up"
+
+    let b8 = parse_http_url("https://example.com/a/b?x=1")?
+    let r8 = resolve_http_redirect(b8, "./same")?
+    assert r8.path == "/a/same"
+
+    let b9 = parse_http_url("https://example.com/a/b?x=1")?
+    let r9 = resolve_http_redirect(b9, "?q=9")?
+    assert r9.path == "/a/b?q=9"
+
+    let b10 = parse_http_url("http://h/")?
+    let r10 = resolve_http_redirect(b10, "x")?
+    assert r10.path == "/x"
+
+    let b11 = parse_http_url("http://h/a")?
+    let r11 = resolve_http_redirect(b11, "b")?
+    assert r11.path == "/b"
+
+    let b12 = parse_http_url("https://example.com/a/b")?
+    let r12 = resolve_http_redirect(b12, "http://other/x#frag")?
+    assert r12.host == "other" && r12.path == "/x"
+
+    let b13 = parse_http_url("https://example.com/a/b")?
+    let r13 = resolve_http_redirect(b13, "")?
+    assert r13.host == "example.com" && r13.path == "/a/b"
+
+    let b14 = parse_http_url("https://example.com/a/b")?
+    let bad_res = try {
+        let _ = resolve_http_redirect(b14, "/x\r\nEvil: 1")?
+        false
+    } catch {
+        e => e == HttpClientError.BadUrl
+    }
+    assert bad_res
+
+    let b15 = parse_http_url("https://example.com/a/b")?
+    let unsup = try {
+        let _ = resolve_http_redirect(b15, "ftp://x/y")?
+        false
+    } catch {
+        e => e == HttpClientError.UnsupportedScheme
+    }
+    assert unsup
+}
+
+test "http redirect query containing absolute url stays relative" {
+    let b1 = parse_http_url("https://example.com/a")?
+    let r1 = resolve_http_redirect(b1, "/login?next=https://example.com")?
+    assert r1.scheme == "https" && r1.host == "example.com" && r1.port == 443u16
+    assert r1.path == "/login?next=https://example.com"
+
+    let b2 = parse_http_url("https://example.com/a")?
+    let r2 = resolve_http_redirect(b2, "?next=https://example.com")?
+    assert r2.scheme == "https" && r2.host == "example.com" && r2.port == 443u16
+    assert r2.path == "/a?next=https://example.com"
+
+    let b3 = parse_http_url("https://example.com/a")?
+    let r3 = resolve_http_redirect(b3, "//cdn.example/p?u=https://example.com")?
+    assert r3.scheme == "https" && r3.host == "cdn.example" && r3.port == 443u16
+    assert r3.path == "/p?u=https://example.com"
+
+    let b4 = parse_http_url("https://example.com/dir/a")?
+    let r4 = resolve_http_redirect(b4, "rel?u=https://example.com")?
+    assert r4.host == "example.com" && r4.path == "/dir/rel?u=https://example.com"
+
+    let b5 = parse_http_url("https://example.com/dir/a")?
+    let r5 = resolve_http_redirect(b5, "foo/bar?u=https://example.com")?
+    assert r5.host == "example.com" && r5.path == "/dir/foo/bar?u=https://example.com"
+
+    let b6 = parse_http_url("https://example.com/a")?
+    let r6 = resolve_http_redirect(b6, "HTTP://other.example/x?u=https://example.com")?
+    assert r6.scheme == "http" && r6.host == "other.example" && r6.port == 80u16
+    assert r6.path == "/x?u=https://example.com"
+}
+
+test "dot framing encode decode and incremental reader" {
+    let wire = [1u8, 2u8, 3u8]
+    let frame = encode_dot_frame(wire)
+    assert std.enc.hex_str(frame.view_of()) == "0003010203"
+
+    let .Some((decoded, consumed)) = decode_dot_frame(frame.view_of())? else { assert false; return }
+    assert consumed == 5u64 && std.enc.hex_str(decoded.view_of()) == "010203"
+
+    let sticky = std.bytes.Bytes.with_capacity(16u64)
+    sticky.push_bytes(frame.view_of())
+    sticky.push_bytes([9u8, 9u8, 9u8])
+    let .Some((decoded2, consumed2)) = decode_dot_frame(sticky.view_of())? else { assert false; return }
+    assert consumed2 == 5u64 && std.enc.hex_str(decoded2.view_of()) == "010203"
+
+    let i = 0u64
+    loop {
+        if i >= 5u64 { break }
+        assert decode_dot_frame(frame.view_of()[0..i])? is .None
+        i += 1u64
+    }
+    assert t_dot_err([0u8, 0u8], HttpClientError.Truncated)
+    assert decode_dot_frame([0u8])? is .None
+
+    let r = DotFrameReader.new()
+    let f1 = encode_dot_frame([0xaau8, 0xbbu8])
+    let f2 = encode_dot_frame([0xccu8])
+    let both = std.bytes.Bytes.with_capacity(16u64)
+    both.push_bytes(f1.view_of())
+    both.push_bytes(f2.view_of())
+    let bv = both.view_of()
+    r.feed(bv[0..5])
+    let .Some(got1) = r.next_frame() else { assert false; return }
+    assert std.enc.hex_str(got1.view_of()) == "aabb"
+    assert r.next_frame() is .None
+    assert r.buffered_len() == 1u64
+    r.feed(bv[5..bv.len])
+    let .Some(got2) = r.next_frame() else { assert false; return }
+    assert std.enc.hex_str(got2.view_of()) == "cc"
+    assert r.next_frame() is .None
+    assert r.buffered_len() == 0u64
+
+    let r2 = DotFrameReader.new()
+    let fv = f1.view_of()
+    let j = 0u64
+    loop {
+        if j >= fv.len { break }
+        r2.feed(fv[j..j + 1u64])
+        if j + 1u64 < fv.len {
+            assert r2.next_frame() is .None
+        }
+        j += 1u64
+    }
+    let .Some(got3) = r2.next_frame() else { assert false; return }
+    assert std.enc.hex_str(got3.view_of()) == "aabb"
+
+    let r3 = DotFrameReader.new()
+    r3.feed(bv)
+    let .Some(a) = r3.next_frame() else { assert false; return }
+    let .Some(b) = r3.next_frame() else { assert false; return }
+    assert std.enc.hex_str(a.view_of()) == "aabb" && std.enc.hex_str(b.view_of()) == "cc"
+    assert r3.next_frame() is .None
+
+    let rbad = DotFrameReader.new()
+    rbad.feed([0u8, 0u8])
+    assert rbad.next_frame() is .None
+    assert rbad.buffered_len() == 0u64
+}
+
+test "doh post get query roundtrip and content type" {
+    let wire = [0u8, 1u8, 2u8]
+    let post = encode_doh_post_body(wire)
+    assert std.enc.hex_str(post.view_of()) == "000102"
+
+    assert encode_doh_get_query(wire) == "dns=AAEC"
+    let d1 = decode_doh_get_query("AAEC")
+    let .Some(v1) = d1 else { assert false; return }
+    assert std.enc.hex_str(v1.view_of()) == "000102"
+    let d2 = decode_doh_get_query("dns=AAEC")
+    let .Some(v2) = d2 else { assert false; return }
+    assert std.enc.hex_str(v2.view_of()) == "000102"
+
+    let d3 = decode_doh_get_query("AAE=")
+    let .Some(v3) = d3 else { assert false; return }
+    assert std.enc.hex_str(v3.view_of()) == "0001"
+    let d4 = decode_doh_get_query("AAE")
+    let .Some(v4) = d4 else { assert false; return }
+    assert std.enc.hex_str(v4.view_of()) == "0001"
+
+    let raw = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0..40u64 {
+        raw.push_byte((i * 7u64 + 3u64).to_u8())
+    }
+    let q = encode_doh_get_query(raw.view_of())
+    assert q.starts_with("dns=")
+    let qval = q[4u64..q.len()].clone()
+    assert !qval.contains("=")
+    let d5 = decode_doh_get_query(qval)
+    let .Some(v5) = d5 else { assert false; return }
+    assert std.enc.hex_str(v5.view_of()) == std.enc.hex_str(raw.view_of())
+
+    assert decode_doh_get_query("!!!!") is .None
+    assert decode_doh_get_query("") is .None
+    assert decode_doh_get_query("dns=") is .None
+    assert decode_doh_get_query("A") is .None
+
+    assert is_dns_message_content_type("application/dns-message")
+    assert is_dns_message_content_type("Application/DNS-Message; charset=utf-8")
+    assert is_dns_message_content_type(" application/dns-message ; foo=bar")
+    assert !is_dns_message_content_type("application/dns-json")
+    assert !is_dns_message_content_type("text/plain")
+    assert !is_dns_message_content_type("application/dns-messagex")
+}
+
+test "httpupgrade accept and request builder" {
+    assert httpupgrade_accept_for_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+    let key = "dGhlIHNhbXBsZSBub25jZQ=="
+    let hdrs = ["X-Foo: bar", "X-Evil: a\r\nInjected: 1", "X-Evil2: a\nInjected2: 1", "NoColon"]
+    let req = build_httpupgrade_request_with_key("example.com", "/up?ed=2048", hdrs, key)
+    let req_s = std.text.from_utf8_slice(req.view_of())?
+    assert req_s == "GET /up?ed=2048 HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nX-Foo: bar\r\n\r\n"
+    assert !req_s.contains("Injected")
+
+    let req2 = build_httpupgrade_request_with_key("example.com:443", "", [], key)
+    let req2_s = std.text.from_utf8_slice(req2.view_of())?
+    assert req2_s.starts_with("GET / HTTP/1.1\r\nHost: example.com:443\r\n")
+
+    let req3 = build_httpupgrade_request_with_key("example.com", "rel", [], key)
+    let req3_s = std.text.from_utf8_slice(req3.view_of())?
+    assert req3_s.starts_with("GET /rel HTTP/1.1\r\n")
+}
+
+test "httpupgrade csprng key and malformed header validation" {
+    let key = "dGhlIHNhbXBsZSBub25jZQ=="
+    provide { std.sys.Host } {
+        let auto_req = build_httpupgrade_request("example.com", "/auto", ["X-A: 1"])?
+        let auto_s = std.text.from_utf8_slice(auto_req.view_of())?
+        assert auto_s.contains("Sec-WebSocket-Key: ")
+        let .Some(auto_key) = t_extract_ws_key(auto_s) else { assert false; return }
+        assert auto_key.len() == 24u64
+        assert auto_key.ends_with("==")
+        let kb: [u8] = auto_key
+        let raw_key = std.enc.base64_decode_vec_with(kb, std.enc.Base64.Standard, std.enc.Base64Mode.Strict)?
+        assert raw_key.len() == 16u64
+
+        let auto_req2 = build_httpupgrade_request("example.com", "/auto", ["X-A: 1"])?
+        let auto_s2 = std.text.from_utf8_slice(auto_req2.view_of())?
+        let .Some(auto_key2) = t_extract_ws_key(auto_s2) else { assert false; return }
+        assert auto_key2 != auto_key
+        let kb2: [u8] = auto_key2
+        let raw_key2 = std.enc.base64_decode_vec_with(kb2, std.enc.Base64.Standard, std.enc.Base64Mode.Strict)?
+        assert raw_key2.len() == 16u64
+
+        let accept = httpupgrade_accept_for_key(auto_key)
+        let resp_s = std.text.concat(std.text.concat("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ", accept), "\r\n\r\n")
+        let rb = std.bytes.of_str(resp_s)
+        let .Some(up) = parse_httpupgrade_response(rb.view_of(), auto_key)? else { assert false; return }
+        assert up.status == 101u16 && up.consumed == resp_s.len()
+    }
+
+    let req_empty = build_httpupgrade_request_with_key("example.com", "/up", [], "")
+    let empty_s = std.text.from_utf8_slice(req_empty.view_of())?
+    assert !empty_s.contains("Sec-WebSocket-Key:")
+
+    let req_badkey = build_httpupgrade_request_with_key("example.com", "/up", [], "bad key!\r\nX-Inject: 1")
+    let badkey_s = std.text.from_utf8_slice(req_badkey.view_of())?
+    assert !badkey_s.contains("Sec-WebSocket-Key:")
+    assert !badkey_s.contains("X-Inject")
+
+    let req_badkey2 = build_httpupgrade_request_with_key("example.com", "/up", [], "not*base64")
+    let badkey2_s = std.text.from_utf8_slice(req_badkey2.view_of())?
+    assert !badkey2_s.contains("Sec-WebSocket-Key:")
+
+    let req_padonly = build_httpupgrade_request_with_key("example.com", "/up", [], "==")
+    let padonly_s = std.text.from_utf8_slice(req_padonly.view_of())?
+    assert !padonly_s.contains("Sec-WebSocket-Key:")
+
+    let req_shortpad = build_httpupgrade_request_with_key("example.com", "/up", [], "A=")
+    let shortpad_s = std.text.from_utf8_slice(req_shortpad.view_of())?
+    assert !shortpad_s.contains("Sec-WebSocket-Key:")
+
+    let req_3bytes = build_httpupgrade_request_with_key("example.com", "/up", [], "AAAA")
+    let bytes3_s = std.text.from_utf8_slice(req_3bytes.view_of())?
+    assert !bytes3_s.contains("Sec-WebSocket-Key:")
+
+    let canonical = "MDEyMzQ1Njc4OWFiY2RlZg=="
+    let req_canon = build_httpupgrade_request_with_key("example.com", "/up", [], canonical)
+    let canon_s = std.text.from_utf8_slice(req_canon.view_of())?
+    assert canon_s.contains("Sec-WebSocket-Key: MDEyMzQ1Njc4OWFiY2RlZg==\r\n")
+
+    let mal_hdrs = ["X-Good: 1", ": x", "Bad Name: 2", "X-NoColon", "X-Tab:\tok"]
+    let req_mal = build_httpupgrade_request_with_key("example.com", "/up", mal_hdrs, key)
+    let mal_s = std.text.from_utf8_slice(req_mal.view_of())?
+    assert mal_s.contains("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")
+    assert mal_s.contains("X-Good: 1\r\n")
+    assert mal_s.contains("X-Tab:\tok\r\n")
+    assert !mal_s.contains("\r\n: x")
+    assert !mal_s.contains("Bad Name")
+    assert !mal_s.contains("X-NoColon")
+}
+
+test "httpupgrade response success sticky binary and partial" {
+    let key = "dGhlIHNhbXBsZSBub25jZQ=="
+    let accept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    let hdr = std.text.concat(std.text.concat("HTTP/1.1 101 Switching Protocols\r\nUpGrAdE: WebSocket\r\nConnection: keep-alive, Upgrade, x\r\nSEC-WEBSOCKET-ACCEPT: ", accept), "\r\nX-Extra: 1\r\n\r\n")
+    let bin = [0x00u8, 0x01u8, 0xffu8, 0x7fu8, 0x80u8, 0x0au8]
+    let full = std.bytes.Bytes.with_capacity(256u64)
+    full.push_str(hdr)
+    full.push_bytes(bin)
+    let .Some(resp) = parse_httpupgrade_response(full.view_of(), key)? else { assert false; return }
+    assert resp.status == 101u16
+    assert resp.consumed == hdr.len()
+    assert std.enc.hex_str(resp.remaining.view_of()) == "0001ff7f800a"
+
+    let hdr2 = std.text.concat(std.text.concat("HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c, WebSocket\r\nConnection: keep-alive\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ", accept), "\r\n\r\n")
+    let b2 = std.bytes.of_str(hdr2)
+    let .Some(resp2) = parse_httpupgrade_response(b2.view_of(), key)? else { assert false; return }
+    assert resp2.status == 101u16 && resp2.remaining.is_empty()
+
+    let hb = std.bytes.of_str(hdr)
+    let hv = hb.view_of()
+    let i = 0u64
+    loop {
+        if i >= hv.len { break }
+        assert parse_httpupgrade_response(hv[0..i], key)? is .None
+        i += 1u64
+    }
+    let .Some(resp3) = parse_httpupgrade_response(hv, key)? else { assert false; return }
+    assert resp3.consumed == hdr.len() && resp3.remaining.is_empty()
+}
+
+test "httpupgrade response errors" {
+    let key = "dGhlIHNhbXBsZSBub25jZQ=="
+    let accept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    let good_hdrs = std.text.concat(std.text.concat("Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ", accept), "\r\n\r\n")
+
+    let r200 = std.bytes.of_str(std.text.concat("HTTP/1.1 200 OK\r\n", good_hdrs))
+    assert t_upgrade_err(r200.view_of(), key, HttpUpgradeError.BadStatus)
+    let r404 = std.bytes.of_str("HTTP/1.1 404 Not Found\r\n\r\n")
+    assert t_upgrade_err(r404.view_of(), key, HttpUpgradeError.BadStatus)
+
+    let miss_up = std.bytes.of_str(std.text.concat("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ", std.text.concat(accept, "\r\n\r\n")))
+    assert t_upgrade_err(miss_up.view_of(), key, HttpUpgradeError.BadUpgrade)
+    let bad_up = std.bytes.of_str(std.text.concat("HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ", std.text.concat(accept, "\r\n\r\n")))
+    assert t_upgrade_err(bad_up.view_of(), key, HttpUpgradeError.BadUpgrade)
+
+    let miss_conn = std.bytes.of_str(std.text.concat("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: ", std.text.concat(accept, "\r\n\r\n")))
+    assert t_upgrade_err(miss_conn.view_of(), key, HttpUpgradeError.BadConnection)
+    let bad_conn = std.bytes.of_str(std.text.concat("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: keep-alive\r\nSec-WebSocket-Accept: ", std.text.concat(accept, "\r\n\r\n")))
+    assert t_upgrade_err(bad_conn.view_of(), key, HttpUpgradeError.BadConnection)
+
+    let miss_acc = std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+    assert t_upgrade_err(miss_acc.view_of(), key, HttpUpgradeError.BadAccept)
+    let bad_acc = std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n")
+    assert t_upgrade_err(bad_acc.view_of(), key, HttpUpgradeError.BadAccept)
+
+    let bad_status = std.bytes.of_str("HTTP/1.1 abc\r\n\r\n")
+    assert t_upgrade_err(bad_status.view_of(), key, HttpUpgradeError.BadResponse)
+    let bad_hdr = std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nBadHeader\r\n\r\n")
+    assert t_upgrade_err(bad_hdr.view_of(), key, HttpUpgradeError.BadResponse)
+
+    let partial = std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\n")
+    assert parse_httpupgrade_response(partial.view_of(), key)? is .None
+
+    let big = std.text.repeat("a", 70000u64)
+    let big_req = std.text.concat("HTTP/1.1 101 Switching Protocols\r\nX-Big: ", big)
+    let bb = std.bytes.of_str(big_req)
+    assert t_upgrade_err(bb.view_of(), key, HttpUpgradeError.HeaderTooLarge)
+    let big_full = std.text.concat(big_req, "\r\n\r\n")
+    let bf = std.bytes.of_str(big_full)
+    assert t_upgrade_err(bf.view_of(), key, HttpUpgradeError.HeaderTooLarge)
+}

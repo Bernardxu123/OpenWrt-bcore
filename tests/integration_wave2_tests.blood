@@ -1,0 +1,479 @@
+namespace bcore
+
+test "wave2 full nikki-style config parses, validates and resolves dialer chain" {
+    let yml = "mixed-port: 7890
+mode: rule
+log-level: info
+ipv6: true
+allow-lan: true
+external-controller: 127.0.0.1:9090
+secret: test
+dns:
+  enable: true
+  listen: 127.0.0.1:1053
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 10.66.0.0/16
+  fake-ip-ttl: 1
+  default-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+  nameserver:
+    - tls://dns.alidns.com:853
+    - https://dns.google/dns-query
+  nameserver-policy:
+    \"+.corp.example\":
+      - 192.0.2.1
+proxies:
+  - name: ss1
+    type: ss
+    server: ss.example
+    port: 8388
+    cipher: 2022-blake3-aes-128-gcm
+    password: AAECAwQFBgcICQoLDA0ODw==
+    udp: true
+  - name: trojan1
+    type: trojan
+    server: tr.example
+    port: 443
+    password: secret
+    sni: tr.example
+    udp: true
+    network: httpupgrade
+    httpupgrade-opts:
+      path: /up
+      host: up.example
+      headers:
+        X-Custom: yes
+  - name: tuic1
+    type: tuic
+    server: tuic.example
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    password: pw
+    udp-relay-mode: quic
+    congestion-controller: bbr
+    reduce-rtt: false
+    heartbeat-interval: 10000
+  - name: vless-hu
+    type: vless
+    server: v.example
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    tls: true
+    network: httpupgrade
+    httpupgrade-opts:
+      path: /vup
+  - name: hop2
+    type: socks5
+    server: hop2.example
+    port: 1080
+    username: hu
+    password: hp
+  - name: hop1
+    type: http
+    server: hop1.example
+    port: 8080
+    username: au
+    password: ap
+    dialer-proxy: hop2
+  - name: chained
+    type: trojan
+    server: chained.example
+    port: 443
+    password: cpw
+    tls: true
+    udp: true
+    dialer-proxy: hop1
+proxy-groups:
+  - name: lb
+    type: load-balance
+    strategy: round-robin
+    proxies: [ss1, trojan1, tuic1]
+  - name: main
+    type: select
+    proxies: [lb, chained, DIRECT]
+proxy-providers:
+  sub1:
+    type: http
+    url: https://sub.example/nodes.yaml
+    interval: 3600
+    path: providers/sub1.yaml
+    proxy: lb
+    filter: \"^(TW|SG)\"
+    override:
+      additional-prefix: \"[V] \"
+rule-providers:
+  rp1:
+    type: http
+    behavior: domain
+    format: mrs
+    url: https://rules.example/domain.mrs
+    interval: 86400
+    path: rules/domain.mrs
+rules:
+  - RULE-SET,rp1,main
+  - MATCH,main
+"
+    let cfg = parse_config_yaml(yml)?
+    assert cfg.mixed_port == 7890u16
+    assert cfg.dns.fake_ip_range == "10.66.0.0/16"
+    assert cfg.dns.default_nameservers.len() == 2u64
+    assert cfg.dns.nameservers.len() == 2u64
+    assert cfg.dns.nameservers[0] == "tls://dns.alidns.com:853"
+    assert cfg.proxies.len() == 7u64
+    assert cfg.proxies[1].httpupgrade_opts.path == "/up"
+    assert cfg.proxies[1].httpupgrade_opts.host == "up.example"
+    assert cfg.proxies[1].httpupgrade_opts.headers.len() == 1u64
+    assert cfg.proxies[2].udp_relay_mode == "quic"
+    assert cfg.proxies[3].network == "httpupgrade"
+    assert cfg.proxies[5].dialer_proxy == "hop2"
+    assert cfg.proxies[6].dialer_proxy == "hop1"
+    assert cfg.proxy_providers.len() == 1u64
+    assert cfg.proxy_providers[0].proxy == "lb"
+    assert cfg.proxy_providers[0].url == "https://sub.example/nodes.yaml"
+    assert cfg.proxy_providers[0].interval_s == 3600u32
+    assert cfg.rule_providers.len() == 1u64
+    assert cfg.rule_providers[0].url == "https://rules.example/domain.mrs"
+    assert cfg.rule_providers[0].interval_s == 86400u32
+    assert cfg.groups[0].kind == .LoadBalance
+    assert cfg.groups[0].strategy == "round-robin"
+    let rep = validate_config(cfg)
+    assert rep.ok
+
+    let pmap: Map<str, ProxyNodeConfig> = Map.new()
+    for i in 0..cfg.proxies.len() {
+        pmap.insert(cfg.proxies[i].name.clone(), cfg.proxies[i].clone())
+    }
+    match resolve_dialer_chain(pmap, "chained") {
+        .Ok(chain) => {
+            assert chain.len() == 3u64
+            assert chain[0] == "chained" && chain[1] == "hop1" && chain[2] == "hop2"
+        },
+        .Err(_) => assert false,
+    }
+    match resolve_dialer_chain(pmap, "ss1") {
+        .Ok(chain0) => assert chain0.len() == 1u64 && chain0[0] == "ss1",
+        .Err(_) => assert false,
+    }
+}
+
+test "wave2 dialer chain rejects loop missing target and depth overflow" {
+    let loop_yml = "proxies:
+  - name: a
+    type: socks5
+    server: a.example
+    port: 1080
+    dialer-proxy: b
+  - name: b
+    type: http
+    server: b.example
+    port: 8080
+    dialer-proxy: a
+"
+    let loop_cfg = parse_config_yaml(loop_yml)?
+    let pmap: Map<str, ProxyNodeConfig> = Map.new()
+    for i in 0..loop_cfg.proxies.len() {
+        pmap.insert(loop_cfg.proxies[i].name.clone(), loop_cfg.proxies[i].clone())
+    }
+    let is_loop = match resolve_dialer_chain(pmap, "a") {
+        .Err(.Loop) => true,
+        _ => false,
+    }
+    assert is_loop
+    assert !validate_config(loop_cfg).ok
+
+    let miss_yml = "proxies:
+  - name: a
+    type: socks5
+    server: a.example
+    port: 1080
+    dialer-proxy: ghost
+"
+    let miss_cfg = parse_config_yaml(miss_yml)?
+    let mmap: Map<str, ProxyNodeConfig> = Map.new()
+    for i in 0..miss_cfg.proxies.len() {
+        mmap.insert(miss_cfg.proxies[i].name.clone(), miss_cfg.proxies[i].clone())
+    }
+    let is_miss = match resolve_dialer_chain(mmap, "a") {
+        .Err(.Missing) => true,
+        _ => false,
+    }
+    assert is_miss
+
+    let deep_yml = "proxies:
+  - name: p0
+    type: http
+    server: p0.example
+    port: 80
+    dialer-proxy: p1
+  - name: p1
+    type: http
+    server: p1.example
+    port: 80
+    dialer-proxy: p2
+  - name: p2
+    type: http
+    server: p2.example
+    port: 80
+    dialer-proxy: p3
+  - name: p3
+    type: http
+    server: p3.example
+    port: 80
+    dialer-proxy: p4
+  - name: p4
+    type: http
+    server: p4.example
+    port: 80
+    dialer-proxy: p5
+  - name: p5
+    type: http
+    server: p5.example
+    port: 80
+"
+    let deep_cfg = parse_config_yaml(deep_yml)?
+    let dmap: Map<str, ProxyNodeConfig> = Map.new()
+    for i in 0..deep_cfg.proxies.len() {
+        dmap.insert(deep_cfg.proxies[i].name.clone(), deep_cfg.proxies[i].clone())
+    }
+    let is_deep = match resolve_dialer_chain(dmap, "p0") {
+        .Err(.TooDeep) => true,
+        _ => false,
+    }
+    assert is_deep
+}
+
+test "wave2 provider status api exposes refresh state" {
+    let h: Map<str, NodeHealth> = Map.new()
+    let st = ApiState {
+        secret: "k",
+        cors_origins: [],
+        mode: "rule",
+        allow_lan: false,
+        bind_address: "",
+        ipv6: false,
+        unified_delay: false,
+        log_level: "warning",
+        mixed_port: 7890u16,
+        redir_port: 0u16,
+        tproxy_port: 0u16,
+        groups: [],
+        proxy_leaves: [ProxyLeafInfo { name: "n1", kind: "trojan" }],
+        health: move h,
+        rules: [],
+        providers: [ProviderSummary {
+            name: "sub1",
+            kind: "http",
+            proxies: ["n1"],
+            url: "https://sub.example/nodes.yaml",
+            proxy: "lb",
+            interval_s: 3600u32,
+            status: "ok",
+            last_error: "",
+            last_refresh_ns: 123u64,
+            next_refresh_ns: 456u64,
+            last_bytes: 2048u64,
+            refresh_count: 3u64,
+        }],
+        rule_providers: [RuleProvSummary {
+            name: "rp1",
+            behavior: "domain",
+            format: "mrs",
+            url: "https://rules.example/domain.mrs",
+            proxy: "",
+            interval_s: 86400u32,
+            status: "error",
+            last_error: "timeout",
+            last_refresh_ns: 10u64,
+            next_refresh_ns: 20u64,
+            last_bytes: 0u64,
+            refresh_count: 1u64,
+        }],
+        active_conns: 0u64,
+        total_conns: 0u64,
+        total_up: 0u64,
+        total_down: 0u64,
+        conn_list: [],
+        kill_ids: [],
+        kill_all: false,
+        probe_requests: [],
+            provider_refresh_requests: [],
+    }
+    let prov = handle_api_request(mut st, "GET", "/providers/proxies", "Bearer k", "", "", 0u64)
+    assert prov.status == 200u16
+    assert prov.body.contains("\"vehicleType\":\"HTTP\"")
+    assert prov.body.contains("\"url\":\"https://sub.example/nodes.yaml\"")
+    assert prov.body.contains("\"status\":\"ok\"")
+    assert prov.body.contains("\"refreshCount\":3")
+    assert prov.body.contains("\"lastBytes\":2048")
+    assert prov.body.contains("\"proxy\":\"lb\"")
+    let rules = handle_api_request(mut st, "GET", "/providers/rules", "Bearer k", "", "", 0u64)
+    assert rules.status == 200u16
+    assert rules.body.contains("\"status\":\"error\"")
+    assert rules.body.contains("\"lastError\":\"timeout\"")
+    assert rules.body.contains("\"refreshCount\":1")
+    // Wave 4: manual PUT refresh triggers for zashboard.
+    let putp = handle_api_request(mut st, "PUT", "/providers/proxies/sub1", "Bearer k", "", "", 0u64)
+    assert putp.status == 204u16
+    assert st.provider_refresh_requests.len() == 1u64
+    let (pn1, pk1) = st.provider_refresh_requests[0]
+    assert pn1 == "sub1" && pk1 == "proxy"
+    let putr = handle_api_request(mut st, "PUT", "/providers/rules/rp1", "Bearer k", "", "", 0u64)
+    assert putr.status == 204u16
+    assert st.provider_refresh_requests.len() == 2u64
+    let (pn2, pk2) = st.provider_refresh_requests[1]
+    assert pn2 == "rp1" && pk2 == "rule"
+    let putbad = handle_api_request(mut st, "PUT", "/providers/proxies/", "Bearer k", "", "", 0u64)
+    assert putbad.status == 400u16
+    let putunauth = handle_api_request(mut st, "PUT", "/providers/proxies/sub1", "Bearer wrong", "", "", 0u64)
+    assert putunauth.status == 401u16
+    assert st.provider_refresh_requests.len() == 2u64
+}
+
+test "wave2 dns policy forwards encrypted upstreams and httpupgrade codecs roundtrip" {
+    let policy = DnsPolicy {
+        fake_ip_mode: false,
+        ipv6_enabled: true,
+        hosts: Map.new(),
+        filter_rules: [],
+        ns_policies: [],
+        default_servers: ["tls://dns.alidns.com:853", "https://dns.google/dns-query"],
+    }
+    let pool = FakeIpPool.default_198_18()
+    let dcache = DnsCache.new(16u64)?
+    let sets: Map<str, RuleSetData> = Map.new()
+    let q = encode_dns_a_query(0x3344u16, "example.com")
+    match handle_dns_query(mut pool, mut dcache, policy, sets, q.view_of(), 1u64)? {
+        .Forward { upstreams, qid, .. } => {
+            assert upstreams.len() == 2u64
+            assert upstreams[0] == "tls://dns.alidns.com:853"
+            assert qid == 0x3344u16
+        },
+        .Reply { .. } => assert false,
+    }
+
+    // HTTPUpgrade handshake using explicit key + sticky bytes preservation.
+    let key = "MDEyMzQ1Njc4OWFiY2RlZg=="
+    let req = build_httpupgrade_request_with_key("up.example", "/up", ["X-Test: 1"], key)
+    let req_s = try { std.text.from_utf8_slice(req.view_of())? } catch { std.Malformed { at: _ } => "" }
+    assert req_s.starts_with("GET /up HTTP/1.1\r\n")
+    assert req_s.contains("Host: up.example\r\n")
+    assert req_s.contains("Upgrade: websocket\r\n")
+    assert req_s.contains("Sec-WebSocket-Key: $key\r\n")
+    let accept = httpupgrade_accept_for_key(key)
+    let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\nSTICKY"
+    let parsed = parse_httpupgrade_response(std.bytes.of_str(resp).view_of(), key)?
+    let .Some(hr) = parsed else { assert false; return }
+    assert hr.status == 101u16
+    assert hr.remaining.len() == 6u64
+    assert std.text.from_utf8_slice(hr.remaining.view_of())? == "STICKY"
+
+    // DoT framing + DoH encode/decode helpers.
+    let wire = encode_dns_a_query(0x5566u16, "dns.example")
+    let framed = encode_dot_frame(wire.view_of())
+    assert framed.view_of()[0] == (wire.len() >> 8).to_u8()
+    let dec = decode_dot_frame(framed.view_of())?
+    let .Some((dw, used)) = dec else { assert false; return }
+    assert used == framed.len() && dw.len() == wire.len()
+    let qv = encode_doh_get_query(wire.view_of())
+    let back = decode_doh_get_query(qv)
+    assert back is .Some(b2) && b2.len() == wire.len()
+    assert is_dns_message_content_type("Application/DNS-Message; charset=utf-8")
+}
+
+test "wave2 fixes: servfail encoding and keyed load-balance resolution" {
+    let q = encode_dns_a_query(0x7788u16, "fail.example")
+    let sf = encode_dns_servfail(q.view_of())
+    assert sf.len() >= 12u64
+    assert std.bytes.load_u16_be(sf.view_of(), 0u64) == 0x7788u16
+    assert (std.bytes.load_u16_be(sf.view_of(), 2u64) & 0x000fu16) == 2u16
+    assert (std.bytes.load_u16_be(sf.view_of(), 2u64) & 0x8000u16) != 0u16
+    assert std.bytes.load_u16_be(sf.view_of(), 4u64) == 1u16
+    let bad = std.bytes.of_str("xx")
+    assert encode_dns_servfail(bad.view_of()).is_empty()
+
+    let g = ProxyGroup.new("LBKEY", .LoadBalance)
+    g.members = ["a", "b"]
+    g.strategy = "consistent-hashing"
+    let groups: Vec<ProxyGroup> = []
+    groups.push(g)
+    let health1: Map<str, NodeHealth> = Map.new()
+    let k1a = resolve_target_node_key(groups.view_of(), mut health1, "LBKEY", 1u64, "host1:443")
+    let k1b = resolve_target_node_key(groups.view_of(), mut health1, "LBKEY", 99u64, "host1:443")
+    assert k1a == k1b && (k1a == "a" || k1a == "b")
+    let seen: Set<str> = Set.new()
+    let health2: Map<str, NodeHealth> = Map.new()
+    for i in 0..8u64 {
+        let kk = "target-$i:443"
+        let p = resolve_target_node_key(groups.view_of(), mut health2, "LBKEY", 5u64, kk)
+        let _ = seen.insert(p)
+    }
+    assert seen.len() >= 2u64
+
+    let g2 = ProxyGroup.new("LBRR", .LoadBalance)
+    g2.members = ["a", "b"]
+    g2.strategy = "round-robin"
+    let groups2: Vec<ProxyGroup> = []
+    groups2.push(g2)
+    let health3: Map<str, NodeHealth> = Map.new()
+    let r0 = resolve_target_node_key(groups2.view_of(), mut health3, "LBRR", 1u64, "")
+    let r1 = resolve_target_node_key(groups2.view_of(), mut health3, "LBRR", 1u64, "")
+    let r2 = resolve_target_node_key(groups2.view_of(), mut health3, "LBRR", 1u64, "")
+    let r3 = resolve_target_node_key(groups2.view_of(), mut health3, "LBRR", 1u64, "")
+    assert r0 != r1 && r1 != r2 && r2 != r3
+    assert r0 == r2 && r1 == r3
+}
+
+test "wave2 trojan and socks/http/ss codecs integrate end to end" {
+    let password = "s3cret"
+    let target = TargetAddr { host: .Domain { name: "example.com" }, port: 443u16 }
+    let payload_b = std.bytes.of_str("hello")
+    let out = std.bytes.Bytes.with_capacity(256)
+    encode_trojan_request(password, TROJAN_CMD_CONNECT, target, payload_b.view_of(), mut out)
+    let ov = out.view_of()
+    assert ov.len >= 56u64 + 2u64 + 1u64 + 1u64 + 11u64 + 2u64 + 5u64
+    assert std.text.from_utf8_slice(ov[0..56])? == trojan_password_hex(password)
+    let req = decode_trojan_request(ov, password)?
+    assert req.cmd == TROJAN_CMD_CONNECT
+    assert req.consumed == ov.len
+    assert req.payload_len == 5u64
+    let payload_s = std.text.from_utf8_slice(ov[req.payload_from..req.payload_from + req.payload_len])?
+    assert payload_s == "hello"
+
+    let udp_buf = std.bytes.Bytes.with_capacity(128)
+    encode_trojan_udp_packet(target, payload_b.view_of(), mut udp_buf)
+    let pkt = decode_trojan_udp_packet(udp_buf.view_of())?
+    assert pkt.consumed == udp_buf.len() && pkt.payload.len() == 5u64
+
+    // SOCKS5 address bytes match what SS-2022 payload expects at stream start.
+    let addr_bytes = socks_addr_bytes(target)
+    assert addr_bytes.len() == 15u64
+    assert addr_bytes[0] == 0x03u8
+
+    // HTTP CONNECT handshake roundtrip.
+    let hreq = build_http_connect_request(target, "user", "pass", ["X-A: b"])
+    let hreq_s = std.text.from_utf8_slice(hreq.view_of())?
+    assert hreq_s.starts_with("CONNECT example.com:443 HTTP/1.1\r\n")
+    assert hreq_s.contains("Proxy-Authorization: Basic ")
+    assert hreq_s.contains("X-A: b\r\n")
+    let hresp = "HTTP/1.1 200 Connection established\r\nExtra: v\r\n\r\nTRAIL"
+    match parse_http_connect_response(std.bytes.of_str(hresp).view_of()) {
+        .Connected { status: st, consumed: cons } => {
+            assert st == 200u16
+            let rest = std.text.from_utf8_slice(std.bytes.of_str(hresp).view_of()[cons..hresp.len])?
+            assert rest == "TRAIL"
+        },
+        _ => assert false,
+    }
+
+    // SS-2022 TCP client encode/decode smoke (uses fixed timestamp).
+    let .Some(proto) = parse_ss_cipher("2022-blake3-aes-128-gcm") else { assert false; return }
+    let r64: [u8; 64] = [0x11u8; 64]
+    let sc = SsTcpClient.new(proto, "AAECAwQFBgcICQoLDA0ODw==", r64)?
+    sc.set_timestamp(1700000000u64)
+    provide { std.sys.Host } {
+        let enc = sc.encode(addr_bytes.view_of(), r64)?
+        assert enc.len() > addr_bytes.len()
+    }
+}

@@ -1,0 +1,35 @@
+namespace bcore
+
+test "fake-ip-range parser accepts cidr and falls back on invalid input" {
+    let r = parse_fake_ipv4_cidr("10.20.0.0/16")
+    assert r is .Some((base, prefix)) && base == 0x0a140000u32 && prefix == 16u8
+    let r2 = parse_fake_ipv4_cidr(" 172.16.5.4/12 ")
+    assert r2 is .Some((base2, prefix2)) && base2 == 0xac100504u32 && prefix2 == 12u8
+    assert parse_fake_ipv4_cidr("198.18.0.1") is .None
+    assert parse_fake_ipv4_cidr("198.18.0.1/33") is .None
+    assert parse_fake_ipv4_cidr("not-an-ip/16") is .None
+
+    let pool = fake_ip_pool_from_range("10.20.0.1/16", 2u32)
+    assert pool.base == 0x0a140000u32 && pool.ttl == 2u32
+    let ip = pool.allocate("example.com")
+    assert (ip.bits() & 0xffff0000u32) == 0x0a140000u32
+    assert pool.contains_ip(ip)
+
+    let fallback = fake_ip_pool_from_range("garbage", 1u32)
+    assert fallback.base == 0xc6120000u32 && fallback.span == 16384u32
+    let tiny = fake_ip_pool_from_range("10.0.0.0/32", 3u32)
+    assert tiny.base == 0xc6120000u32 && tiny.ttl == 3u32
+}
+
+test "config fake-ip-range is honored and vision flow is case-insensitive" {
+    let yml = "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-range: 10.55.0.0/16\n  fake-ip-ttl: 4\nproxies:\n  - name: v1\n    type: vless\n    server: example.com\n    port: 443\n    uuid: 11111111-1111-1111-1111-111111111111\n    flow: XTLS-RPRX-VISION\n"
+    let cfg = parse_config_yaml(yml)?
+    assert cfg.dns.fake_ip_range == "10.55.0.0/16"
+    let pool = fake_ip_pool_from_range(cfg.dns.fake_ip_range, cfg.dns.fake_ip_ttl)
+    let ip = pool.allocate("x.example")
+    assert (ip.bits() & 0xffff0000u32) == 0x0a370000u32
+    assert cfg.proxies.len() == 1u64
+    assert is_vision_flow(cfg.proxies[0].flow)
+    assert is_vision_flow("xtls-rprx-vision")
+    assert !is_vision_flow("")
+}

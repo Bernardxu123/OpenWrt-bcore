@@ -1,0 +1,903 @@
+namespace bcore
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+priv fn ps_fixed_seed() -> [u8; 32] {
+    [0x5au8; 32]
+}
+
+priv fn ps_proxy_yaml(names: [str], port: u16) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64 + names.len * 96u64)
+    b.push_str("proxies:\n")
+    for i in 0..names.len {
+        b.push_str("  - name: \"")
+        b.push_str(names[i])
+        b.push_str("\"\n    type: vless\n    server: 198.51.100.1\n    port: ")
+        b.push_u64(port.to_u64())
+        b.push_str("\n    uuid: 00010203-0405-0607-0809-0a0b0c0d0e0f\n    tls: true\n")
+    }
+    try { b.into_str()? } catch { std.Malformed { at: _ } => "" }
+}
+
+priv fn ps_expect_proxy_err(body: str, want: ProviderSyncError) -> bool {
+    let b = std.bytes.of_str(body)
+    try {
+        let _ = validate_proxy_provider_body(b.view_of())?
+        false
+    } catch {
+        err => err == want
+    }
+}
+
+priv fn ps_expect_provider_err(kind: str, format: str, body: [u8], want: ProviderSyncError) -> bool {
+    try {
+        let _ = validate_provider_body(kind, format, body)?
+        false
+    } catch {
+        err => err == want
+    }
+}
+
+priv fn ps_expect_redirect_err(url: str, loc: str, used: u32, limit: u32, want: ProviderSyncError) -> bool fails { HttpClientError } {
+    let base = parse_http_url(url)?
+    try {
+        let _ = resolve_provider_redirect(base, loc, used, limit)?
+        false
+    } catch {
+        err => err == want
+    }
+}
+
+priv fn ps_fetch_cfg(url: str, kind: str, max_bytes: u64, timeout_ms: u32, redirect_limit: u32) -> ProviderFetchConfig {
+    let cfg = ProviderFetchConfig.defaults(url, "cache/out.bin", kind)
+    cfg.max_bytes = max_bytes
+    cfg.timeout_ms = timeout_ms
+    cfg.redirect_limit = redirect_limit
+    cfg.skip_verify = true
+    cfg
+}
+
+priv fn ps_prepare(cfg: ProviderFetchConfig, now_ns: u64) -> AsyncProviderFetch fails { ProviderSyncError } {
+    let no_addrs: Vec<std.sys.SocketAddr> = []
+    let seed = ps_fixed_seed()
+    prepare_provider_fetch(cfg, no_addrs, 0u64, seed, now_ns, Option.None)?
+}
+
+priv fn ps_prepare_via(cfg: ProviderFetchConfig, via: ProxyVia, now_ns: u64) -> AsyncProviderFetch fails { ProviderSyncError } {
+    let no_addrs: Vec<std.sys.SocketAddr> = []
+    let seed = ps_fixed_seed()
+    prepare_provider_fetch(cfg, no_addrs, 0u64, seed, now_ns, Option.Some(via.clone()))?
+}
+
+priv fn ps_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { kind: _, path: _ } => false }
+}
+
+// ---------------------------------------------------------------------------
+// Proxy CONNECT request bytes + response parsing (sticky bytes)
+// ---------------------------------------------------------------------------
+
+test "provider connect request bytes and auth headers" {
+    let plain = build_provider_connect_request("example.test", 443u16, "", "")
+    let s = std.text.from_utf8_slice(plain.view_of())?
+    assert s == "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
+
+    let auth = build_provider_connect_request("example.test", 8443u16, "user", "pass")
+    let sa = std.text.from_utf8_slice(auth.view_of())?
+    assert sa.starts_with("CONNECT example.test:8443 HTTP/1.1\r\n")
+    assert sa.contains("Host: example.test:8443\r\n")
+    assert sa.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n")
+    assert sa.ends_with("\r\n\r\n")
+
+    let v6 = build_provider_connect_request("2001:db8::1", 443u16, "", "")
+    let sv6 = std.text.from_utf8_slice(v6.view_of())?
+    assert sv6.starts_with("CONNECT [2001:db8::1]:443 HTTP/1.1\r\n")
+
+    let via = ProxyVia.local(7890u16)
+    assert via.host == "127.0.0.1" && via.port == 7890u16 && via.username == ""
+    assert parse_proxy_via_addr(via) is .Some(pa) && pa.port() == 7890u16
+    let via_host = ProxyVia.with_auth("localhost", 7891u16, "u", "p")
+    assert parse_proxy_via_addr(via_host) is .Some(ph) && ph.port() == 7891u16
+    let via_v6 = ProxyVia.with_auth("[::1]", 7892u16, "", "")
+    assert parse_proxy_via_addr(via_v6) is .Some(p6) && p6.port() == 7892u16
+    let via_bad = ProxyVia.with_auth("proxy.example", 7890u16, "", "")
+    assert parse_proxy_via_addr(via_bad) is .None
+}
+
+test "provider connect response parsing preserves sticky post-header bytes" {
+    let hdr = "HTTP/1.1 200 Connection established\r\nProxy-Agent: bcore\r\n\r\n"
+    let hdr_bytes = std.bytes.of_str(hdr)
+    match parse_provider_connect_response(hdr_bytes.view_of()) {
+        .Connected { status, consumed, rest } => {
+            assert status == 200u16
+            assert consumed == hdr.len()
+            assert rest.is_empty()
+        },
+        _ => assert false,
+    }
+
+    // Partial header returns NeedMore.
+    let partial = std.bytes.of_str("HTTP/1.1 200 Connection established\r\nProx")
+    match parse_provider_connect_response(partial.view_of()) {
+        .NeedMore => (),
+        _ => assert false,
+    }
+
+    // Sticky early TLS bytes (including inside a binary prefix that starts
+    // before any header?  All bytes after the header terminator must be kept.)
+    let body_b = std.bytes.Bytes.with_capacity(64u64)
+    body_b.push_bytes(hdr_bytes.view_of())
+    body_b.push_bytes([0x16u8, 0x03u8, 0x03u8, 0x00u8, 0x05u8, 0x01u8, 0x00u8, 0x00u8, 0xaau8])
+    match parse_provider_connect_response(body_b.view_of()) {
+        .Connected { status, consumed: _, rest } => {
+            assert status == 200u16
+            let want: [u8] = [0x16u8, 0x03u8, 0x03u8, 0x00u8, 0x05u8, 0x01u8, 0x00u8, 0x00u8, 0xaau8]
+            assert rest.view_of() == want
+        },
+        _ => assert false,
+    }
+
+    let denied = std.bytes.of_str("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")
+    match parse_provider_connect_response(denied.view_of()) {
+        .Failed { status } => assert status == 407u16,
+        _ => assert false,
+    }
+
+    // Over-limit header (no terminator) is rejected by parse_http_connect_response.
+    let huge = std.bytes.Bytes.with_capacity(66_000u64)
+    for _ in 0..66_000u64 {
+        huge.push_byte('A')
+    }
+    match parse_provider_connect_response(huge.view_of()) {
+        .Failed { status } => assert status == 0u16,
+        _ => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Redirects
+// ---------------------------------------------------------------------------
+
+test "provider redirect resolution absolute relative and limit" {
+    let base = parse_http_url("https://a.test/x/y.yaml")?
+    let abs = resolve_provider_redirect(base, "/new?q=1", 0u32, 5u32)?
+    assert abs.scheme == "https" && abs.host == "a.test" && abs.port == 443u16 && abs.path == "/new?q=1"
+
+    let base2 = parse_http_url("https://a.test/x/y.yaml")?
+    let rel = resolve_provider_redirect(base2, "z.yaml", 0u32, 5u32)?
+    assert rel.host == "a.test" && rel.path == "/x/z.yaml"
+
+    let base3 = parse_http_url("https://a.test/x/y.yaml")?
+    let proto = resolve_provider_redirect(base3, "//cdn.b.test/r.mrs", 0u32, 5u32)?
+    assert proto.scheme == "https" && proto.host == "cdn.b.test" && proto.path == "/r.mrs"
+
+    let base4 = parse_http_url("https://a.test/x/y.yaml")?
+    let cross = resolve_provider_redirect(base4, "http://b.test:8080/sub", 0u32, 5u32)?
+    assert cross.scheme == "http" && cross.host == "b.test" && cross.port == 8080u16 && cross.path == "/sub"
+
+    assert ps_expect_redirect_err("https://a.test/x", "/n", 5u32, 5u32, ProviderSyncError.TooManyRedirects)?
+    assert ps_expect_redirect_err("https://a.test/x", "/n", 1u32, 1u32, ProviderSyncError.TooManyRedirects)?
+    assert ps_expect_redirect_err("https://a.test/x", "http://a b/x", 0u32, 5u32, ProviderSyncError.BadUrl)?
+    assert format_http_url(parse_http_url("https://a.test:443/x")?) == "https://a.test/x"
+    assert format_http_url(parse_http_url("http://a.test:8080/x")?) == "http://a.test:8080/x"
+}
+
+test "provider state machine follows redirect via feed and resolves next host" {
+    provide { std.sys.Host } {
+        let cfg = ps_fetch_cfg("https://a.test/p/nodes.yaml", "proxy", 1024u64, 1000u32, 2u32)
+        let f = ps_prepare(cfg, 100u64)?
+        assert f.phase == .NeedResolve
+        assert f.fd == -1
+        let redir = std.bytes.of_str("HTTP/1.1 302 Found\r\nLocation: /next/nodes.yaml\r\nContent-Length: 0\r\n\r\n")
+        match f.feed_response_bytes(redir.view_of(), 200u64) {
+            .NeedResolve { host, port } => {
+                assert host == "a.test"
+                assert port == 443u16
+            },
+            _ => assert false,
+        }
+        assert f.redirects == 1u32
+        assert f.current_url() == "https://a.test/next/nodes.yaml"
+        assert f.fd == -1
+        let addrs: Vec<std.sys.SocketAddr> = [std.sys.SocketAddr.localhost(443u16)]
+        assert f.provide_addrs(addrs.clone())
+        assert f.phase == .Init
+        assert !f.provide_addrs(addrs.clone())
+        // Second redirect exceeds redirect_limit=2? (1 followed, 2nd allowed)
+        let redir2 = std.bytes.of_str("HTTP/1.1 301 Moved\r\nLocation: //b.test:8443/final.mrs\r\nContent-Length: 0\r\n\r\n")
+        match f.feed_response_bytes(redir2.view_of(), 300u64) {
+            .NeedResolve { host, port } => {
+                assert host == "b.test"
+                assert port == 8443u16
+            },
+            _ => assert false,
+        }
+        assert f.redirects == 2u32
+        assert f.current_url() == "https://b.test:8443/final.mrs"
+        // Third redirect hits limit and fails without touching cache.
+        let redir3 = std.bytes.of_str("HTTP/1.1 302 Found\r\nLocation: /again\r\nContent-Length: 0\r\n\r\n")
+        match f.feed_response_bytes(redir3.view_of(), 400u64) {
+            .Failed { error } => assert error == ProviderSyncError.TooManyRedirects,
+            _ => assert false,
+        }
+        assert f.phase == .Failed
+        assert f.fd == -1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// max_bytes / header limits
+// ---------------------------------------------------------------------------
+
+test "provider http response parser max_bytes boundary and header limit" {
+    let exact = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabcde"
+    let exb = std.bytes.of_str(exact)
+    match parse_provider_http_response(exb.view_of(), 5u64) {
+        .Complete { status, body, content_type: _, location } => {
+            assert status == 200u16 && body.view_of() == [97u8, 98u8, 99u8, 100u8, 101u8]
+            assert location == ""
+        },
+        _ => assert false,
+    }
+    match parse_provider_http_response(exb.view_of(), 4u64) {
+        .TooLarge => (),
+        _ => assert false,
+    }
+    // Body one byte over max with max+1 declared -> rejected.
+    let over = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabcdef"
+    let ovb = std.bytes.of_str(over)
+    match parse_provider_http_response(ovb.view_of(), 5u64) {
+        .TooLarge => (),
+        _ => assert false,
+    }
+    // Incomplete body under limit -> NeedMore; exact max once complete.
+    let partial = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabc"
+    let pb = std.bytes.of_str(partial)
+    match parse_provider_http_response(pb.view_of(), 5u64) {
+        .NeedMore => (),
+        _ => assert false,
+    }
+    // Chunked boundary: 4-byte chunk passes with max=4 and fails with max=3.
+    let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n0\r\n\r\n"
+    let cb = std.bytes.of_str(chunked)
+    match parse_provider_http_response(cb.view_of(), 4u64) {
+        .Complete { body, .. } => {
+            assert body.len() == 4u64
+            assert body.view_of() == [97u8, 98u8, 99u8, 100u8]
+        },
+        _ => assert false,
+    }
+    match parse_provider_http_response(cb.view_of(), 3u64) {
+        .TooLarge => (),
+        _ => assert false,
+    }
+
+    // Header bigger than the 64 KiB parser limit is rejected as BadHttp.
+    let huge = std.bytes.Bytes.with_capacity(70_000u64)
+    huge.push_str("HTTP/1.1 200 OK\r\nX-Big: ")
+    for _ in 0..70_000u64 {
+        huge.push_byte('A')
+    }
+    huge.push_str("\r\n\r\n")
+    match parse_provider_http_response(huge.view_of(), 1024u64) {
+        .BadHttp => (),
+        _ => assert false,
+    }
+
+    // Defaults / overrides.
+    assert provider_default_max_bytes("proxy") == PROVIDER_PROXY_DEFAULT_MAX_BYTES
+    assert provider_default_max_bytes("rule") == PROVIDER_RULE_DEFAULT_MAX_BYTES
+    assert provider_default_max_bytes("other") == 0u64
+    assert provider_effective_max_bytes("rule", 123u64) == 123u64
+    assert provider_effective_max_bytes("proxy", 0u64) == PROVIDER_PROXY_DEFAULT_MAX_BYTES
+}
+
+test "provider state machine max_bytes exact passes and plus one fails without buffering" {
+    provide { std.sys.Host } {
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n"
+        let good_cfg = ps_fetch_cfg("https://a.test/p.yaml", "proxy", 8u64, 1000u32, 5u32)
+        let fg = ps_prepare(good_cfg, 0u64)?
+        assert fg.max_bytes == 8u64
+        assert !fg.want_write()
+        let resp_good = std.bytes.Bytes.with_capacity(128u64)
+        resp_good.push_str(hdr)
+        resp_good.push_str("abcdefgh")
+        match fg.feed_response_bytes(resp_good.view_of(), 10u64) {
+            .Done { body, status, final_url, redirects, content_type: _ } => {
+                assert status == 200u16
+                assert body.len() == 8u64
+                assert body.view_of() == [97u8, 98u8, 99u8, 100u8, 101u8, 102u8, 103u8, 104u8]
+                assert final_url == "https://a.test/p.yaml"
+                assert redirects == 0u32
+            },
+            _ => assert false,
+        }
+        assert fg.phase == .Done && fg.fd == -1
+
+        let bad_cfg = ps_fetch_cfg("https://a.test/p.yaml", "proxy", 8u64, 1000u32, 5u32)
+        let fb = ps_prepare(bad_cfg, 0u64)?
+        let resp_bad = std.bytes.Bytes.with_capacity(128u64)
+        resp_bad.push_str("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n")
+        resp_bad.push_str("abcdefghi")
+        match fb.feed_response_bytes(resp_bad.view_of(), 10u64) {
+            .Failed { error } => assert error == ProviderSyncError.TooLarge,
+            _ => assert false,
+        }
+        assert fb.phase == .Failed && fb.fd == -1
+
+        // Oversized single feed chunk beyond the bounded response buffer is
+        // rejected before appending anything.
+        let huge_cfg = ps_fetch_cfg("https://a.test/p.yaml", "proxy", 8u64, 1000u32, 5u32)
+        let fh = ps_prepare(huge_cfg, 0u64)?
+        let big = std.bytes.Bytes.with_capacity(330_000u64)
+        let chunk_1k: [u8] = [120u8; 1024]
+        for _ in 0..322u64 { big.push_bytes(chunk_1k) }
+        assert big.len() > 8u64 + 65536u64 + 262144u64
+        match fh.feed_response_bytes(big.view_of(), 10u64) {
+            .Failed { error } => assert error == ProviderSyncError.TooLarge,
+            _ => assert false,
+        }
+        assert fh.phase == .Failed && fh.fd == -1
+        // Over-limit HTTP header bytes also fail as BadHttp rather than hanging.
+        let hdr_cfg = ps_fetch_cfg("https://a.test/p.yaml", "proxy", 8u64, 1000u32, 5u32)
+        let fhd = ps_prepare(hdr_cfg, 10u64)?
+        let hbig = std.bytes.Bytes.with_capacity(66_000u64)
+        let hchunk: [u8] = [65u8; 1000]
+        for _ in 0..66u64 { hbig.push_bytes(hchunk) }
+        match fhd.feed_response_bytes(hbig.view_of(), 20u64) {
+            .Failed { error } => assert error == ProviderSyncError.HttpError,
+            _ => assert false,
+        }
+
+        // Rule providers default to 16 MiB, proxy providers to 4 MiB; explicit
+        // override and timeout deadline are reflected on the state machine.
+        let rule_cfg = ps_fetch_cfg("https://a.test/r.mrs", "rule", 0u64, 500u32, 3u32)
+        let fr = ps_prepare(rule_cfg, 1000u64)?
+        assert fr.max_bytes == PROVIDER_RULE_DEFAULT_MAX_BYTES
+        assert fr.deadline_ns == 1000u64 + 500_000_000u64
+        let proxy_cfg = ps_fetch_cfg("https://a.test/p.yaml", "proxy", 0u64, 0u32, 0u32)
+        let fp = ps_prepare(proxy_cfg, 0u64)?
+        assert fp.max_bytes == PROVIDER_PROXY_DEFAULT_MAX_BYTES
+        assert fp.deadline_ns == PROVIDER_DEFAULT_TIMEOUT_MS.to_u64() * 1_000_000u64
+        // Proxy mode starts in Init (local listener needs no target DNS).
+        let via = ProxyVia.local(7890u16)
+        let fv = ps_prepare_via(ps_fetch_cfg("https://a.test/p.yaml", "proxy", 0u64, 500u32, 3u32), via, 0u64)?
+        assert fv.phase == .Init && fv.fd == -1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Timeouts (blackhole connect and stalled body)
+// ---------------------------------------------------------------------------
+
+test "provider timeout advances to error at deadline for blackhole and stalled body" {
+    provide { std.sys.Host } {
+        // Direct URL with no addresses enters NeedResolve; deadline still runs.
+        let cfg = ps_fetch_cfg("https://a.test/p.yaml", "proxy", 1024u64, 500u32, 5u32)
+        let f = ps_prepare(cfg, 1000u64)?
+        assert f.deadline_ns == 1000u64 + 500_000_000u64
+        match f.on_event(false, false, f.deadline_ns - 1u64) {
+            .NeedResolve { host, port } => {
+                assert host == "a.test" && port == 443u16
+            },
+            _ => assert false,
+        }
+        assert f.phase == .NeedResolve
+        match f.on_event(false, false, f.deadline_ns) {
+            .Failed { error } => assert error == ProviderSyncError.Timeout,
+            _ => assert false,
+        }
+        assert f.phase == .Failed && f.fd == -1
+        match f.last_error {
+            .Some(e) => assert e == ProviderSyncError.Timeout,
+            .None => assert false,
+        }
+
+        // Simulated blackhole TCP connect (no fd, no Net syscall): Pending
+        // before the deadline, Timeout at the exact deadline.
+        let cfg2 = ps_fetch_cfg("https://a.test/p.yaml", "proxy", 1024u64, 500u32, 5u32)
+        let fc = ps_prepare(cfg2, 0u64)?
+        fc.phase = .Connecting
+        assert fc.want_write()
+        match fc.on_event(false, false, 499_999_999u64) {
+            .Pending => (),
+            _ => assert false,
+        }
+        assert fc.phase == .Connecting
+        match fc.on_event(false, false, 500_000_000u64) {
+            .Failed { error } => assert error == ProviderSyncError.Timeout,
+            _ => assert false,
+        }
+        assert fc.phase == .Failed && fc.fd == -1
+
+        // Stalled TLS handshake (no readable/writable events) times out at the
+        // same deadline.
+        let cfg_tls = ps_fetch_cfg("https://a.test/p.yaml", "proxy", 1024u64, 500u32, 5u32)
+        let ft = ps_prepare(cfg_tls, 0u64)?
+        ft.phase = .TlsHandshake
+        match ft.on_event(false, false, 500_000_000u64) {
+            .Failed { error } => assert error == ProviderSyncError.Timeout,
+            _ => assert false,
+        }
+        assert ft.phase == .Failed && ft.fd == -1
+
+        // Stalled response body: headers + partial body keep Pending until the
+        // single overall deadline fires even with no further I/O events.
+        let cfg3 = ps_fetch_cfg("https://a.test/p.yaml", "proxy", 1024u64, 500u32, 5u32)
+        let fs = ps_prepare(cfg3, 0u64)?
+        let partial = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc")
+        match fs.feed_response_bytes(partial.view_of(), 100_000_000u64) {
+            .Pending => (),
+            _ => assert false,
+        }
+        assert fs.phase == .ReadingResponse
+        let empty: [u8] = []
+        match fs.feed_response_bytes(empty, 499_999_999u64) {
+            .Pending => (),
+            _ => assert false,
+        }
+        match fs.on_event(false, false, 500_000_000u64) {
+            .Failed { error } => assert error == ProviderSyncError.Timeout,
+            _ => assert false,
+        }
+        assert fs.phase == .Failed && fs.fd == -1
+
+        // abort() on an idle prepared fetch releases state idempotently.
+        let cfg4 = ps_fetch_cfg("https://a.test/p.yaml", "proxy", 1024u64, 500u32, 5u32)
+        let fa = ps_prepare(cfg4, 0u64)?
+        fa.abort()
+        assert fa.phase == .Failed && fa.fd == -1
+        fa.abort()
+        assert fa.fd == -1
+    }
+}
+
+test "provider prepare rejects invalid configs and proxy hosts" {
+    let good = ProviderFetchConfig.defaults("https://a.test/p.yaml", "c.yaml", "proxy")
+    let no_addrs: Vec<std.sys.SocketAddr> = []
+    let seed = ps_fixed_seed()
+    let e_trust = try {
+        let _ = prepare_provider_fetch(good, no_addrs.clone(), 0u64, seed, 0u64, Option.None)?
+        false
+    } catch {
+        err => err == ProviderSyncError.TrustStoreMissing
+    }
+    assert e_trust
+
+    let bad_url = ProviderFetchConfig.defaults("not-a-url", "c.yaml", "proxy")
+    bad_url.skip_verify = true
+    let e_url = try {
+        let _ = prepare_provider_fetch(bad_url, no_addrs.clone(), 0u64, seed, 0u64, Option.None)?
+        false
+    } catch {
+        err => err == ProviderSyncError.BadUrl
+    }
+    assert e_url
+
+    let ftp = ProviderFetchConfig.defaults("ftp://a.test/x", "c.yaml", "proxy")
+    ftp.skip_verify = true
+    let e_scheme = try {
+        let _ = prepare_provider_fetch(ftp, no_addrs.clone(), 0u64, seed, 0u64, Option.None)?
+        false
+    } catch {
+        err => err == ProviderSyncError.UnsupportedScheme
+    }
+    assert e_scheme
+
+    let bad_kind = ProviderFetchConfig.defaults("https://a.test/x", "c.yaml", "bogus")
+    bad_kind.skip_verify = true
+    let e_kind = try {
+        let _ = prepare_provider_fetch(bad_kind, no_addrs.clone(), 0u64, seed, 0u64, Option.None)?
+        false
+    } catch {
+        err => err == ProviderSyncError.InvalidKind
+    }
+    assert e_kind
+
+    let bad_via = ProviderFetchConfig.defaults("https://a.test/x", "c.yaml", "proxy")
+    bad_via.skip_verify = true
+    let via_bad = ProxyVia.with_auth("not-an-ip.invalid", 7890u16, "", "")
+    let e_via = try {
+        let _ = prepare_provider_fetch(bad_via, no_addrs.clone(), 0u64, seed, 0u64, Option.Some(via_bad))?
+        false
+    } catch {
+        err => err == ProviderSyncError.InvalidProxyHost
+    }
+    assert e_via
+
+    // http:// direct fetch does not need a trust store nor TLS roots.
+    let http_cfg = ProviderFetchConfig.defaults("http://a.test/p.yaml", "c.yaml", "proxy")
+    let addrs: Vec<std.sys.SocketAddr> = [std.sys.SocketAddr.localhost(80u16)]
+    let fhttp = prepare_provider_fetch(http_cfg, addrs, 0u64, seed, 0u64, Option.None)?
+    assert fhttp.phase == .Init && fhttp.fd == -1
+}
+
+// ---------------------------------------------------------------------------
+// Validators + atomic cache replacement / old cache preservation
+// ---------------------------------------------------------------------------
+
+test "provider yaml validator accepts valid body and rejects corrupt or invalid entries" {
+    let yaml_ok = "proxies:\n  - name: \"a\"\n    type: vless\n    server: 198.51.100.1\n    port: 443\n    uuid: 00010203-0405-0607-0809-0a0b0c0d0e0f\n  - name: \"b\"\n    type: trojan\n    server: b.test\n    port: 8443\n    password: pw\n"
+    let b_ok = std.bytes.of_str(yaml_ok)
+    let nodes = validate_proxy_provider_body(b_ok.view_of())?
+    assert nodes.len() == 2u64
+    assert nodes[0].name == "a" && nodes[0].kind == "vless" && nodes[0].port == 443u16
+    assert nodes[1].name == "b" && nodes[1].kind == "trojan" && nodes[1].port == 8443u16
+
+    // Empty proxies list is structurally valid YAML.
+    let yaml_empty = "proxies: []\n"
+    let be = std.bytes.of_str(yaml_empty)
+    let enodes = validate_proxy_provider_body(be.view_of())?
+    assert enodes.is_empty()
+
+    assert ps_expect_proxy_err("proxies: [unclosed", ProviderSyncError.InvalidYaml)
+    assert ps_expect_proxy_err("\tbad:\n  - : :", ProviderSyncError.InvalidYaml)
+    assert ps_expect_proxy_err("mode: rule\n", ProviderSyncError.InvalidProxyList)
+    assert ps_expect_proxy_err("proxies: not-a-list\n", ProviderSyncError.InvalidProxyList)
+    assert ps_expect_proxy_err("proxies:\n  - name: \"\"\n    type: vless\n    server: a.test\n    port: 443\n", ProviderSyncError.InvalidProviderEntry)
+    assert ps_expect_proxy_err("proxies:\n  - name: a\n    type: vless\n    server: a.test\n    port: 0\n", ProviderSyncError.InvalidProviderEntry)
+    assert ps_expect_proxy_err("proxies:\n  - name: a\n    type: ''\n    server: a.test\n    port: 443\n", ProviderSyncError.InvalidProviderEntry)
+    let dup = "proxies:\n  - name: a\n    type: vless\n    server: 198.51.100.1\n    port: 443\n    uuid: 00010203-0405-0607-0809-0a0b0c0d0e0f\n  - name: a\n    type: vless\n    server: 198.51.100.2\n    port: 443\n    uuid: 00010203-0405-0607-0809-0a0b0c0d0e0f\n"
+    assert ps_expect_proxy_err(dup, ProviderSyncError.DuplicateNode)
+
+    let bad_utf8: [u8] = [0xffu8, 0xfeu8, 0x00u8]
+    assert ps_expect_provider_err("proxy", "", bad_utf8, ProviderSyncError.InvalidUtf8)
+    assert ps_expect_provider_err("bogus", "", b_ok.view_of(), ProviderSyncError.InvalidKind)
+}
+
+test "provider mrs validator accepts real mrs and rejects corrupt truncated and non-mrs" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read("testdata/onedrive.mrs")?
+        let count = validate_rule_provider_body("mrs", raw.view_of())?
+        assert count > 0u64
+        // Empty/unspecified format defaults to mrs.
+        let count2 = validate_rule_provider_body("", raw.view_of())?
+        assert count2 == count
+        let snap = build_rule_provider_snapshot("r1", "domain", "mrs", raw.view_of())?
+        assert snap.name == "r1" && snap.behavior == "domain" && snap.format == "mrs"
+        assert snap.entry_count == count
+        assert snap.signature.len() >= 64u64
+        assert snap.payload.view_of() == raw.view_of()
+        let set = snap.parse_set()?
+        assert set.matches_domain("onedrive.com")
+
+        // Non-mrs format rejected.
+        let e_fmt = try {
+            let _ = validate_rule_provider_body("yaml", raw.view_of())?
+            false
+        } catch {
+            err => err == ProviderSyncError.UnsupportedFormat
+        }
+        assert e_fmt
+
+        // Truncated compressed stream.
+        let half = raw.len() / 2u64
+        let e_trunc = try {
+            let _ = validate_rule_provider_body("mrs", raw.view_of()[0..half])?
+            false
+        } catch {
+            err => err == ProviderSyncError.InvalidMrs
+        }
+        assert e_trunc
+
+        // Bad magic / corrupt compressed bytes.
+        let bad_magic: [u8] = [0x00u8, 0x00u8, 0x00u8, 0x00u8]
+        let e_magic = try {
+            let _ = validate_rule_provider_body("mrs", bad_magic)?
+            false
+        } catch {
+            err => err == ProviderSyncError.InvalidMrs
+        }
+        assert e_magic
+
+        let bad_bytes = std.bytes.Bytes.with_capacity(raw.len() + 2u64)
+        bad_bytes.push_bytes(raw.view_of()[0..raw.len() - 1u64])
+        bad_bytes.push_byte(0xffu8)
+        let e_bad = try {
+            let _ = validate_rule_provider_body("mrs", bad_bytes.view_of())?
+            false
+        } catch {
+            err => err == ProviderSyncError.InvalidMrs
+        }
+        assert e_bad
+
+        let junk = std.bytes.of_str("not an mrs file")
+        let e_junk = try {
+            let _ = validate_rule_provider_body("mrs", junk.view_of())?
+            false
+        } catch {
+            err => err == ProviderSyncError.InvalidMrs
+        }
+        assert e_junk
+    }
+}
+
+test "atomic cache commit validates first writes tmp then replaces and preserves old on failure" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("bcore-psync-cache-")?
+        defer dir.close_quiet()
+        let cache_path = std.path.join(dir.path(), "nested/providers/p1.yaml")
+        let rules_path = std.path.join(dir.path(), "nested/rules/r1.mrs")
+        let yaml_v1 = ps_proxy_yaml(["a", "b"], 443u16)
+        let yaml_v2 = ps_proxy_yaml(["a", "b", "c"], 8443u16)
+        let v1_b = std.bytes.of_str(yaml_v1)
+        let v2_b = std.bytes.of_str(yaml_v2)
+
+        // First commit creates parent directories and replaces atomically.
+        let committed = commit_provider_cache(cache_path, "proxy", "", v1_b.view_of())?
+        assert committed is .ProxyYaml
+        let read1 = std.sys.Fs.read(cache_path)?
+        assert read1.view_of() == v1_b.view_of()
+        assert !ps_file_exists("${cache_path}.tmp")
+
+        // Corrupt YAML must be rejected and leave existing cache byte-identical.
+        let bad_yaml = std.bytes.of_str("proxies: [oops\n")
+        let e_yaml = try {
+            let _ = commit_provider_cache(cache_path, "proxy", "", bad_yaml.view_of())?
+            false
+        } catch {
+            err => err == ProviderSyncError.InvalidYaml
+        }
+        assert e_yaml
+        let read_after_bad = std.sys.Fs.read(cache_path)?
+        assert read_after_bad.view_of() == v1_b.view_of()
+        assert !ps_file_exists("${cache_path}.tmp")
+
+        // Invalid proxy entry also rejected; cache untouched.
+        let bad_entry = std.bytes.of_str("proxies:\n  - name: x\n    type: \"\"\n    server: a.test\n    port: 443\n")
+        let e_entry = try {
+            let _ = commit_provider_cache(cache_path, "proxy", "", bad_entry.view_of())?
+            false
+        } catch {
+            err => err == ProviderSyncError.InvalidProviderEntry
+        }
+        assert e_entry
+        let read_after_entry = std.sys.Fs.read(cache_path)?
+        assert read_after_entry.view_of() == v1_b.view_of()
+
+        // Valid v2 atomically replaces v1 and leaves no tmp file behind.
+        let committed2 = commit_provider_cache(cache_path, "proxy", "", v2_b.view_of())?
+        assert committed2 is .ProxyYaml
+        let read2 = std.sys.Fs.read(cache_path)?
+        assert read2.view_of() == v2_b.view_of()
+        assert read2.view_of() != v1_b.view_of()
+        assert !ps_file_exists("${cache_path}.tmp")
+
+        // Rule .mrs commit: valid replaces, corrupt/truncated/non-mrs leave old.
+        let raw = std.sys.Fs.read("testdata/onedrive.mrs")?
+        let committed_rule = commit_provider_cache(rules_path, "rule", "mrs", raw.view_of())?
+        assert committed_rule is .RuleMrs
+        let read_rule = std.sys.Fs.read(rules_path)?
+        assert read_rule.view_of() == raw.view_of()
+        assert !ps_file_exists("${rules_path}.tmp")
+
+        let trunc = raw.view_of()[0..(raw.len() / 2u64)]
+        let e_trunc = try {
+            let _ = commit_provider_cache(rules_path, "rule", "mrs", trunc)?
+            false
+        } catch {
+            err => err == ProviderSyncError.InvalidMrs
+        }
+        assert e_trunc
+        let rule_after_bad = std.sys.Fs.read(rules_path)?
+        assert rule_after_bad.view_of() == raw.view_of()
+        assert !ps_file_exists("${rules_path}.tmp")
+
+        let e_fmt = try {
+            let _ = commit_provider_cache(rules_path, "rule", "yaml", raw.view_of())?
+            false
+        } catch {
+            err => err == ProviderSyncError.UnsupportedFormat
+        }
+        assert e_fmt
+        let rule_after_fmt = std.sys.Fs.read(rules_path)?
+        assert rule_after_fmt.view_of() == raw.view_of()
+        assert !ps_file_exists("${rules_path}.tmp")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snapshots, filtering, diffs, hot-swap and group repair
+// ---------------------------------------------------------------------------
+
+test "proxy snapshot builder applies filter exclude rename prefix suffix and fingerprints" {
+    let yaml = ps_proxy_yaml(["sg-01", "sg-bad", "hk-01"], 443u16)
+    let body = std.bytes.of_str(yaml)
+    let spec = default_proxy_provider_config("p1")
+    spec.filter = "^(sg|hk)-".clone()
+    spec.exclude_filter = "bad".clone()
+    spec.override_prefix = "PRE-".clone()
+    spec.override_suffix = "-X".clone()
+    spec.name_replaces = [ProxyNameReplace { pattern: "^sg-".clone(), target: "SG-".clone() }]
+    let snap = build_proxy_provider_snapshot("p1", spec, body.view_of())?
+    assert snap.name == "p1"
+    assert snap.nodes.len() == 2u64
+    assert snap.nodes[0].name == "PRE-SG-01-X"
+    assert snap.nodes[1].name == "PRE-hk-01-X"
+    assert snap.signature.len() >= 64u64
+    assert snap.source_len == body.len()
+    assert snap.node_fingerprints.contains("PRE-SG-01-X")
+    assert snap.node_fingerprints.contains("PRE-hk-01-X")
+    assert !snap.node_fingerprints.contains("PRE-sg-bad-X")
+    let names = snap.node_names()
+    assert names.len() == 2u64 && names[0] == "PRE-SG-01-X" && names[1] == "PRE-hk-01-X"
+    let nset = snap.node_set()
+    assert nset.contains("PRE-SG-01-X") && !nset.contains("sg-01")
+
+    // Duplicate final names (after name replace) are suppressed.
+    let dup_yaml = ps_proxy_yaml(["x-1", "y-1"], 443u16)
+    let dup_b = std.bytes.of_str(dup_yaml)
+    let spec2 = default_proxy_provider_config("p2")
+    spec2.name_replaces = [
+        ProxyNameReplace { pattern: "^x-".clone(), target: "N-".clone() },
+        ProxyNameReplace { pattern: "^y-".clone(), target: "N-".clone() },
+    ]
+    let snap2 = build_proxy_provider_snapshot("p2", spec2, dup_b.view_of())?
+    assert snap2.nodes.len() == 1u64
+    assert snap2.nodes[0].name == "N-1"
+}
+
+test "provider snapshot diff reports added removed and changed sorted names" {
+    let old_yaml = "proxies:\n  - name: a\n    type: vless\n    server: 198.51.100.1\n    port: 443\n    uuid: 00010203-0405-0607-0809-0a0b0c0d0e0f\n    tls: true\n  - name: b\n    type: vless\n    server: 198.51.100.1\n    port: 443\n    uuid: 00010203-0405-0607-0809-0a0b0c0d0e0f\n    tls: true\n  - name: c\n    type: vless\n    server: 198.51.100.1\n    port: 443\n    uuid: 00010203-0405-0607-0809-0a0b0c0d0e0f\n    tls: true\n"
+    let new_yaml = "proxies:\n  - name: a\n    type: vless\n    server: 198.51.100.1\n    port: 443\n    uuid: 00010203-0405-0607-0809-0a0b0c0d0e0f\n    tls: true\n  - name: b\n    type: vless\n    server: 198.51.100.1\n    port: 8443\n    uuid: 00010203-0405-0607-0809-0a0b0c0d0e0f\n    tls: true\n  - name: d\n    type: vless\n    server: 198.51.100.1\n    port: 443\n    uuid: 00010203-0405-0607-0809-0a0b0c0d0e0f\n    tls: true\n"
+    let old_b = std.bytes.of_str(old_yaml)
+    let new_b = std.bytes.of_str(new_yaml)
+    let spec = default_proxy_provider_config("p1")
+    let old_snap = build_proxy_provider_snapshot("p1", spec, old_b.view_of())?
+    let spec_new = default_proxy_provider_config("p1")
+    let new_snap = build_proxy_provider_snapshot("p1", spec_new, new_b.view_of())?
+    let diff = diff_proxy_snapshots(old_snap, new_snap)
+    assert diff.added.len() == 1u64 && diff.added[0] == "d"
+    assert diff.removed.len() == 1u64 && diff.removed[0] == "c"
+    assert diff.changed.len() == 1u64
+    assert diff.changed[0] == "b"
+    assert !provider_diff_is_empty(diff)
+    assert provider_diff_is_empty(empty_provider_diff())
+
+    // Same body -> empty diff.
+    let same_b = std.bytes.of_str(old_yaml)
+    let same_snap = build_proxy_provider_snapshot("p1", default_proxy_provider_config("p1"), same_b.view_of())?
+    let same_diff = diff_proxy_snapshots(old_snap, same_snap)
+    assert provider_diff_is_empty(same_diff)
+
+    // Rename only: old name removed, new name added, never dangling.
+    let rename_yaml = ps_proxy_yaml(["a", "b", "c-renamed"], 443u16)
+    let ren_b = std.bytes.of_str(rename_yaml)
+    let ren_snap = build_proxy_provider_snapshot("p1", default_proxy_provider_config("p1"), ren_b.view_of())?
+    let ren_diff = diff_proxy_snapshots(old_snap, ren_snap)
+    assert ren_diff.added.len() == 1u64 && ren_diff.added[0] == "c-renamed"
+    assert ren_diff.removed.len() == 1u64 && ren_diff.removed[0] == "c"
+    assert ren_diff.changed.is_empty()
+}
+
+test "provider hot swap returns new map and leaves old snapshots untouched" {
+    let old_yaml = ps_proxy_yaml(["a", "b"], 443u16)
+    let other_yaml = ps_proxy_yaml(["z"], 443u16)
+    let new_yaml = ps_proxy_yaml(["a", "c"], 8443u16)
+    let old_b = std.bytes.of_str(old_yaml)
+    let other_b = std.bytes.of_str(other_yaml)
+    let new_b = std.bytes.of_str(new_yaml)
+    let old_p1 = build_proxy_provider_snapshot("p1", default_proxy_provider_config("p1"), old_b.view_of())?
+    let old_p2 = build_proxy_provider_snapshot("p2", default_proxy_provider_config("p2"), other_b.view_of())?
+    let new_p1 = build_proxy_provider_snapshot("p1", default_proxy_provider_config("p1"), new_b.view_of())?
+    let providers: Map<str, ProxyProviderSnapshot> = Map.new()
+    providers.insert("p1".clone(), old_p1)
+    providers.insert("p2".clone(), old_p2)
+    let (next, diff) = hot_swap_proxy_provider(providers, move new_p1)
+    assert diff.added.len() == 1u64 && diff.added[0] == "c"
+    assert diff.removed.len() == 1u64 && diff.removed[0] == "b"
+    assert diff.changed.len() == 1u64 && diff.changed[0] == "a"
+    assert next.len() == 2u64
+    let np1 = next.get_cloned("p1") ?? empty_proxy_snapshot("missing")
+    assert np1.nodes.len() == 2u64 && np1.nodes[1].name == "c"
+    let np2 = next.get_cloned("p2") ?? empty_proxy_snapshot("missing")
+    assert np2.nodes.len() == 1u64 && np2.nodes[0].name == "z"
+    // Old map still contains the old p1 snapshot (immutability).
+    let op1 = providers.get_cloned("p1") ?? empty_proxy_snapshot("missing")
+    assert op1.nodes.len() == 2u64 && op1.nodes[0].name == "a" && op1.nodes[1].name == "b"
+
+    // Rule-provider hot swap + diff (same body, changed body, new provider).
+    provide { std.sys.Host } {
+        let raw1 = std.sys.Fs.read("testdata/onedrive.mrs")?
+        let raw2 = std.sys.Fs.read("testdata/telegram-ip.mrs")?
+        let r1a = build_rule_provider_snapshot("r1", "domain", "mrs", raw1.view_of())?
+        let r1b = build_rule_provider_snapshot("r1", "domain", "mrs", raw1.view_of())?
+        let r1c = build_rule_provider_snapshot("r1", "ipcidr", "mrs", raw2.view_of())?
+        let d_same = diff_rule_snapshots(Option.Some(r1a.clone()), r1b.clone())
+        assert provider_diff_is_empty(d_same)
+        let d_changed = diff_rule_snapshots(Option.Some(r1a.clone()), r1c.clone())
+        assert d_changed.changed.len() == 1u64 && d_changed.changed[0] == "r1"
+        let d_new = diff_rule_snapshots(Option.None, r1b.clone())
+        assert d_new.added.len() == 1u64 && d_new.added[0] == "r1"
+        let rules: Map<str, RuleProviderSnapshot> = Map.new()
+        rules.insert("r1".clone(), r1a)
+        let (next_rules, d_swap) = hot_swap_rule_provider(rules, move r1c)
+        assert d_swap.changed.len() == 1u64 && d_swap.changed[0] == "r1"
+        let nr = next_rules.get_cloned("r1") ?? build_rule_provider_snapshot("x", "domain", "mrs", raw1.view_of())?
+        assert nr.behavior == "ipcidr" && nr.entry_count > 0u64
+    }
+}
+
+test "group repair preserves valid selected and fixed and repairs dangling members" {
+    let valid: Set<str> = Set.new()
+    let _ = valid.insert("a".clone())
+    let _ = valid.insert("b".clone())
+    let _ = valid.insert("DIRECT".clone())
+    let _ = valid.insert("G2".clone())
+
+    // Selected and fixed both still valid -> preserved.
+    let g = ProxyGroup.new("G", .Fallback)
+    g.members = ["a".clone(), "old".clone(), "b".clone()]
+    g.selected = "b".clone()
+    g.fixed = .Some("b".clone())
+    let ng = repair_group_for_node_set(g, valid.clone())
+    assert ng.members.len() == 2u64 && ng.members[0] == "a" && ng.members[1] == "b"
+    assert ng.selected == "b" && ng.fixed is .Some("b")
+
+    // Selected/fixed removed -> selected falls back to first remaining member,
+    // fixed pin is cleared.
+    let g2 = ProxyGroup.new("G", .Select)
+    g2.members = ["old".clone(), "a".clone(), "b".clone()]
+    g2.selected = "old".clone()
+    g2.fixed = .Some("old".clone())
+    let ng2 = repair_group_for_node_set(g2, valid.clone())
+    assert ng2.members.len() == 2u64 && ng2.members[0] == "a" && ng2.members[1] == "b"
+    assert ng2.selected == "a"
+    assert ng2.fixed is .None
+
+    // Empty selected becomes first remaining member.
+    let g3 = ProxyGroup.new("G", .UrlTest)
+    g3.members = ["x".clone(), "b".clone(), "a".clone()]
+    g3.selected = ""
+    let ng3 = repair_group_for_node_set(g3, valid.clone())
+    assert ng3.members.len() == 2u64 && ng3.selected == "b"
+    assert ng3.fixed is .None
+
+    // All members invalid -> empty and empty selection.
+    let g4 = ProxyGroup.new("G", .Select)
+    g4.members = ["x".clone(), "y".clone()]
+    g4.selected = "x".clone()
+    g4.fixed = .Some("x".clone())
+    let ng4 = repair_group_for_node_set(g4, valid.clone())
+    assert ng4.members.is_empty() && ng4.selected == "" && ng4.fixed is .None
+
+    // Multi-group repair preserves nested group references and DIRECT.
+    let grp_a = ProxyGroup.new("G1", .Select)
+    grp_a.members = ["old".clone(), "a".clone(), "G2".clone(), "DIRECT".clone()]
+    grp_a.selected = "old".clone()
+    let grp_b = ProxyGroup.new("G2", .Select)
+    grp_b.members = ["b".clone(), "old".clone()]
+    grp_b.selected = "b".clone()
+    let groups: Vec<ProxyGroup> = [grp_a, grp_b]
+    let repaired = repair_groups_for_node_set(groups.view_of(), valid.clone())
+    assert repaired.len() == 2u64
+    assert repaired[0].members.len() == 3u64
+    assert repaired[0].members[0] == "a" && repaired[0].members[1] == "G2" && repaired[0].members[2] == "DIRECT"
+    assert repaired[0].selected == "a"
+    assert repaired[1].members.len() == 1u64 && repaired[1].members[0] == "b"
+    assert repaired[1].selected == "b"
+
+    // Hot-swap valid-target construction: new provider nodes + groups +
+    // DIRECT/REJECT are valid; removed old node is dropped from groups.
+    let old_yaml = ps_proxy_yaml(["a", "b"], 443u16)
+    let new_yaml = ps_proxy_yaml(["a", "c"], 443u16)
+    let old_b = std.bytes.of_str(old_yaml)
+    let new_b = std.bytes.of_str(new_yaml)
+    let old_snap = build_proxy_provider_snapshot("p1", default_proxy_provider_config("p1"), old_b.view_of())?
+    let new_snap = build_proxy_provider_snapshot("p1", default_proxy_provider_config("p1"), new_b.view_of())?
+    let provs: Map<str, ProxyProviderSnapshot> = Map.new()
+    provs.insert("p1".clone(), old_snap)
+    let (next_provs, _) = hot_swap_proxy_provider(provs, move new_snap)
+    let grp_h = ProxyGroup.new("AUTO", .Select)
+    grp_h.members = ["a".clone(), "b".clone(), "DIRECT".clone()]
+    grp_h.selected = "b".clone()
+    let h_groups: Vec<ProxyGroup> = [grp_h]
+    let repaired_h = repair_groups_after_hot_swap(h_groups.view_of(), next_provs)
+    assert repaired_h[0].members.len() == 2u64
+    assert repaired_h[0].members[0] == "a" && repaired_h[0].members[1] == "DIRECT"
+    assert repaired_h[0].selected == "a"
+}

@@ -1,0 +1,303 @@
+namespace bcore
+
+// Pure-Blood cryptographic helpers shared by the classic Shadowsocks AEAD and
+// Shadowsocks 2022 outbounds. No external C crypto libraries are used.
+
+pub const SHA224_LEN: u64 = 28u64
+
+pub enum CryptoExtError {
+    OutputTooLong
+}
+
+pub fn crypto_ext_error_msg(e: CryptoExtError) -> str {
+    match e {
+        .OutputTooLong => "hkdf output length exceeds 255 * hash length",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SHA-224 (FIPS 180-4)
+// ---------------------------------------------------------------------------
+
+pub struct Sha224 {
+    pub h: [u32; 8]
+    pub buf: [u8; 64]
+    pub buf_len: u64
+    pub total_len: u64
+    pub finished: bool
+}
+
+pub fn Sha224.new() -> Sha224 {
+    Sha224 {
+        h: [
+            0xc1059ed8u32, 0x367cd507u32, 0x3070dd17u32, 0xf70e5939u32,
+            0xffc00b31u32, 0x68581511u32, 0x64f98fa7u32, 0xbefa4fa4u32,
+        ],
+        buf: [0u8; 64],
+        buf_len: 0u64,
+        total_len: 0u64,
+        finished: false,
+    }
+}
+
+@overflow(wrap)
+priv fn sha224_rotr(x: u32, n: u32) -> u32 {
+    std.u32.rotate_right(x, n)
+}
+
+@overflow(wrap)
+priv fn sha224_compress(mut state: [u32; 8], block: [u8]) {
+    let w: [u32; 64] = [0u32; 64]
+    for i in 0..16u64 {
+        w[i] = std.bytes.load_u32_be(block, i * 4u64)
+    }
+    for i in 16..64u64 {
+        let w15 = w[i - 15u64]
+        let w2 = w[i - 2u64]
+        let s0 = sha224_rotr(w15, 7u32) ^ sha224_rotr(w15, 18u32) ^ (w15 >> 3u32)
+        let s1 = sha224_rotr(w2, 17u32) ^ sha224_rotr(w2, 19u32) ^ (w2 >> 10u32)
+        w[i] = w[i - 16u64] + s0 + w[i - 7u64] + s1
+    }
+    let a = state[0]
+    let b = state[1]
+    let c = state[2]
+    let d = state[3]
+    let e = state[4]
+    let f = state[5]
+    let g = state[6]
+    let h = state[7]
+    for i in 0..64u64 {
+        let s1 = sha224_rotr(e, 6u32) ^ sha224_rotr(e, 11u32) ^ sha224_rotr(e, 25u32)
+        let ch = (e & f) ^ ((e ^ 0xffffffffu32) & g)
+        let temp1 = h + s1 + ch + SHA224_K[i] + w[i]
+        let s0 = sha224_rotr(a, 2u32) ^ sha224_rotr(a, 13u32) ^ sha224_rotr(a, 22u32)
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        let temp2 = s0 + maj
+        h = g
+        g = f
+        f = e
+        e = d + temp1
+        d = c
+        c = b
+        b = a
+        a = temp1 + temp2
+    }
+    state[0] = state[0] + a
+    state[1] = state[1] + b
+    state[2] = state[2] + c
+    state[3] = state[3] + d
+    state[4] = state[4] + e
+    state[5] = state[5] + f
+    state[6] = state[6] + g
+    state[7] = state[7] + h
+}
+
+const SHA224_K: [u32; 64] = [
+    0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+    0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+    0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+    0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+    0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+    0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+    0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+    0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+    0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+    0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+    0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+    0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+    0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+    0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+    0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+    0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+]
+
+pub fn Sha224.update(mut h: Sha224, data: [u8]) {
+    if h.finished || data.len == 0u64 {
+        return
+    }
+    h.total_len += data.len
+    let pos: u64 = 0u64
+    while pos < data.len {
+        let take = {
+            let room = 64u64 - h.buf_len
+            let left = data.len - pos
+            if left < room { left } else { room }
+        }
+        for i in 0..take {
+            h.buf[h.buf_len + i] = data[pos + i]
+        }
+        h.buf_len += take
+        pos += take
+        if h.buf_len == 64u64 {
+            sha224_compress(mut h.h, h.buf[0..64])
+            h.buf_len = 0u64
+        }
+    }
+}
+
+pub fn Sha224.finish(mut h: Sha224) -> [u8; 28] {
+    if !h.finished {
+        let bit_len = h.total_len << 3u64
+        let after_one = h.buf_len + 1u64
+        if after_one > 56u64 {
+            h.buf[h.buf_len] = 0x80u8
+            for i in (h.buf_len + 1u64)..64u64 {
+                h.buf[i] = 0u8
+            }
+            sha224_compress(mut h.h, h.buf[0..64])
+            for i in 0..56u64 {
+                h.buf[i] = 0u8
+            }
+        } else {
+            h.buf[h.buf_len] = 0x80u8
+            for i in after_one..56u64 {
+                h.buf[i] = 0u8
+            }
+        }
+        std.bytes.store_u64_be_slice(mut h.buf, 56u64, bit_len)
+        sha224_compress(mut h.h, h.buf[0..64])
+        h.finished = true
+    }
+    let out: [u8; 28] = [0u8; 28]
+    for i in 0..7u64 {
+        let v = h.h[i]
+        out[i * 4u64] = (v >> 24u32).to_u8()
+        out[i * 4u64 + 1u64] = (v >> 16u32).to_u8()
+        out[i * 4u64 + 2u64] = (v >> 8u32).to_u8()
+        out[i * 4u64 + 3u64] = v.to_u8()
+    }
+    out
+}
+
+pub fn Sha224.finish_into(mut h: Sha224, mut out: [u8]) requires out.len == SHA224_LEN {
+    let d = h.finish()
+    for i in 0..SHA224_LEN {
+        out[i] = d[i]
+    }
+}
+
+pub fn sha224(data: [u8]) -> [u8; 28] {
+    let h = Sha224.new()
+    h.update(data)
+    h.finish()
+}
+
+pub fn sha224_hex(data: [u8]) -> str {
+    let d = sha224(data)
+    std.enc.hex_str(d)
+}
+
+pub fn sha224_into(data: [u8], mut out: [u8]) requires out.len == 28u64 {
+    let d = sha224(data)
+    for i in 0..28u64 {
+        out[i] = d[i]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EVP_BytesToKey (MD5, OpenSSL legacy) for classic Shadowsocks AEAD
+// ---------------------------------------------------------------------------
+
+pub struct EvpKeyIv {
+    pub key: Vec<u8>
+    pub iv: Vec<u8>
+}
+
+pub fn evp_bytes_to_key_md5(password: [u8], salt: [u8], key_len: u64, iv_len: u64) -> EvpKeyIv {
+    let want = key_len + iv_len
+    let key: Vec<u8> = []
+    let iv: Vec<u8> = []
+    if want == 0u64 {
+        return EvpKeyIv { key: key, iv: iv }
+    }
+    let out: Vec<u8> = []
+    let buf = std.bytes.Bytes.with_capacity(password.len() + salt.len() + 16u64)
+    buf.push_bytes(password)
+    buf.push_bytes(salt)
+    let prev: Vec<u8> = []
+    while out.len() < want {
+        buf.clear()
+        buf.push_bytes(prev)
+        buf.push_bytes(password)
+        buf.push_bytes(salt)
+        let d = std.crypto.md5(buf.view_of())
+        prev = []
+        for i in 0..16u64 {
+            prev.push(d[i])
+            if out.len() < want {
+                out.push(d[i])
+            }
+        }
+    }
+    for i in 0..key_len {
+        key.push(out[i])
+    }
+    for i in 0..iv_len {
+        iv.push(out[key_len + i])
+    }
+    EvpKeyIv { key: key, iv: iv }
+}
+
+// ---------------------------------------------------------------------------
+// HKDF-SHA1 (RFC 5869)
+// ---------------------------------------------------------------------------
+
+pub const HKDF_SHA1_MAX_LEN: u64 = 5100u64
+
+pub fn hkdf_sha1_extract(salt: [u8], ikm: [u8]) -> [u8; 20] {
+    if salt.is_empty() {
+        let zeros: [u8; 20] = [0u8; 20]
+        return std.crypto.hmac_sha1(zeros, ikm)
+    }
+    std.crypto.hmac_sha1(salt, ikm)
+}
+
+pub fn hkdf_sha1_expand(prk: [u8], info: [u8], len: u64) -> Vec<u8> fails { CryptoExtError } {
+    if len > HKDF_SHA1_MAX_LEN {
+        fail .OutputTooLong
+    }
+    let out: Vec<u8> = []
+    if len == 0u64 {
+        return out
+    }
+    let blocks = (len + 19u64) / 20u64
+    let msg = std.bytes.Bytes.with_capacity(20u64 + info.len + 1u64)
+    let prev: Vec<u8> = []
+    for i in 1..=blocks {
+        msg.clear()
+        msg.push_bytes(prev)
+        msg.push_bytes(info)
+        msg.push_byte(i.to_u8())
+        let t = std.crypto.hmac_sha1(prk, msg.view_of())
+        prev = []
+        for j in 0..20u64 {
+            prev.push(t[j])
+            if out.len() < len {
+                out.push(t[j])
+            }
+        }
+    }
+    out
+}
+
+pub fn hkdf_sha1(salt: [u8], ikm: [u8], info: [u8], len: u64) -> Vec<u8> fails { CryptoExtError } {
+    let prk = hkdf_sha1_extract(salt, ikm)
+    hkdf_sha1_expand(prk, info, len)?
+}
+
+// ---------------------------------------------------------------------------
+// Convenience wrappers around std.crypto / std.hash.blake3
+// ---------------------------------------------------------------------------
+
+pub fn hkdf_sha256_derive(salt: [u8], ikm: [u8], info: [u8], len: u64) -> Vec<u8> fails { std.crypto.HkdfError } {
+    let prk = std.crypto.hkdf_sha256_extract(salt, ikm)
+    std.crypto.hkdf_sha256_expand(prk, info, len)?
+}
+
+pub fn blake3_keyed_32(key: [u8; 32], data: [u8]) -> [u8; 32] {
+    std.hash.blake3_keyed(key, data)
+}
+
+pub fn blake3_derive_32(context: str, material: [u8]) -> [u8; 32] {
+    std.hash.blake3_derive_key(context, material)
+}

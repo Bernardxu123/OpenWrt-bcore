@@ -1,0 +1,944 @@
+namespace bcore
+
+// HTTP/1.1 client helpers, URL parsing, DoT (RFC 7858) and DoH (RFC 8484)
+// wire helpers.  Pure Blood, no external crypto/TLS libraries.
+
+pub const HTTP_MAX_HEADER_BYTES: u64 = 65536u64
+pub const HTTP_MAX_CHUNK_LINE_BYTES: u64 = 4096u64
+pub const HTTP_DEFAULT_HTTP_PORT: u16 = 80u16
+pub const HTTP_DEFAULT_HTTPS_PORT: u16 = 443u16
+
+@derive(Copy, Eq)
+pub enum HttpClientError {
+    BadUrl
+    UnsupportedScheme
+    HeaderTooLarge
+    BodyTooLarge
+    BadStatus
+    BadChunk
+    BadContentLength
+    Truncated
+    TooManyRedirects
+    InvalidHeader
+    TlsFailed
+}
+
+pub struct HttpUrl {
+    pub scheme: str
+    pub host: str
+    pub port: u16
+    pub path: str
+}
+
+pub struct HttpResponse {
+    pub status: u16
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+    pub consumed: u64
+    pub location: str
+    pub content_type: str
+    pub chunked: bool
+}
+
+// ---------------------------------------------------------------------------
+// Small byte / string helpers
+// ---------------------------------------------------------------------------
+
+priv fn find_opt(s: str, needle: str) -> Option<u64> {
+    try { .Some(s.find(needle)?) } catch { std.NotFound {} => .None }
+}
+
+priv fn has_crlf_nul(s: str) -> bool {
+    let bs: [u8] = s
+    for i in 0..bs.len {
+        let b = bs[i]
+        if b == '\r' || b == '\n' || b == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_url_forbidden(s: str) -> bool {
+    let bs: [u8] = s
+    for i in 0..bs.len {
+        let b = bs[i]
+        if b <= 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn strip_crlf_nul(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for i in 0..bs.len {
+        let b = bs[i]
+        if b != '\r' && b != '\n' && b != 0u8 {
+            out.push_byte(b)
+        }
+    }
+    try { out.into_str()? } catch { std.Malformed { at: _ } => "" }
+}
+
+priv fn is_http_token_char(b: u8) -> bool {
+    if b >= 'a' && b <= 'z' { return true }
+    if b >= 'A' && b <= 'Z' { return true }
+    if b >= '0' && b <= '9' { return true }
+    if b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' {
+        return true
+    }
+    if b == '*' || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' {
+        return true
+    }
+    if b == '`' || b == '|' || b == '~' {
+        return true
+    }
+    false
+}
+
+priv fn valid_header_name(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len == 0u64 { return false }
+    for i in 0..bs.len {
+        if !is_http_token_char(bs[i]) { return false }
+    }
+    true
+}
+
+priv fn valid_header_value(s: str) -> bool {
+    let bs: [u8] = s
+    for i in 0..bs.len {
+        let b = bs[i]
+        if b == '\r' || b == '\n' || b == 0u8 { return false }
+        if b < 0x20u8 && b != '\t' { return false }
+        if b == 0x7fu8 { return false }
+    }
+    true
+}
+
+priv fn header_line_ok(h: str) -> bool {
+    if h.is_empty() { return false }
+    if has_crlf_nul(h) { return false }
+    let bs: [u8] = h
+    let colon = std.bytes.find_byte(bs, 0u64, bs.len, ':')
+    if colon == 0u64 || colon >= bs.len { return false }
+    let name = try {
+        std.text.from_utf8_slice(bs[0..colon])?
+    } catch { std.Malformed { at: _ } => return false }
+    if !valid_header_name(name.trim()) { return false }
+    let value = try {
+        std.text.from_utf8_slice(bs[colon + 1u64..bs.len])?
+    } catch { std.Malformed { at: _ } => return false }
+    valid_header_value(value.trim())
+}
+
+priv fn split_header_line(h: str) -> (str, str) {
+    let bs: [u8] = h
+    let colon = std.bytes.find_byte(bs, 0u64, bs.len, ':')
+    if colon >= bs.len {
+        return ("", "")
+    }
+    let name = try {
+        std.text.from_utf8_slice(bs[0..colon])?
+    } catch { std.Malformed { at: _ } => "" }
+    let value = try {
+        std.text.from_utf8_slice(bs[colon + 1u64..bs.len])?
+    } catch { std.Malformed { at: _ } => "" }
+    (name.trim().clone(), value.trim().clone())
+}
+
+priv fn header_has_token(value: str, token: str) -> bool {
+    let parts = value.split(",")
+    for i in 0..parts.len() {
+        let t = parts[i].trim()
+        if std.text.eq_ignore_ascii_case(t, token) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_host_port(mut out: std.bytes.Bytes, host: str, port: u16) {
+    if host.contains(":") {
+        out.push_byte('[')
+        out.push_str(host)
+        out.push_byte(']')
+    } else {
+        out.push_str(host)
+    }
+    if port != 80u16 && port != 443u16 {
+        out.push_byte(':')
+        out.push_u64(port.to_u64())
+    }
+}
+
+priv fn push_hex_lower(mut out: std.bytes.Bytes, v: u64) {
+    if v == 0u64 {
+        out.push_byte('0')
+        return
+    }
+    let tmp: [u8; 16] = [0u8; 16]
+    let n = 0u64
+    let x = v
+    loop {
+        if x == 0u64 { break }
+        let d = (x & 0x0fu64).to_u8()
+        let ch = if d < 10u8 { 48u8 + d } else { 97u8 + (d - 10u8) }
+        tmp[n] = ch
+        n += 1u64
+        x = x >> 4u64
+    }
+    let i = n
+    loop {
+        if i == 0u64 { break }
+        i -= 1u64
+        out.push_byte(tmp[i])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// URL parsing
+// ---------------------------------------------------------------------------
+
+priv fn parse_port_strict(p: str) -> u16 fails { HttpClientError } {
+    let bs: [u8] = p
+    if bs.len == 0u64 { fail .BadUrl }
+    let val = 0u64
+    for i in 0..bs.len {
+        let b = bs[i]
+        if b < '0' || b > '9' { fail .BadUrl }
+        let d = (b - '0').to_u64()
+        if val > (65535u64 - d) / 10u64 { fail .BadUrl }
+        val = val * 10u64 + d
+    }
+    if val == 0u64 { fail .BadUrl }
+    val.to_u16()
+}
+
+priv fn validate_host(host: str, bracketed: bool) fails { HttpClientError } {
+    let bs: [u8] = host
+    if bs.len == 0u64 { fail .BadUrl }
+    let has_colon = false
+    for i in 0..bs.len {
+        let b = bs[i]
+        if b <= 0x20u8 || b == 0x7fu8 { fail .BadUrl }
+        if b == '/' || b == '\\' || b == '?' || b == '#' || b == '@' {
+            fail .BadUrl
+        }
+        if b == '[' || b == ']' { fail .BadUrl }
+        if b == ':' { has_colon = true }
+        if !bracketed && b == ':' { fail .BadUrl }
+    }
+    if bracketed && !has_colon { fail .BadUrl }
+}
+
+priv fn first_authority_end(s: str) -> u64 {
+    let bs: [u8] = s
+    for i in 0..bs.len {
+        let b = bs[i]
+        if b == '/' || b == '?' || b == '#' {
+            return i
+        }
+    }
+    bs.len
+}
+
+priv fn build_url_path(rest: str) -> str fails { HttpClientError } {
+    let frag_opt = find_opt(rest, "#")
+    let before_frag = match frag_opt {
+        .Some(fi) => rest[0..fi].clone(),
+        .None => rest.clone(),
+    }
+    let p = if before_frag.is_empty() {
+        "/".clone()
+    } else if before_frag.starts_with("?") {
+        std.text.concat("/", before_frag)
+    } else {
+        before_frag
+    }
+    let bs: [u8] = p
+    for i in 0..bs.len {
+        let b = bs[i]
+        if b <= 0x20u8 || b == 0x7fu8 { fail .BadUrl }
+    }
+    if !p.starts_with("/") { fail .BadUrl }
+    p
+}
+
+pub fn parse_http_url(raw: str) -> HttpUrl fails { HttpClientError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { fail .BadUrl }
+    if has_url_forbidden(trimmed) { fail .BadUrl }
+    let sep = match find_opt(trimmed, "://") {
+        .Some(v) => v,
+        .None => fail .BadUrl,
+    }
+    if sep == 0u64 { fail .BadUrl }
+    let scheme_raw = trimmed[0..sep].clone()
+    let scheme = std.text.ascii_lower_str(scheme_raw)
+    if scheme != "http" && scheme != "https" {
+        fail .UnsupportedScheme
+    }
+    let default_port = if scheme == "https" { 443u16 } else { 80u16 }
+    let after = trimmed[sep + 3u64..trimmed.len()].clone()
+    if after.is_empty() { fail .BadUrl }
+    let a_end = first_authority_end(after)
+    let authority = after[0..a_end].clone()
+    let rest = after[a_end..after.len()].clone()
+    if authority.is_empty() { fail .BadUrl }
+    if authority.contains("@") { fail .BadUrl }
+    let ab: [u8] = authority
+    let host = ""
+    let port = default_port
+    let bracketed = false
+    if ab[0] == '[' {
+        bracketed = true
+        let close_opt: Option<u64> = .None
+        for i in 1..ab.len {
+            if ab[i] == ']' {
+                close_opt = .Some(i)
+                break
+            }
+        }
+        let close = match close_opt {
+            .Some(c) => c,
+            .None => fail .BadUrl,
+        }
+        if close <= 1u64 { fail .BadUrl }
+        host = authority[1..close].clone()
+        if close + 1u64 < ab.len {
+            if ab[close + 1u64] != ':' { fail .BadUrl }
+            let pstr = authority[close + 2u64..authority.len()].clone()
+            port = parse_port_strict(pstr)?
+        }
+    } else {
+        let col_opt = find_opt(authority, ":")
+        match col_opt {
+            .Some(ci) => {
+                if ci == 0u64 { fail .BadUrl }
+                let pstr = authority[ci + 1u64..authority.len()].clone()
+                if pstr.contains(":") { fail .BadUrl }
+                host = authority[0..ci].clone()
+                port = parse_port_strict(pstr)?
+            },
+            .None => host = authority.clone(),
+        }
+    }
+    validate_host(host, bracketed)?
+    let path = build_url_path(rest)?
+    HttpUrl { scheme: move scheme, host: move host, port: port, path: move path }
+}
+
+// ---------------------------------------------------------------------------
+// Request building
+// ---------------------------------------------------------------------------
+
+pub fn http_build_request(method: str, url_host: str, port: u16, path: str, headers: [str], body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64 + body.len)
+    let m_raw = strip_crlf_nul(method).trim()
+    let m = if m_raw.is_empty() { "GET".clone() } else { m_raw.clone() }
+    let p_raw = strip_crlf_nul(path).trim()
+    let p = if p_raw.is_empty() {
+        "/".clone()
+    } else if p_raw.starts_with("/") {
+        p_raw.clone()
+    } else {
+        std.text.concat("/", p_raw)
+    }
+    let host = strip_crlf_nul(url_host).trim().clone()
+
+    let has_host = false
+    let has_conn = false
+    let has_cl = false
+    let has_te = false
+    let te_chunked = false
+    for i in 0..headers.len {
+        let h = headers[i]
+        if !header_line_ok(h) { continue }
+        let (name, value) = split_header_line(h)
+        let low = std.text.ascii_lower_str(name)
+        if low == "host" {
+            has_host = true
+        } else if low == "connection" {
+            has_conn = true
+        } else if low == "content-length" {
+            has_cl = true
+        } else if low == "transfer-encoding" {
+            has_te = true
+            if header_has_token(value, "chunked") {
+                te_chunked = true
+            }
+        }
+    }
+
+    out.push_str(m)
+    out.push_byte(' ')
+    out.push_str(p)
+    out.push_str(" HTTP/1.1\r\n")
+    if !has_host {
+        out.push_str("Host: ")
+        push_host_port(mut out, host, port)
+        out.push_str("\r\n")
+    }
+    for i in 0..headers.len {
+        let h = headers[i]
+        if !header_line_ok(h) { continue }
+        let (name, value) = split_header_line(h)
+        out.push_str(name)
+        out.push_str(": ")
+        out.push_str(value)
+        out.push_str("\r\n")
+    }
+    let upper = std.text.ascii_upper_str(m)
+    let needs_cl = body.len > 0u64 || upper == "POST" || upper == "PUT" || upper == "PATCH"
+    if !has_cl && !has_te && needs_cl {
+        out.push_str("Content-Length: ")
+        out.push_u64(body.len)
+        out.push_str("\r\n")
+    }
+    if !has_conn {
+        out.push_str("Connection: close\r\n")
+    }
+    out.push_str("\r\n")
+    if te_chunked && !has_cl {
+        if body.len > 0u64 {
+            push_hex_lower(mut out, body.len)
+            out.push_str("\r\n")
+            out.push_bytes(body)
+            out.push_str("\r\n")
+        }
+        out.push_str("0\r\n\r\n")
+    } else {
+        out.push_bytes(body)
+    }
+    out.into_vec()
+}
+
+pub fn http_encode_request_headers(headers: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    for i in 0..headers.len {
+        let h = headers[i]
+        if !header_line_ok(h) { continue }
+        let (name, value) = split_header_line(h)
+        out.push_str(name)
+        out.push_str(": ")
+        out.push_str(value)
+        out.push_str("\r\n")
+    }
+    out.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// Response parsing
+// ---------------------------------------------------------------------------
+
+priv fn parse_chunk_size(line: [u8]) -> u64 fails { HttpClientError } {
+    let semi = std.bytes.find_byte(line, 0u64, line.len, ';')
+    let n = if semi < line.len { semi } else { line.len }
+    if n == 0u64 { fail .BadChunk }
+    let val = 0u64
+    for i in 0..n {
+        let b = line[i]
+        let d = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10u64
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10u64
+        } else {
+            fail .BadChunk
+        }
+        if val > (std.u64.MAX - d) / 16u64 { fail .BadChunk }
+        val = val * 16u64 + d
+    }
+    val
+}
+
+priv fn validate_partial_chunk_line(part: [u8]) fails { HttpClientError } {
+    let in_ext = false
+    let digits = 0u64
+    for i in 0..part.len {
+        let b = part[i]
+        if b == '\r' {
+            if i + 1u64 == part.len { return }
+            fail .BadChunk
+        }
+        if b == '\n' || b == 0u8 { fail .BadChunk }
+        if !in_ext {
+            if b == ';' {
+                if digits == 0u64 { fail .BadChunk }
+                in_ext = true
+            } else if b >= '0' && b <= '9' {
+                digits += 1u64
+            } else if (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') {
+                digits += 1u64
+            } else {
+                fail .BadChunk
+            }
+        }
+    }
+}
+
+priv fn parse_chunked_body(buf: [u8], start: u64, max_body: u64) -> Option<(Vec<u8>, u64)> fails { HttpClientError } {
+    let body = std.bytes.Bytes.with_capacity(64u64)
+    let pos = start
+    loop {
+        let line_end = std.bytes.find(buf, pos, buf.len, "\r\n")
+        if line_end >= buf.len {
+            let avail = buf.len - pos
+            if avail > HTTP_MAX_CHUNK_LINE_BYTES { fail .BadChunk }
+            validate_partial_chunk_line(buf[pos..buf.len])?
+            return .None
+        }
+        if line_end - pos > HTTP_MAX_CHUNK_LINE_BYTES { fail .BadChunk }
+        let size = parse_chunk_size(buf[pos..line_end])?
+        pos = line_end + 2u64
+        if size == 0u64 {
+            // Trailers (ignored) until the terminating empty line.
+            loop {
+                let tl_end = std.bytes.find(buf, pos, buf.len, "\r\n")
+                if tl_end >= buf.len {
+                    if buf.len - pos > HTTP_MAX_HEADER_BYTES { fail .HeaderTooLarge }
+                    return .None
+                }
+                if tl_end == pos {
+                    return .Some((body.into_vec(), tl_end + 2u64))
+                }
+                if tl_end - pos > HTTP_MAX_CHUNK_LINE_BYTES { fail .BadChunk }
+                pos = tl_end + 2u64
+            }
+        }
+        if size > max_body { fail .BodyTooLarge }
+        if body.len() > max_body - size { fail .BodyTooLarge }
+        let avail = buf.len - pos
+        if avail < size { return .None }
+        let data_end = pos + size
+        if avail == size { return .None }
+        if buf[data_end] != '\r' { fail .BadChunk }
+        if avail == size + 1u64 { return .None }
+        if buf[data_end + 1u64] != '\n' { fail .BadChunk }
+        body.push_bytes(buf[pos..data_end])
+        pos = data_end + 2u64
+    }
+}
+
+priv fn parse_content_length_value(value: str) -> u64 fails { HttpClientError } {
+    let bs: [u8] = value
+    if bs.len == 0u64 { fail .BadContentLength }
+    let val = 0u64
+    for i in 0..bs.len {
+        let b = bs[i]
+        if b < '0' || b > '9' { fail .BadContentLength }
+        let d = (b - '0').to_u64()
+        if val > (std.u64.MAX - d) / 10u64 { fail .BadContentLength }
+        val = val * 10u64 + d
+    }
+    val
+}
+
+pub fn parse_http_response(buf: [u8], max_body: u64) -> Option<HttpResponse> fails { HttpClientError } {
+    let hdr_end = std.bytes.find(buf, 0u64, buf.len, "\r\n\r\n")
+    if hdr_end >= buf.len {
+        if buf.len >= HTTP_MAX_HEADER_BYTES { fail .HeaderTooLarge }
+        return .None
+    }
+    if hdr_end + 4u64 > HTTP_MAX_HEADER_BYTES { fail .HeaderTooLarge }
+
+    let eol = std.bytes.find(buf, 0u64, hdr_end + 2u64, "\r\n")
+    if eol >= hdr_end + 2u64 { fail .BadStatus }
+    let status_line = buf[0..eol]
+    let status_opt = parse_http_status_code(status_line)
+    let status = match status_opt {
+        .Some(v) => v,
+        .None => fail .BadStatus,
+    }
+    if status < 100u16 { fail .BadStatus }
+    if status_line.len > 12u64 && status_line[12u64] != ' ' { fail .BadStatus }
+
+    let headers: Vec<(str, str)> = []
+    let cl_opt: Option<u64> = .None
+    let chunked = false
+    let location = ""
+    let content_type = ""
+    let pos = eol + 2u64
+    loop {
+        if pos >= hdr_end { break }
+        let line_end = std.bytes.find(buf, pos, hdr_end + 2u64, "\r\n")
+        if line_end > hdr_end { fail .InvalidHeader }
+        let line = buf[pos..line_end]
+        if line.len == 0u64 { fail .InvalidHeader }
+        let colon = std.bytes.find_byte(line, 0u64, line.len, ':')
+        if colon == 0u64 || colon >= line.len { fail .InvalidHeader }
+        let name_raw = try {
+            std.text.from_utf8_slice(line[0..colon])?
+        } catch { std.Malformed { at: _ } => fail .InvalidHeader }
+        let value_raw = try {
+            std.text.from_utf8_slice(line[colon + 1u64..line.len])?
+        } catch { std.Malformed { at: _ } => fail .InvalidHeader }
+        let name_trim = name_raw.trim()
+        let value_trim = value_raw.trim()
+        if !valid_header_name(name_trim) || !valid_header_value(value_trim) {
+            fail .InvalidHeader
+        }
+        let name = std.text.ascii_lower_str(name_trim)
+        let value = value_trim.clone()
+        if name == "content-length" {
+            let cl = parse_content_length_value(value)?
+            match cl_opt {
+                .Some(old) => {
+                    if old != cl { fail .BadContentLength }
+                },
+                .None => cl_opt = .Some(cl),
+            }
+        } else if name == "transfer-encoding" {
+            if header_has_token(value, "chunked") {
+                chunked = true
+            }
+        } else if name == "location" {
+            if location.is_empty() {
+                location = value.clone()
+            }
+        } else if name == "content-type" {
+            if content_type.is_empty() {
+                content_type = value.clone()
+            }
+        }
+        headers.push((move name, move value))
+        pos = line_end + 2u64
+    }
+
+    let body_start = hdr_end + 4u64
+    let no_body = (status >= 100u16 && status < 200u16) || status == 204u16 || status == 304u16
+    if no_body {
+        let empty: Vec<u8> = []
+        return .Some(HttpResponse {
+            status: status,
+            headers: move headers,
+            body: move empty,
+            consumed: body_start,
+            location: move location,
+            content_type: move content_type,
+            chunked: chunked,
+        })
+    }
+    if chunked {
+        let parsed = parse_chunked_body(buf, body_start, max_body)?
+        match parsed {
+            .Some((body, consumed)) => return .Some(HttpResponse {
+                status: status,
+                headers: move headers,
+                body: move body,
+                consumed: consumed,
+                location: move location,
+                content_type: move content_type,
+                chunked: true,
+            }),
+            .None => return .None,
+        }
+    }
+    match cl_opt {
+        .Some(cl) => {
+            if cl > max_body { fail .BodyTooLarge }
+            if cl > buf.len - body_start { return .None }
+            let body = buf[body_start..body_start + cl].to_vec()
+            return .Some(HttpResponse {
+                status: status,
+                headers: move headers,
+                body: move body,
+                consumed: body_start + cl,
+                location: move location,
+                content_type: move content_type,
+                chunked: false,
+            })
+        },
+        .None => {
+            let empty: Vec<u8> = []
+            return .Some(HttpResponse {
+                status: status,
+                headers: move headers,
+                body: move empty,
+                consumed: body_start,
+                location: move location,
+                content_type: move content_type,
+                chunked: false,
+            })
+        },
+    }
+}
+
+pub fn http_header_get(resp: HttpResponse, name: str) -> Option<str> {
+    let target = std.text.ascii_lower_str(name.trim())
+    for i in 0..resp.headers.len() {
+        let (k, v) = resp.headers[i]
+        if k == target {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Redirects
+// ---------------------------------------------------------------------------
+
+pub fn http_is_redirect(status: u16) -> bool {
+    status == 301u16 || status == 302u16 || status == 307u16 || status == 308u16
+}
+
+priv fn strip_fragment(s: str) -> str {
+    match find_opt(s, "#") {
+        .Some(i) => s[0..i].clone(),
+        .None => s.clone(),
+    }
+}
+
+priv fn strip_query(s: str) -> str {
+    match find_opt(s, "?") {
+        .Some(i) => s[0..i].clone(),
+        .None => s.clone(),
+    }
+}
+
+priv fn dir_of_path(p: str) -> str {
+    let bs: [u8] = p
+    let idx = bs.len
+    let i = bs.len
+    loop {
+        if i == 0u64 { break }
+        i -= 1u64
+        if bs[i] == '/' {
+            idx = i
+            break
+        }
+    }
+    if idx < bs.len {
+        p[0..idx + 1u64].clone()
+    } else {
+        "/".clone()
+    }
+}
+
+priv fn normalize_http_path(raw: str) -> str fails { HttpClientError } {
+    let bs: [u8] = raw
+    for i in 0..bs.len {
+        let b = bs[i]
+        if b <= 0x20u8 || b == 0x7fu8 { fail .BadUrl }
+    }
+    let (path_part, query_part, has_query) = match find_opt(raw, "?") {
+        .Some(qi) => (raw[0..qi].clone(), raw[qi + 1u64..raw.len()].clone(), true),
+        .None => (raw.clone(), "".clone(), false),
+    }
+    let p = if path_part.is_empty() {
+        "/".clone()
+    } else if path_part.starts_with("/") {
+        path_part.clone()
+    } else {
+        std.text.concat("/", path_part)
+    }
+    let pb: [u8] = p
+    let trailing_slash = pb.len > 0u64 && pb[pb.len - 1u64] == '/'
+    let parts = p.split("/")
+    let segs: Vec<str> = []
+    for i in 0..parts.len() {
+        let seg = parts[i].clone()
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if !segs.is_empty() {
+                try { let _ = segs.pop()? } catch { std.NotFound {} => () }
+            }
+        } else {
+            segs.push(move seg)
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(p.len() + 16u64)
+    out.push_byte('/')
+    for i in 0..segs.len() {
+        if i > 0u64 { out.push_byte('/') }
+        out.push_str(segs[i])
+    }
+    if trailing_slash && segs.len() > 0u64 {
+        out.push_byte('/')
+    }
+    if has_query {
+        out.push_byte('?')
+        out.push_str(query_part)
+    }
+    try { out.into_str()? } catch { std.Malformed { at: _ } => fail .BadUrl }
+}
+
+priv fn clone_http_url(u: HttpUrl) -> HttpUrl {
+    HttpUrl {
+        scheme: u.scheme.clone(),
+        host: u.host.clone(),
+        port: u.port,
+        path: u.path.clone(),
+    }
+}
+
+priv fn is_uri_scheme_char(b: u8) -> bool {
+    if b >= 'a' && b <= 'z' { return true }
+    if b >= 'A' && b <= 'Z' { return true }
+    if b >= '0' && b <= '9' { return true }
+    if b == '+' || b == '-' || b == '.' { return true }
+    false
+}
+
+priv fn has_absolute_scheme(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len < 4u64 { return false }
+    let b0 = bs[0]
+    if !((b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z')) {
+        return false
+    }
+    let i = 1u64
+    loop {
+        if i >= bs.len { break }
+        if !is_uri_scheme_char(bs[i]) { break }
+        i += 1u64
+    }
+    if bs.len - i < 3u64 { return false }
+    bs[i] == ':' && bs[i + 1u64] == '/' && bs[i + 2u64] == '/'
+}
+
+pub fn resolve_http_redirect(base: HttpUrl, location: str) -> HttpUrl fails { HttpClientError } {
+    let loc = location.trim()
+    if loc.is_empty() { return clone_http_url(base) }
+    if has_url_forbidden(loc) { fail .BadUrl }
+    let no_frag = strip_fragment(loc)
+    if no_frag.is_empty() { return clone_http_url(base) }
+    if has_absolute_scheme(no_frag) {
+        return parse_http_url(no_frag)?
+    }
+    if no_frag.starts_with("//") {
+        let prefix = std.text.concat(base.scheme, ":")
+        let full = std.text.concat(prefix, no_frag)
+        return parse_http_url(full)?
+    }
+    let new_path = if no_frag.starts_with("/") {
+        normalize_http_path(no_frag)?
+    } else if no_frag.starts_with("?") {
+        let base_no_q = strip_query(base.path)
+        let combined = std.text.concat(base_no_q, no_frag)
+        normalize_http_path(combined)?
+    } else {
+        let base_no_q = strip_query(base.path)
+        let dir = dir_of_path(base_no_q)
+        let combined = std.text.concat(dir, no_frag)
+        normalize_http_path(combined)?
+    }
+    HttpUrl {
+        scheme: base.scheme.clone(),
+        host: base.host.clone(),
+        port: base.port,
+        path: move new_path,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DoT (RFC 7858): 2-byte big-endian length framing
+// ---------------------------------------------------------------------------
+
+pub fn encode_dot_frame(dns_wire: [u8]) -> Vec<u8> {
+    if dns_wire.len > 65535u64 {
+        let empty: Vec<u8> = []
+        return empty
+    }
+    let out = std.bytes.Bytes.with_capacity(dns_wire.len + 2u64)
+    out.push_u16_be(dns_wire.len.to_u16())
+    out.push_bytes(dns_wire)
+    out.into_vec()
+}
+
+pub fn decode_dot_frame(buf: [u8]) -> Option<(Vec<u8>, u64)> fails { HttpClientError } {
+    if buf.len < 2u64 { return .None }
+    let len = std.bytes.load_u16_be(buf, 0u64).to_u64()
+    if len == 0u64 { fail .Truncated }
+    let total = 2u64 + len
+    if buf.len < total { return .None }
+    .Some((buf[2u64..total].to_vec(), total))
+}
+
+pub struct DotFrameReader {
+    buf: std.bytes.Bytes
+}
+
+pub fn DotFrameReader.new() -> DotFrameReader {
+    DotFrameReader { buf: std.bytes.Bytes.with_capacity(128u64) }
+}
+
+pub fn DotFrameReader.feed(mut r: DotFrameReader, data: [u8]) {
+    r.buf.push_bytes(data)
+}
+
+pub fn DotFrameReader.next_frame(mut r: DotFrameReader) -> Option<Vec<u8>> {
+    let parsed: Option<Option<(Vec<u8>, u64)>> = try {
+        let v = decode_dot_frame(r.buf.view_of())?
+        .Some(v)
+    } catch {
+        e => {
+            let _ = e
+            .None
+        },
+    }
+    match parsed {
+        .Some(.Some((frame, consumed))) => {
+            r.buf.consume(consumed)
+            .Some(move frame)
+        },
+        .Some(.None) => .None,
+        .None => {
+            // Invalid zero-length frame: drop its two length bytes so the
+            // reader cannot stall forever on malformed input.
+            if r.buf.len() >= 2u64 {
+                r.buf.consume(2u64)
+            }
+            .None
+        },
+    }
+}
+
+pub fn DotFrameReader.buffered_len(r: DotFrameReader) -> u64 {
+    r.buf.len()
+}
+
+// ---------------------------------------------------------------------------
+// DoH (RFC 8484)
+// ---------------------------------------------------------------------------
+
+pub fn encode_doh_post_body(dns_wire: [u8]) -> Vec<u8> {
+    dns_wire.to_vec()
+}
+
+pub fn encode_doh_get_query(dns_wire: [u8]) -> str {
+    let enc = std.enc.base64_str(dns_wire, std.enc.Base64.UrlNoPad)
+    std.text.concat("dns=", enc)
+}
+
+pub fn decode_doh_get_query(value: str) -> Option<Vec<u8>> {
+    let v = value.trim()
+    let payload = if v.starts_with("dns=") {
+        v[4u64..v.len()].clone()
+    } else {
+        v.clone()
+    }
+    let pb: [u8] = payload
+    if pb.len == 0u64 { return .None }
+    let decoded = try {
+        .Some(std.enc.base64_decode_vec_with(pb, std.enc.Base64.Url, std.enc.Base64Mode.Lenient)?)
+    } catch { std.Malformed { at: _ } => .None }
+    decoded
+}
+
+pub fn is_dns_message_content_type(ct: str) -> bool {
+    let trimmed = ct.trim()
+    let semi = match find_opt(trimmed, ";") {
+        .Some(i) => i,
+        .None => trimmed.len(),
+    }
+    let base = trimmed[0..semi].trim()
+    std.text.eq_ignore_ascii_case(base, "application/dns-message")
+}

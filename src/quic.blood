@@ -328,6 +328,46 @@ pub struct QuicOooSeg {
     pub data: Vec<u8>
 }
 
+/// Protocol-agnostic receive state for one QUIC stream (generic/raw mode).
+pub struct QuicRxStream {
+    pub sid: u64
+    pub reasm: QuicStreamReasm
+    pub fin: bool
+    pub fin_off: u64
+    pub reset: bool
+    pub reset_err: u64
+    pub consumed: u64
+    pub limit: u64
+    pub msd_tx: u32
+}
+
+pub fn QuicRxStream.new(sid: u64) -> QuicRxStream {
+    QuicRxStream {
+        sid: sid,
+        reasm: QuicStreamReasm.new(16384u64),
+        fin: false,
+        fin_off: 0u64,
+        reset: false,
+        reset_err: 0u64,
+        consumed: 0u64,
+        limit: QUIC_INIT_MAX_STREAM_DATA,
+        msd_tx: 0u32,
+    }
+}
+
+/// Per-stream send offset/fin tracker for generic QUIC streams.
+pub struct QuicTxStream {
+    pub sid: u64
+    pub off: u64
+    pub fin_sent: bool
+}
+
+pub struct QuicIngestResult {
+    pub dgrams: Vec<Vec<u8>>
+    pub got_ap_pn: bool
+    pub remind_ack: bool
+}
+
 pub struct QuicStreamReasm {
     pub next_off: u64
     pub min_ooo_off: u64
@@ -748,6 +788,12 @@ pub struct QuicClient {
     pub ms4_tx: u32
     pub rx_raw: std.bytes.Bytes
     pub rx_dec: std.bytes.Bytes
+    /// 0 = Hysteria2 legacy routing (stream 0 auth / stream 4 app / Hy2 datagram),
+    /// 1 = protocol-agnostic generic routing (per-stream reassembly map + raw datagrams).
+    pub proto_kind: u8
+    pub rx_streams: Map<u64, QuicRxStream>
+    pub rx_datagrams: Vec<Vec<u8>>
+    pub tx_streams: Map<u64, QuicTxStream>
 }
 
 pub fn QuicClient.drop_tls(mut q: QuicClient) {
@@ -1075,7 +1121,8 @@ pub fn quic_client_start_at_shared(params: TlsClientParams, roots_handle: u64, s
     quic_client_start_at_impl(params, tls.TrustStore.new(), roots_handle, seed, now, now_ns, peer_addr, auth_pw, obfs_mode, obfs_pw, obfs_min, obfs_max, target_addr_str)?
 }
 
-priv fn quic_client_start_at_impl(params: TlsClientParams, move roots: tls.TrustStore, roots_handle: u64, seed: [u8; 32], now: std.time.Timestamp, now_ns: u64, peer_addr: std.sys.SocketAddr, auth_pw: str, obfs_mode: str, obfs_pw: str, obfs_min: u16, obfs_max: u16, target_addr_str: str) -> (QuicClient, Vec<Vec<u8>>) fails { Tls13Error } {
+/// Protocol-agnostic QUIC v1 connection bootstrap (generic raw mode).
+pub fn quic_core_start(params: TlsClientParams, roots_handle: u64, seed: [u8; 32], now: std.time.Timestamp, now_ns: u64, peer_addr: std.sys.SocketAddr) -> (QuicClient, Vec<Vec<u8>>) fails { Tls13Error } {
     let dcid: Vec<u8> = Vec.with_capacity(8)
     let scid: Vec<u8> = Vec.with_capacity(8)
     for i in 0..8 {
@@ -1088,11 +1135,11 @@ priv fn quic_client_start_at_impl(params: TlsClientParams, move roots: tls.Trust
         Hy2Error.PayloadTooLarge {} => fail .Protocol { msg: "quic tp too large" },
     }
     let ch_hs = std.bytes.Bytes.with_capacity(512)
-    let tls_c = if roots_handle != 0u64 {
-        tls13_quic_start_shared(params, roots_handle, seed, now, tp_ext.view_of(), mut ch_hs)?
-    } else {
-        tls13_quic_start(params, move roots, seed, now, tp_ext.view_of(), mut ch_hs)?
-    }
+    let tls_c = tls13_quic_start_shared(params, roots_handle, seed, now, tp_ext.view_of(), mut ch_hs)?
+    quic_start_with_tls(move tls_c, move dcid, move scid, seed, now_ns, peer_addr, 1u8, "", "plain", "", 512u16, 1200u16, "", ch_hs)?
+}
+
+priv fn quic_start_with_tls(move tls_c: Tls13Client, move dcid: Vec<u8>, move scid: Vec<u8>, seed: [u8; 32], now_ns: u64, peer_addr: std.sys.SocketAddr, proto_kind: u8, auth_pw: str, obfs_mode: str, obfs_pw: str, obfs_min: u16, obfs_max: u16, target_addr_str: str, ch_hs: std.bytes.Bytes) -> (QuicClient, Vec<Vec<u8>>) fails { Tls13Error } {
     let th = tls13_box_new(move tls_c)?
     let (c_init, s_init) = quic_derive_initial_keys(dcid.view_of())
     let payload = std.bytes.Bytes.with_capacity(ch_hs.len() + 16)
@@ -1193,11 +1240,36 @@ priv fn quic_client_start_at_impl(params: TlsClientParams, move roots: tls.Trust
         ms4_tx: 0u32,
         rx_raw: std.bytes.Bytes.with_capacity(2048u64),
         rx_dec: std.bytes.Bytes.with_capacity(2048u64),
+        proto_kind: proto_kind,
+        rx_streams: Map.new(),
+        rx_datagrams: [],
+        tx_streams: Map.new(),
     }
     let dgrams: Vec<Vec<u8>> = []
     quic_wrap_dgram(mut q, pkt.view_of(), seed[0..24], mut dgrams)
     record_unacked(mut q, 0u8, 0u64, now_ns, payload.view_of())
     (move q, move dgrams)
+}
+
+priv fn quic_client_start_at_impl(params: TlsClientParams, move roots: tls.TrustStore, roots_handle: u64, seed: [u8; 32], now: std.time.Timestamp, now_ns: u64, peer_addr: std.sys.SocketAddr, auth_pw: str, obfs_mode: str, obfs_pw: str, obfs_min: u16, obfs_max: u16, target_addr_str: str) -> (QuicClient, Vec<Vec<u8>>) fails { Tls13Error } {
+    let dcid: Vec<u8> = Vec.with_capacity(8)
+    let scid: Vec<u8> = Vec.with_capacity(8)
+    for i in 0..8 {
+        dcid.push(seed[i] ^ 0xa1u8)
+        scid.push(seed[8 + i] ^ 0x5bu8)
+    }
+    let tp_ext = build_quic_tp_extension(scid.view_of()) catch {
+        Hy2Error.Truncated {} => fail .Protocol { msg: "quic tp failed" },
+        Hy2Error.BadVarInt {} => fail .Protocol { msg: "quic tp varint" },
+        Hy2Error.PayloadTooLarge {} => fail .Protocol { msg: "quic tp too large" },
+    }
+    let ch_hs = std.bytes.Bytes.with_capacity(512)
+    let tls_c = if roots_handle != 0u64 {
+        tls13_quic_start_shared(params, roots_handle, seed, now, tp_ext.view_of(), mut ch_hs)?
+    } else {
+        tls13_quic_start(params, move roots, seed, now, tp_ext.view_of(), mut ch_hs)?
+    }
+    quic_start_with_tls(move tls_c, move dcid, move scid, seed, now_ns, peer_addr, 0u8, auth_pw, obfs_mode, obfs_pw, obfs_min, obfs_max, target_addr_str, ch_hs)?
 }
 
 priv fn process_quic_frames(mut q: QuicClient, level: u8, plain: [u8]) -> bool fails { Hy2Error } {
@@ -1246,6 +1318,16 @@ priv fn process_quic_frames(mut q: QuicClient, level: u8, plain: [u8]) -> bool f
             if sid == 4u64 {
                 q.rst4_seen = true
                 q.rst4_err = err_code
+            }
+            if q.proto_kind == 1u8 {
+                let rst_opt = q.rx_streams.remove(sid)
+                let st = match rst_opt {
+                    .Some(st_old) => st_old,
+                    .None => QuicRxStream.new(sid),
+                }
+                st.reset = true
+                st.reset_err = err_code
+                q.rx_streams.insert(sid, move st)
             }
             continue(pos + 1u64 + l1 + l2 + l3)
         }
@@ -1296,7 +1378,25 @@ priv fn process_quic_frames(mut q: QuicClient, level: u8, plain: [u8]) -> bool f
             }
             if cur + dlen > plain.len { break false }
             let data = plain[cur..cur + dlen]
-            if sid == 0u64 {
+            if q.proto_kind == 1u8 {
+                let st_opt = q.rx_streams.remove(sid)
+                let st = match st_opt {
+                    .Some(s) => s,
+                    .None => QuicRxStream.new(sid),
+                }
+                let (_, ok) = st.reasm.push(off, data)
+                if has_fin {
+                    st.fin = true
+                    st.fin_off = off + dlen
+                }
+                if !ok {
+                    q.pkt_dropped_frame = true
+                    q.rx_ooo_drop += 1u32
+                    if off < q.dp_min_off { q.dp_min_off = off }
+                    if off + dlen > q.dp_max_off { q.dp_max_off = off + dlen }
+                }
+                q.rx_streams.insert(sid, move st)
+            } else if sid == 0u64 {
                 if q.phase == .H3Auth {
                     let (_, ok) = q.auth_rx.push(off, data)
                     if !ok {
@@ -1326,10 +1426,16 @@ priv fn process_quic_frames(mut q: QuicClient, level: u8, plain: [u8]) -> bool f
             }
             if cur + dlen > plain.len { break false }
             let msg = plain[cur..cur + dlen]
-            let uh = decode_hy2_udp_message(msg)?
-            let p_end = uh.payload_off + uh.payload_len
-            if p_end <= msg.len && q.udp_rx.len() < 128u64 {
-                q.udp_rx.push(msg[uh.payload_off..p_end].to_vec())
+            if q.proto_kind == 1u8 {
+                if q.rx_datagrams.len() < 256u64 {
+                    q.rx_datagrams.push(msg.to_vec())
+                }
+            } else {
+                let uh = decode_hy2_udp_message(msg)?
+                let p_end = uh.payload_off + uh.payload_len
+                if p_end <= msg.len && q.udp_rx.len() < 128u64 {
+                    q.udp_rx.push(msg[uh.payload_off..p_end].to_vec())
+                }
             }
             continue(cur + dlen)
         }
@@ -1403,22 +1509,65 @@ priv fn process_quic_frames(mut q: QuicClient, level: u8, plain: [u8]) -> bool f
     }
 }
 
-pub fn quic_send_app_data(mut q: QuicClient, data: [u8], rand_bytes: [u8]) -> Vec<Vec<u8>> fails { Hy2Error } {
-    quic_send_app_data_at(mut q, data, rand_bytes, 0u64)?
-}
-
-pub fn quic_send_app_data_at(mut q: QuicClient, data: [u8], rand_bytes: [u8], now_ns: u64) -> Vec<Vec<u8>> fails { Hy2Error } {
-    let out: Vec<Vec<u8>> = []
-    if q.phase != .Ready || !q.c_ap.valid {
-        return out
+/// Generic QUIC stream send: writes `data` on `sid` starting at that stream's
+/// tracked offset, chunks into <=1100B stream frames, optionally sets FIN on
+/// the last chunk, and returns sealed 1-RTT packets (obfs-wrapped per config).
+pub fn quic_core_send_stream_at(mut q: QuicClient, sid: u64, data: [u8], fin: bool, rand_bytes: [u8], now_ns: u64, mut out: Vec<Vec<u8>>) fails { Hy2Error } {
+    if q.phase == .Closed || !q.c_ap.valid {
+        return
+    }
+    let legacy_s4 = q.proto_kind == 0u8 && sid == 4u64
+    let ts_opt = q.tx_streams.remove(sid)
+    let ts = match ts_opt {
+        .Some(t) => t,
+        .None => QuicTxStream {
+            sid: sid,
+            off: if legacy_s4 { q.data_tx_off } else { 0u64 },
+            fin_sent: false,
+        },
+    }
+    if legacy_s4 {
+        // Hysteria2's stream-4 request is written manually into frames while
+        // q.data_tx_off is kept as the authoritative legacy offset.
+        ts.off = q.data_tx_off
+    }
+    if ts.fin_sent {
+        q.tx_streams.insert(sid, move ts)
+        fail .BadVarInt
+    }
+    if data.len == 0u64 {
+        if fin {
+            let frames = std.bytes.Bytes.with_capacity(32)
+            let empty: [u8] = []
+            push_stream_frame(sid, ts.off, empty, true, mut frames)?
+            let pkt = std.bytes.Bytes.with_capacity(1280)
+            let pn = q.pn_ap
+            seal_short_packet(q.dcid.view_of(), q.c_ap, pn, q.c_ap_phase, frames.view_of(), mut pkt)?
+            q.pn_ap += 1u64
+            let one: Vec<Vec<u8>> = []
+            quic_wrap_dgram(mut q, pkt.view_of(), rand_bytes, mut one)
+            if now_ns > 0u64 {
+                record_unacked(mut q, 2u8, pn, now_ns, frames.view_of())
+            }
+            ts.fin_sent = true
+            for d in move one { out.push(move d) }
+        }
+        if legacy_s4 {
+            q.data_tx_off = ts.off
+        }
+        q.tx_streams.insert(sid, move ts)
+        return
     }
     loop (off: u64 = 0u64) {
         if off >= data.len { break }
         let rem = data.len - off
         let n = if rem > 1100u64 { 1100u64 } else { rem }
-        let frames = std.bytes.Bytes.with_capacity(n + 32)
-        push_stream_frame(4u64, q.data_tx_off, data[off..off + n], false, mut frames)?
-        q.data_tx_off += n
+        let is_last = off + n >= data.len
+        let send_fin = fin && is_last
+        let frames = std.bytes.Bytes.with_capacity(n + 32u64)
+        push_stream_frame(sid, ts.off, data[off..off + n], send_fin, mut frames)?
+        ts.off += n
+        if send_fin { ts.fin_sent = true }
         let pkt = std.bytes.Bytes.with_capacity(1280)
         let pn = q.pn_ap
         seal_short_packet(q.dcid.view_of(), q.c_ap, pn, q.c_ap_phase, frames.view_of(), mut pkt)?
@@ -1431,6 +1580,101 @@ pub fn quic_send_app_data_at(mut q: QuicClient, data: [u8], rand_bytes: [u8], no
         for d in move one { out.push(move d) }
         continue(off + n)
     }
+    if legacy_s4 {
+        q.data_tx_off = ts.off
+    }
+    q.tx_streams.insert(sid, move ts)
+}
+
+/// Generic QUIC DATAGRAM send (RFC 9221): wraps `payload` in a 0x31 frame,
+/// seals a 1-RTT packet and returns obfs-wrapped UDP datagrams. Unreliable:
+/// datagrams are not recorded for PTO retransmission.
+pub fn quic_core_send_datagram(mut q: QuicClient, payload: [u8], rand_bytes: [u8]) -> Vec<Vec<u8>> fails { Hy2Error } {
+    let out: Vec<Vec<u8>> = []
+    if q.phase == .Closed || !q.c_ap.valid {
+        return out
+    }
+    let fb = std.bytes.Bytes.with_capacity(payload.len + 8u64)
+    push_datagram_frame(payload, mut fb)?
+    let pkt = std.bytes.Bytes.with_capacity(payload.len + 64u64)
+    let pn = q.pn_ap
+    seal_short_packet(q.dcid.view_of(), q.c_ap, pn, q.c_ap_phase, fb.view_of(), mut pkt)?
+    q.pn_ap += 1u64
+    quic_wrap_dgram(mut q, pkt.view_of(), rand_bytes, mut out)
+    out
+}
+
+/// Move reassembled but unconsumed bytes out of generic stream `sid`,
+/// advancing stream and connection-level receive credit accounting.
+pub fn quic_core_take_stream_data(mut q: QuicClient, sid: u64) -> Vec<u8> {
+    let empty: Vec<u8> = []
+    let st_opt = q.rx_streams.remove(sid)
+    let .Some(st) = st_opt else { return empty }
+    let n = st.reasm.ready.len()
+    let out = st.reasm.ready.view_of().to_vec()
+    st.reasm.ready.clear()
+    st.consumed += n
+    q.rx_data_consumed += n
+    q.rx_streams.insert(sid, move st)
+    out
+}
+
+pub fn quic_core_stream_fin(q: QuicClient, sid: u64) -> bool {
+    if q.rx_streams.get_view(sid) is .Some(st) {
+        return st.fin
+    }
+    false
+}
+
+pub fn quic_core_stream_reset(q: QuicClient, sid: u64) -> Option<u64> {
+    if q.rx_streams.get_view(sid) is .Some(st) {
+        if st.reset {
+            return .Some(st.reset_err)
+        }
+    }
+    .None
+}
+
+/// Drop buffered reassembly bytes for a reset stream while retaining its
+/// RESET_STREAM tombstone (so quic_core_stream_reset keeps reporting it).
+pub fn quic_core_reset_stream_cleanup(mut q: QuicClient, sid: u64) {
+    let st_opt = q.rx_streams.remove(sid)
+    let .Some(st) = st_opt else { return }
+    st.reasm = QuicStreamReasm.new(16384u64)
+    q.rx_streams.insert(sid, move st)
+}
+
+pub fn quic_core_forget_stream(mut q: QuicClient, sid: u64) {
+    let _ = q.rx_streams.remove(sid)
+}
+
+/// Generic receive stream ids currently tracked (for protocol adapters).
+pub fn quic_core_stream_ids(q: QuicClient) -> Vec<u64> {
+    q.rx_streams.keys_view().to_vec()
+}
+
+pub fn quic_send_app_data(mut q: QuicClient, data: [u8], rand_bytes: [u8]) -> Vec<Vec<u8>> fails { Hy2Error } {
+    quic_send_app_data_at(mut q, data, rand_bytes, 0u64)?
+}
+
+pub fn quic_send_app_data_at(mut q: QuicClient, data: [u8], rand_bytes: [u8], now_ns: u64) -> Vec<Vec<u8>> fails { Hy2Error } {
+    let out: Vec<Vec<u8>> = []
+    if q.phase != .Ready || !q.c_ap.valid {
+        return out
+    }
+    let off0 = q.data_tx_off
+    let ts_opt = q.tx_streams.remove(4u64)
+    let ts = match ts_opt {
+        .Some(t) => t,
+        .None => QuicTxStream { sid: 4u64, off: off0, fin_sent: false },
+    }
+    ts.off = off0
+    q.tx_streams.insert(4u64, move ts)
+    quic_core_send_stream_at(mut q, 4u64, data, false, rand_bytes, now_ns, mut out)?
+    if q.tx_streams.get_view(4u64) is .Some(ts2) {
+        let off = ts2.off
+        q.data_tx_off = off
+    }
     out
 }
 
@@ -1441,13 +1685,7 @@ pub fn quic_send_hy2_udp(mut q: QuicClient, session_id: u32, packet_id: u16, add
     }
     let msg = std.bytes.Bytes.with_capacity(payload.len + addr.len() + 16)
     encode_hy2_udp_message(session_id, packet_id, 0u8, 1u8, addr, payload, mut msg)?
-    let fb = std.bytes.Bytes.with_capacity(msg.len() + 8)
-    push_datagram_frame(msg.view_of(), mut fb)?
-    let pkt = std.bytes.Bytes.with_capacity(1280)
-    seal_short_packet(q.dcid.view_of(), q.c_ap, q.pn_ap, q.c_ap_phase, fb.view_of(), mut pkt)?
-    q.pn_ap += 1u64
-    quic_wrap_dgram(mut q, pkt.view_of(), rand_bytes, mut out)
-    out
+    quic_core_send_datagram(mut q, msg.view_of(), rand_bytes)?
 }
 
 pub fn quic_on_datagram(mut q: QuicClient, wire: [u8], rand_bytes: [u8], mut out_app: std.bytes.Bytes) -> Vec<Vec<u8>> fails { Tls13Error } {
@@ -1526,7 +1764,16 @@ pub fn quic_on_datagram_at(mut q: QuicClient, wire: [u8], rand_bytes: [u8], now_
     }
 }
 
-priv fn quic_on_datagram_inner(mut q: QuicClient, rv: [u8], mut dec: std.bytes.Bytes, rand_bytes: [u8], now_ns: u64, mut out_app: std.bytes.Bytes) -> Vec<Vec<u8>> fails { Tls13Error } {
+/// Protocol-agnostic QUIC packet ingest: decrypts/protects packets, drives the
+/// TLS 1.3 handshake, processes all transport frames (ACK/stream/datagram/...)
+/// and emits Initial/Handshake ACK + client Finished datagrams. Protocol
+/// adapters run between this and `quic_core_finish`.
+pub fn quic_core_ingest(mut q: QuicClient, rv: [u8], rand_bytes: [u8], now_ns: u64) -> QuicIngestResult fails { Tls13Error } {
+    let dec = std.bytes.Bytes.with_capacity(2048u64)
+    quic_core_ingest_dec(mut q, rv, mut dec, rand_bytes, now_ns)?
+}
+
+priv fn quic_core_ingest_dec(mut q: QuicClient, rv: [u8], mut dec: std.bytes.Bytes, rand_bytes: [u8], now_ns: u64) -> QuicIngestResult fails { Tls13Error } {
     let out_dgrams: Vec<Vec<u8>> = []
     let got_init_pn = false
     let got_hs_pn = false
@@ -1665,8 +1912,12 @@ priv fn quic_on_datagram_inner(mut q: QuicClient, rv: [u8], mut dec: std.bytes.B
                         q.s_ap_phase_first_pn = 0u64
                         drop_level_unacked(mut q, 1u8)
                         q.phase = .H3Auth
-                        tls13_box_abort(q.tls_handle, move tls_c)
-                        q.tls_handle = 0u64
+                        if q.proto_kind == 1u8 {
+                            tls13_box_put(q.tls_handle, move tls_c)
+                        } else {
+                            tls13_box_abort(q.tls_handle, move tls_c)
+                            q.tls_handle = 0u64
+                        }
                     } else {
                         tls13_box_put(q.tls_handle, move tls_c)
                     }
@@ -1706,6 +1957,107 @@ priv fn quic_on_datagram_inner(mut q: QuicClient, rv: [u8], mut dec: std.bytes.B
         for d in move one { out_dgrams.push(move d) }
     }
 
+    QuicIngestResult {
+        dgrams: move out_dgrams,
+        got_ap_pn: got_ap_pn,
+        remind_ack: remind_ack,
+    }
+}
+
+priv fn quic_generic_flow_due(q: QuicClient) -> bool {
+    if q.proto_kind != 1u8 {
+        return false
+    }
+    let vals = q.rx_streams.values_view()
+    for i in 0..vals.len() {
+        if vals[i].consumed + QUIC_INIT_MAX_STREAM_DATA / 2u64 >= vals[i].limit {
+            return true
+        }
+    }
+    false
+}
+
+/// Protocol-agnostic QUIC finishing pass: sends delayed/batched ACK ranges,
+/// PATH_RESPONSE, and MAX_DATA / MAX_STREAM_DATA credit updates after the
+/// protocol adapter consumed application data.
+pub fn quic_core_finish(mut q: QuicClient, rand_bytes: [u8], now_ns: u64, got_ap_pn: bool, remind_ack: bool, mut out_dgrams: Vec<Vec<u8>>) fails { Tls13Error } {
+    let need_path_resp = !q.pending_path_resp.is_empty()
+    let need_max_data = q.rx_data_consumed + QUIC_INIT_MAX_DATA / 2u64 >= q.rx_data_limit
+    let need_max_s4 = q.proto_kind == 0u8 && q.rx_s4_consumed + QUIC_INIT_MAX_STREAM_DATA / 2u64 >= q.rx_s4_limit
+    let need_max_gen = quic_generic_flow_due(q)
+    let batch_ack_due = remind_ack || (got_ap_pn && out_dgrams.is_empty() && (q.rx_ap_since_ack >= 4u32 || q.largest_rx_ap <= 8u64 || q.phase != .Ready))
+    if q.c_ap.valid && (batch_ack_due || need_path_resp || need_max_data || need_max_s4 || need_max_gen) {
+        let fb = std.bytes.Bytes.with_capacity(320)
+        if q.rx_ap_since_ack > 0u32 || remind_ack {
+            if remind_ack && q.rx_ap_since_ack == 0u32 { q.remind_tx += 1u32 }
+            push_ack_ranges_frame(q.rx_ack_ap, mut fb) catch { Hy2Error.Truncated {} => fail .Protocol { msg: "ack ap" }, Hy2Error.BadVarInt {} => fail .Protocol { msg: "ack ap" }, Hy2Error.PayloadTooLarge {} => fail .Protocol { msg: "ack ap" } }
+            q.rx_ap_since_ack = 0u32
+        }
+        if need_path_resp {
+            let resps = std.mem.replace(mut q.pending_path_resp, [])
+            for i in 0..resps.len() {
+                fb.push_byte(0x1bu8)
+                fb.push_bytes(resps[i])
+            }
+        }
+        let flow_fb = std.bytes.Bytes.with_capacity(64)
+        if need_max_data {
+            q.rx_data_limit = q.rx_data_consumed + QUIC_INIT_MAX_DATA
+            push_max_data_frame(q.rx_data_limit, mut flow_fb) catch { Hy2Error.Truncated {} => fail .Protocol { msg: "max_data" }, Hy2Error.BadVarInt {} => fail .Protocol { msg: "max_data" }, Hy2Error.PayloadTooLarge {} => fail .Protocol { msg: "max_data" } }
+        }
+        if need_max_s4 {
+            q.rx_s4_limit = q.rx_s4_consumed + QUIC_INIT_MAX_STREAM_DATA
+            q.ms4_tx += 1u32
+            push_max_stream_data_frame(4u64, q.rx_s4_limit, mut flow_fb) catch { Hy2Error.Truncated {} => fail .Protocol { msg: "max_s4" }, Hy2Error.BadVarInt {} => fail .Protocol { msg: "max_s4" }, Hy2Error.PayloadTooLarge {} => fail .Protocol { msg: "max_s4" } }
+        }
+        if need_max_gen {
+            let sids = q.rx_streams.keys_view().to_vec()
+            for i in 0..sids.len() {
+                let sid = sids[i]
+                let st_opt = q.rx_streams.remove(sid)
+                let .Some(st) = st_opt else { continue }
+                if st.consumed + QUIC_INIT_MAX_STREAM_DATA / 2u64 >= st.limit {
+                    st.limit = st.consumed + QUIC_INIT_MAX_STREAM_DATA
+                    st.msd_tx += 1u32
+                    push_max_stream_data_frame(sid, st.limit, mut flow_fb) catch {
+                        Hy2Error.Truncated {} => { q.rx_streams.insert(sid, move st); fail .Protocol { msg: "max_gen" } },
+                        Hy2Error.BadVarInt {} => { q.rx_streams.insert(sid, move st); fail .Protocol { msg: "max_gen" } },
+                        Hy2Error.PayloadTooLarge {} => { q.rx_streams.insert(sid, move st); fail .Protocol { msg: "max_gen" } },
+                    }
+                }
+                q.rx_streams.insert(sid, move st)
+            }
+        }
+        if !flow_fb.is_empty() {
+            fb.push_bytes(flow_fb.view_of())
+        }
+        let pkt = std.bytes.Bytes.with_capacity(1280)
+        let pn = q.pn_ap
+        seal_short_packet(q.dcid.view_of(), q.c_ap, pn, q.c_ap_phase, fb.view_of(), mut pkt) catch { Hy2Error.Truncated {} => fail .Protocol { msg: "seal ap ack" }, Hy2Error.BadVarInt {} => fail .Protocol { msg: "seal ap ack" }, Hy2Error.PayloadTooLarge {} => fail .Protocol { msg: "seal ap ack" } }
+        q.pn_ap += 1u64
+        let one: Vec<Vec<u8>> = []
+        quic_wrap_dgram(mut q, pkt.view_of(), rand_bytes, mut one)
+        if !flow_fb.is_empty() && now_ns > 0u64 {
+            record_unacked(mut q, 2u8, pn, now_ns, flow_fb.view_of())
+        }
+        for d in move one { out_dgrams.push(move d) }
+    }
+}
+
+/// Protocol-agnostic single-shot receive helper (raw wire, no Hysteria2 obfs).
+pub fn quic_core_on_datagram_at(mut q: QuicClient, wire: [u8], rand_bytes: [u8], now_ns: u64) -> Vec<Vec<u8>> fails { Tls13Error } {
+    if wire.len > q.max_rx_wire { q.max_rx_wire = wire.len }
+    let res = quic_core_ingest(mut q, wire, rand_bytes, now_ns)?
+    let got_ap = res.got_ap_pn
+    let remind = res.remind_ack
+    let out_dgrams: Vec<Vec<u8>> = move res.dgrams
+    quic_core_finish(mut q, rand_bytes, now_ns, got_ap, remind, mut out_dgrams)?
+    out_dgrams
+}
+
+/// Hysteria2 adapter state machine (H3 CONNECT auth status + TCP tunnel
+/// request/response + app_rx -> application byte delivery).
+priv fn hy2_adapter_step(mut q: QuicClient, rand_bytes: [u8], now_ns: u64, mut out_dgrams: Vec<Vec<u8>>) fails { Tls13Error } {
     if q.phase == .H3Auth && !q.ctrl_sent && q.c_ap.valid {
         q.ctrl_sent = true
         let ctrl_buf = std.bytes.Bytes.with_capacity(32)
@@ -1795,57 +2147,22 @@ priv fn quic_on_datagram_inner(mut q: QuicClient, rv: [u8], mut dec: std.bytes.B
         }
     }
 
-    if q.phase == .Ready && !q.app_rx.ready.is_empty() {
+}
+
+priv fn quic_on_datagram_inner(mut q: QuicClient, rv: [u8], mut dec: std.bytes.Bytes, rand_bytes: [u8], now_ns: u64, mut out_app: std.bytes.Bytes) -> Vec<Vec<u8>> fails { Tls13Error } {
+    let res = quic_core_ingest_dec(mut q, rv, mut dec, rand_bytes, now_ns)?
+    let got_ap = res.got_ap_pn
+    let remind = res.remind_ack
+    let out_dgrams: Vec<Vec<u8>> = move res.dgrams
+    hy2_adapter_step(mut q, rand_bytes, now_ns, mut out_dgrams)?
+    if q.proto_kind == 0u8 && q.phase == .Ready && !q.app_rx.ready.is_empty() {
         let n_ready = q.app_rx.ready.len()
         out_app.push_bytes(q.app_rx.ready.view_of())
         q.app_rx.ready.clear()
         q.rx_s4_consumed += n_ready
         q.rx_data_consumed += n_ready
     }
-
-    let need_path_resp = !q.pending_path_resp.is_empty()
-    let need_max_data = q.rx_data_consumed + QUIC_INIT_MAX_DATA / 2u64 >= q.rx_data_limit
-    let need_max_s4 = q.rx_s4_consumed + QUIC_INIT_MAX_STREAM_DATA / 2u64 >= q.rx_s4_limit
-    let batch_ack_due = remind_ack || (got_ap_pn && out_dgrams.is_empty() && (q.rx_ap_since_ack >= 4u32 || q.largest_rx_ap <= 8u64 || q.phase != .Ready))
-    if q.c_ap.valid && (batch_ack_due || need_path_resp || need_max_data || need_max_s4) {
-        let fb = std.bytes.Bytes.with_capacity(320)
-        if q.rx_ap_since_ack > 0u32 || remind_ack {
-            if remind_ack && q.rx_ap_since_ack == 0u32 { q.remind_tx += 1u32 }
-            push_ack_ranges_frame(q.rx_ack_ap, mut fb) catch { Hy2Error.Truncated {} => fail .Protocol { msg: "ack ap" }, Hy2Error.BadVarInt {} => fail .Protocol { msg: "ack ap" }, Hy2Error.PayloadTooLarge {} => fail .Protocol { msg: "ack ap" } }
-            q.rx_ap_since_ack = 0u32
-        }
-        if need_path_resp {
-            let resps = std.mem.replace(mut q.pending_path_resp, [])
-            for i in 0..resps.len() {
-                fb.push_byte(0x1bu8)
-                fb.push_bytes(resps[i])
-            }
-        }
-        let flow_fb = std.bytes.Bytes.with_capacity(32)
-        if need_max_data {
-            q.rx_data_limit = q.rx_data_consumed + QUIC_INIT_MAX_DATA
-            push_max_data_frame(q.rx_data_limit, mut flow_fb) catch { Hy2Error.Truncated {} => fail .Protocol { msg: "max_data" }, Hy2Error.BadVarInt {} => fail .Protocol { msg: "max_data" }, Hy2Error.PayloadTooLarge {} => fail .Protocol { msg: "max_data" } }
-        }
-        if need_max_s4 {
-            q.rx_s4_limit = q.rx_s4_consumed + QUIC_INIT_MAX_STREAM_DATA
-            q.ms4_tx += 1u32
-            push_max_stream_data_frame(4u64, q.rx_s4_limit, mut flow_fb) catch { Hy2Error.Truncated {} => fail .Protocol { msg: "max_s4" }, Hy2Error.BadVarInt {} => fail .Protocol { msg: "max_s4" }, Hy2Error.PayloadTooLarge {} => fail .Protocol { msg: "max_s4" } }
-        }
-        if !flow_fb.is_empty() {
-            fb.push_bytes(flow_fb.view_of())
-        }
-        let pkt = std.bytes.Bytes.with_capacity(1280)
-        let pn = q.pn_ap
-        seal_short_packet(q.dcid.view_of(), q.c_ap, pn, q.c_ap_phase, fb.view_of(), mut pkt) catch { Hy2Error.Truncated {} => fail .Protocol { msg: "seal ap ack" }, Hy2Error.BadVarInt {} => fail .Protocol { msg: "seal ap ack" }, Hy2Error.PayloadTooLarge {} => fail .Protocol { msg: "seal ap ack" } }
-        q.pn_ap += 1u64
-        let one: Vec<Vec<u8>> = []
-        quic_wrap_dgram(mut q, pkt.view_of(), rand_bytes, mut one)
-        if !flow_fb.is_empty() && now_ns > 0u64 {
-            record_unacked(mut q, 2u8, pn, now_ns, flow_fb.view_of())
-        }
-        for d in move one { out_dgrams.push(move d) }
-    }
-
+    quic_core_finish(mut q, rand_bytes, now_ns, got_ap, remind, mut out_dgrams)?
     out_dgrams
 }
 

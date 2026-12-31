@@ -1,0 +1,3932 @@
+namespace bcore
+
+// ---------------------------------------------------------------------------
+// Test-only simulated tsubasa responder + lossy link simulator.
+// No server/listener API lives in src/.
+// ---------------------------------------------------------------------------
+
+pub struct SimRng {
+    pub state: u64
+}
+
+pub fn sim_rng_new(seed: u64) -> SimRng {
+    SimRng { state: if seed == 0u64 { 0x9e3779b97f4a7c15u64 } else { seed } }
+}
+
+@overflow(wrap)
+pub fn SimRng.next_u64(mut r: SimRng) -> u64 {
+    let x = r.state
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    r.state = x
+    x
+}
+
+@overflow(wrap)
+pub fn sim_rng_next(mut r: SimRng) -> u64 {
+    r.next_u64()
+}
+
+pub fn sim_rng_u32(mut r: SimRng) -> u32 {
+    (r.next_u64() & 0xffffffffu64).to_u32()
+}
+
+pub fn sim_rng_fill(mut r: SimRng, mut out: [u8]) {
+    for i in 0..out.len {
+        out[i] = (r.next_u64() & 0xffu64).to_u8()
+    }
+}
+
+pub fn tsubasa_test_copy(src: [u8], from: u64, to: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if to <= from || to > src.len {
+        return out
+    }
+    for i in from..to {
+        out.push(src[i])
+    }
+    out
+}
+
+pub fn tsubasa_test_bytes(hex: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let parsed = try {
+        std.enc.hex_decode_vec(hex)?
+    } catch {
+        std.Malformed { at: _ } => [],
+    }
+    for i in 0..parsed.len() {
+        out.push(parsed[i])
+    }
+    out
+}
+
+pub fn tsubasa_test_psk() -> [u8; 32] {
+    let psk: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        psk[i] = i.to_u8()
+    }
+    psk
+}
+
+pub struct SimInitInfo {
+    pub eph_c: [u8; 32]
+    pub nonce: [u8; 12]
+    pub timestamp: u64
+    pub version_low: u8
+    pub version_high: u8
+    pub caps: u64
+    pub payload_len: u64
+}
+
+pub fn sim_parse_init(psk: [u8; 32], raw: [u8]) -> Option<SimInitInfo> {
+    if raw.len < 128u64 || raw.len > 280u64 {
+        return .None
+    }
+    if raw[0] != 0u8 || raw[1] != 0u8 || raw[2] != 0u8 || raw[3] != 0u8 {
+        return .None
+    }
+    let eph_c: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        eph_c[i] = raw[4u64 + i]
+    }
+    let nonce: [u8; 12] = [0u8; 12]
+    for i in 0..12u64 {
+        nonce[i] = raw[36u64 + i]
+    }
+    let key = tsubasa_handshake_init_key(psk, eph_c)
+    let sealed = tsubasa_test_copy(raw, 48u64, raw.len)
+    let pt_opt = tsubasa_aead_open(key, nonce, eph_c, sealed.view_of())
+    if pt_opt is .None {
+        return .None
+    }
+    let pt = pt_opt ?? []
+    if pt.len() < 64u64 {
+        return .None
+    }
+    let ts = std.bytes.load_u64_be(pt.view_of(), 0u64)
+    let vlow = 0u8
+    let vhigh = 0u8
+    let caps = 0u64
+    let pos = 8u64
+    let ptv = pt.view_of()
+    while pos < pt.len() {
+        let tag = ptv[pos]
+        if tag == 0u8 {
+            break
+        }
+        if pos + 2u64 > pt.len() {
+            return .None
+        }
+        let l = ptv[pos + 1u64].to_u64()
+        if pos + 2u64 + l > pt.len() {
+            return .None
+        }
+        let voff = pos + 2u64
+        if tag == 1u8 && l >= 2u64 {
+            vlow = ptv[voff]
+            vhigh = ptv[voff + 1u64]
+        } else if tag == 2u8 && l >= 8u64 {
+            caps = std.bytes.load_u64_le(ptv, voff)
+        }
+        pos = pos + 2u64 + l
+    }
+    .Some(SimInitInfo {
+        eph_c: eph_c, nonce: nonce, timestamp: ts, version_low: vlow, version_high: vhigh,
+        caps: caps, payload_len: raw.len,
+    })
+}
+
+pub struct SimUnacked {
+    pub packet_number: u64
+    pub source_bytes: Vec<u8>
+    pub sent_ns: u64
+    pub next_due_ns: u64
+    pub last_action_ns: u64
+    pub retries: u32
+    pub repair_due: bool
+    pub acked: bool
+}
+
+pub struct SimStream {
+    pub id: u64
+    pub target: str
+    pub is_udp: bool
+    pub reset: bool
+}
+
+pub struct SimReset {
+    pub id: u64
+    pub code: u8
+}
+
+pub struct SimServer {
+    pub psk: [u8; 32]
+    pub obfs: bool,
+    pub obfs_tls: bool,
+    pub server_caps: u64,
+    pub session_id: u32,
+    pub reject_mode: u8,
+    pub rng: SimRng,
+    pub eph_priv: [u8; 32]
+    pub eph_pub: [u8; 32]
+    pub handshaked: bool,
+    pub client_eph_c: [u8; 32]
+    pub key_c2s: [u8; 32]
+    pub key_s2c: [u8; 32]
+    pub token: u32,
+    pub next_tx_counter: u64,
+    pub srv_next_pn: u64,
+    pub srv_unacked: Vec<SimUnacked>,
+    pub outbox: Vec<Vec<u8>>,
+    pub srv_pktwin: TsubasaPacketWindow,
+    pub srv_stripes: Vec<TsubasaStripe>,
+    pub srv_streams: Vec<SimStream>,
+    pub last_target: str,
+    pub resets: Vec<SimReset>,
+    pub rx_stream_since_report: u64,
+    pub first_unreported_stream_ns: u64,
+    pub ack_every: u64,
+    pub ack_delay_us: u64,
+    pub echo: bool,
+    pub srv_recovered: u64,
+    pub srv_repairs_tx: u64,
+    pub client_pings: u64,
+    pub client_keepalives: u64,
+    pub seen_fields: u64,
+    pub last_client_fields: Vec<u8>,
+}
+
+pub fn SimServer.new(psk: [u8; 32], seed: u64) -> SimServer {
+    let rng = sim_rng_new(seed)
+    let eph_priv: [u8; 32] = [0u8; 32]
+    sim_rng_fill(mut rng, mut eph_priv)
+    let eph_pub = std.crypto.x25519_public(eph_priv)
+    SimServer {
+        psk: psk,
+        obfs: false,
+        obfs_tls: false,
+        server_caps: TSUBASA_CAP_STREAMS | TSUBASA_CAP_UDP,
+        session_id: 0x12345678u32,
+        reject_mode: 0u8,
+        rng: rng,
+        eph_priv: eph_priv,
+        eph_pub: eph_pub,
+        handshaked: false,
+        client_eph_c: [0u8; 32],
+        key_c2s: [0u8; 32],
+        key_s2c: [0u8; 32],
+        token: 0u32,
+        next_tx_counter: 0u64,
+        srv_next_pn: 1u64,
+        srv_unacked: [],
+        outbox: [],
+        srv_pktwin: tsubasa_packet_window_new(),
+        srv_stripes: [],
+        srv_streams: [],
+        last_target: "",
+        resets: [],
+        rx_stream_since_report: 0u64,
+        first_unreported_stream_ns: 0u64,
+        ack_every: 8u64,
+        ack_delay_us: 5000u64,
+        echo: true,
+        srv_recovered: 0u64,
+        srv_repairs_tx: 0u64,
+        client_pings: 0u64,
+        client_keepalives: 0u64,
+        seen_fields: 0u64,
+        last_client_fields: [],
+    }
+}
+
+pub fn sim_seal_outer(mut sim: SimServer, frame_type: u8, content: [u8], fields: [u8], want_report: bool, path: u8) -> Vec<u8> {
+    let plain_opt = tsubasa_outer_build_plain(frame_type, content, fields, want_report, 0u64)
+    if plain_opt is .None {
+        return []
+    }
+    let plain = plain_opt ?? []
+    let sealed_opt = tsubasa_outer_seal(sim.key_s2c, sim.session_id, path, sim.next_tx_counter, plain)
+    if sealed_opt is .None {
+        return []
+    }
+    let sealed = sealed_opt ?? []
+    sim.next_tx_counter += 1u64
+    if sim.obfs {
+        let r17: [u8; 17] = [0u8; 17]
+        sim_rng_fill(mut sim.rng, mut r17)
+        tsubasa_obfs_wrap(sim.psk, sim.obfs_tls, r17, sealed)
+    } else {
+        sealed
+    }
+}
+
+pub fn sim_send_stream_payload(mut sim: SimServer, payload: [u8]) -> Vec<u8> {
+    let content = std.bytes.Bytes.with_capacity(8u64 + payload.len)
+    content.push_u16_be(payload.len.to_u16())
+    content.push_u32_be(sim.token)
+    content.push_bytes(payload)
+    sim_seal_outer(mut sim, 0x0fu8, content.view_of(), [], false, 0u8)
+}
+
+pub fn sim_send_outer_frame(mut sim: SimServer, frame_type: u8, content: [u8], fields: [u8], want_report: bool, path: u8) -> Vec<u8> {
+    sim_seal_outer(mut sim, frame_type, content, fields, want_report, path)
+}
+
+// Build server handshake response for an init datagram; updates handshake state on success.
+pub fn sim_handle_init(mut sim: SimServer, datagram: [u8], now_ns: u64) -> Option<Vec<u8>> {
+    let raw_opt: Option<Vec<u8>> = if sim.obfs {
+        tsubasa_obfs_unwrap(sim.psk, sim.obfs_tls, datagram)
+    } else {
+        .Some(tsubasa_test_copy(datagram, 0u64, datagram.len()))
+    }
+    if raw_opt is .None {
+        return .None
+    }
+    let raw = raw_opt ?? []
+    let info_opt = sim_parse_init(sim.psk, raw)
+    if info_opt is .None {
+        return .None
+    }
+    let info = info_opt ?? SimInitInfo {
+        eph_c: [0u8; 32], nonce: [0u8; 12], timestamp: 0u64, version_low: 0u8,
+        version_high: 0u8, caps: 0u64, payload_len: 0u64,
+    }
+    let mode = sim.reject_mode
+    let resp_sid = if mode == 1u8 || mode == 2u8 { 0u32 } else { sim.session_id }
+    let nonce: [u8; 12] = [0u8; 12]
+    sim_rng_fill(mut sim.rng, mut nonce)
+    let pt = std.bytes.Bytes.with_capacity(68u64)
+    pt.push_u64_be(now_ns / 1_000_000_000u64)
+    pt.push_u32_be(resp_sid)
+    if mode == 1u8 {
+        pt.push_byte(1u8)
+        pt.push_byte(2u8)
+        pt.push_byte(1u8)
+        pt.push_byte(1u8)
+    } else if mode == 2u8 {
+        pt.push_byte(1u8)
+        pt.push_byte(2u8)
+        pt.push_byte(2u8)
+        pt.push_byte(2u8)
+    } else if mode == 3u8 {
+        pt.push_byte(1u8)
+        pt.push_byte(1u8)
+        pt.push_byte(1u8)
+    } else {
+        pt.push_byte(1u8)
+        pt.push_byte(1u8)
+        pt.push_byte(2u8)
+    }
+    if mode == 5u8 {
+        pt.push_byte(2u8)
+        pt.push_byte(8u8)
+        pt.push_u64_le(TSUBASA_CAP_UDP)
+    } else if mode != 4u8 {
+        pt.push_byte(2u8)
+        pt.push_byte(8u8)
+        pt.push_u64_le(sim.server_caps)
+    }
+    pt.push_byte(0u8)
+    while pt.len() < 68u64 {
+        pt.push_byte(0u8)
+    }
+    let key = tsubasa_handshake_response_key(sim.psk, info.eph_c, sim.eph_pub)
+    let sealed_opt = tsubasa_aead_seal(key, nonce, sim.eph_pub, pt.view_of())
+    if sealed_opt is .None {
+        return .None
+    }
+    let sealed = sealed_opt ?? []
+    let resp = std.bytes.Bytes.with_capacity(44u64 + sealed.len())
+    resp.push_bytes(sim.eph_pub)
+    resp.push_bytes(nonce)
+    resp.push_bytes(sealed)
+    let resp_raw = resp.into_vec()
+    if mode == 0u8 {
+        let shared = std.crypto.x25519_shared(sim.eph_priv, info.eph_c) ?? [0u8; 32]
+        let keys = tsubasa_derive_session_keys_from_dh(sim.psk, shared, info.eph_c, sim.eph_pub)
+        sim.key_c2s = keys.key_c2s
+        sim.key_s2c = keys.key_s2c
+        sim.client_eph_c = info.eph_c
+        sim.handshaked = true
+    }
+    if sim.obfs {
+        let r17: [u8; 17] = [0u8; 17]
+        sim_rng_fill(mut sim.rng, mut r17)
+        .Some(tsubasa_obfs_wrap(sim.psk, sim.obfs_tls, r17, resp_raw))
+    } else {
+        .Some(resp_raw)
+    }
+}
+
+// --- Sim server inner stream / FEC / echo ---
+
+pub fn sim_enqueue_packet(mut sim: SimServer, frames_bytes: [u8], now_ns: u64) {
+    let pn = sim.srv_next_pn
+    let base = if sim.srv_unacked.len() > 0u64 { sim.srv_unacked[0].packet_number } else { pn }
+    let behind = pn - base
+    let b = std.bytes.Bytes.with_capacity(24u64 + frames_bytes.len)
+    tsubasa_varint_push(mut b, pn)
+    tsubasa_varint_push(mut b, behind)
+    b.push_bytes(frames_bytes)
+    let source = b.into_vec()
+    let dg = sim_send_stream_payload(mut sim, source.view_of())
+    sim.outbox.push(dg)
+    sim.srv_next_pn = pn + 1u64
+    let cp: Vec<u8> = []
+    for i in 0..source.len() {
+        cp.push(source[i])
+    }
+    sim.srv_unacked.push(SimUnacked {
+        packet_number: pn,
+        source_bytes: cp,
+        sent_ns: now_ns,
+        next_due_ns: now_ns + TSUBASA_DEFAULT_RTO_NS,
+        last_action_ns: now_ns,
+        retries: 0u32,
+        repair_due: false,
+        acked: false,
+    })
+}
+
+pub fn sim_find_stream(sim: SimServer, id: u64) -> Option<u64> {
+    for i in 0..sim.srv_streams.len() {
+        if sim.srv_streams[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn sim_echo_data(mut sim: SimServer, sid: u64, offset: u64, data: [u8], fin: bool, now_ns: u64) {
+    if !sim.echo {
+        return
+    }
+    let frames = std.bytes.Bytes.with_capacity(32u64 + data.len)
+    tsubasa_frame_push_data(mut frames, sid, offset, fin, data)
+    tsubasa_frame_push_member(mut frames, 0u64, 0u64)
+    sim_enqueue_packet(mut sim, frames.view_of(), now_ns)
+}
+
+pub fn sim_echo_datagram(mut sim: SimServer, sid: u64, data: [u8], now_ns: u64) {
+    if !sim.echo {
+        return
+    }
+    let frames = std.bytes.Bytes.with_capacity(32u64 + data.len)
+    tsubasa_frame_push_datagram(mut frames, sid, data)
+    tsubasa_frame_push_member(mut frames, 0u64, 0u64)
+    sim_enqueue_packet(mut sim, frames.view_of(), now_ns)
+}
+
+priv fn sim_deliver_frames_only(mut sim: SimServer, frames: Vec<TsubasaInnerFrame>, now_ns: u64) {
+    for i in 0..frames.len() {
+        let f = frames[i]
+        let k = f.kind
+        if k == 0x01u8 || ((k >= 0x18u8) && (k <= 0x1bu8)) {
+            let fin = if k == 0x01u8 { (f.flags & 1u8) != 0u8 } else { (k & 1u8) != 0u8 }
+            sim_echo_data(mut sim, f.stream_id, f.offset, f.data.view_of(), fin, now_ns)
+        } else if k == 0x05u8 {
+            let tgt = f.target.clone()
+            if sim_find_stream(sim, f.stream_id) is .None {
+                let is_udp = tgt.starts_with("udp:")
+                sim.srv_streams.push(SimStream { id: f.stream_id, target: tgt, is_udp: is_udp, reset: false })
+            }
+            sim.last_target = f.target.clone()
+        } else if k == 0x04u8 {
+            let idx_opt = sim_find_stream(sim, f.stream_id)
+            if idx_opt is .Some(idx) {
+                sim.srv_streams[idx].reset = true
+            }
+            sim.resets.push(SimReset { id: f.stream_id, code: f.code })
+        } else if k == 0x0au8 {
+            sim_echo_datagram(mut sim, f.stream_id, f.data.view_of(), now_ns)
+        } else if k == 0x06u8 {
+            sim.client_pings += 1u64
+        }
+    }
+}
+
+priv fn sim_remove_stripe(mut sim: SimServer, idx: u64) {
+    let old = std.mem.replace(mut sim.srv_stripes, [])
+    let kept: Vec<TsubasaStripe> = []
+    let i = 0u64
+    for s in move old {
+        if i != idx {
+            kept.push(move s)
+        }
+        i += 1u64
+    }
+    sim.srv_stripes = kept
+}
+
+priv fn sim_find_stripe(sim: SimServer, first: u64) -> Option<u64> {
+    for i in 0..sim.srv_stripes.len() {
+        if sim.srv_stripes[i].first == first {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn sim_stripe_finalize(mut sim: SimServer, idx: u64, now_ns: u64) {
+    if idx >= sim.srv_stripes.len() || !sim.srv_stripes[idx].count_known {
+        return
+    }
+    let count = sim.srv_stripes[idx].count
+    if count == 0u64 || count > 256u64 {
+        return
+    }
+    let missing = 0u64
+    let missing_flags: Vec<bool> = []
+    for i in 0..count {
+        let is_none = if i < sim.srv_stripes[idx].sources.len() {
+            match sim.srv_stripes[idx].sources[i] {
+                .Some(_) => false,
+                .None => true,
+            }
+        } else {
+            true
+        }
+        missing_flags.push(is_none)
+        if is_none {
+            missing += 1u64
+        }
+    }
+    if missing == 0u64 {
+        sim_remove_stripe(mut sim, idx)
+        return
+    }
+    if sim.srv_stripes[idx].repairs.len() < missing {
+        return
+    }
+    let srcs: Vec<Option<Vec<u8>>> = []
+    for i in 0..count {
+        if i < sim.srv_stripes[idx].sources.len() {
+            match sim.srv_stripes[idx].sources[i] {
+                .Some(v) => {
+                    let cp: Vec<u8> = []
+                    for j in 0..v.len() {
+                        cp.push(v[j])
+                    }
+                    srcs.push(.Some(cp))
+                },
+                .None => srcs.push(.None),
+            }
+        } else {
+            srcs.push(.None)
+        }
+    }
+    let reps: Vec<TsubasaRepair> = []
+    for i in 0..sim.srv_stripes[idx].repairs.len() {
+        let r = sim.srv_stripes[idx].repairs[i]
+        let cp: Vec<u8> = []
+        for j in 0..r.data.len() {
+            cp.push(r.data[j])
+        }
+        reps.push(TsubasaRepair { seed: r.seed, data: cp })
+    }
+    let rec_opt = tsubasa_fec_recover(srcs, reps, false)
+    if rec_opt is .None {
+        return
+    }
+    let recovered = rec_opt ?? []
+    sim_remove_stripe(mut sim, idx)
+    for i in 0..count {
+        if missing_flags[i] && i < recovered.len() {
+            let rb: Vec<u8> = []
+            for j in 0..recovered[i].len() {
+                rb.push(recovered[i][j])
+            }
+            let parsed_opt = tsubasa_parse_numbered_packet(rb)
+            if parsed_opt is .Some(pkt) {
+                let pn = pkt.packet_number
+                if tsubasa_pktwin_check(sim.srv_pktwin, pn) {
+                    tsubasa_pktwin_accept(mut sim.srv_pktwin, pn)
+                    tsubasa_pktwin_advance(mut sim.srv_pktwin, pkt.base)
+                    // drop stripes released by sender base
+                    if sim.srv_stripes.len() > 0u64 {
+                        let base_adv = sim.srv_pktwin.base
+                        let old = std.mem.replace(mut sim.srv_stripes, [])
+                        let kept: Vec<TsubasaStripe> = []
+                        for s in move old {
+                            if s.first >= base_adv {
+                                kept.push(move s)
+                            }
+                        }
+                        sim.srv_stripes = kept
+                    }
+                    sim.srv_recovered += 1u64
+                    sim_deliver_frames_only(mut sim, pkt.frames, now_ns)
+                }
+            }
+        }
+    }
+}
+
+priv fn sim_stripe_add_source(mut sim: SimServer, first: u64, index: u64, back: u64, source: [u8], now_ns: u64) {
+    if first < 1u64 || first >= TSUBASA_NUMBER_LIMIT || first < sim.srv_pktwin.base {
+        return
+    }
+    if index >= 256u64 {
+        return
+    }
+    let idx_opt = sim_find_stripe(sim, first)
+    let idx = if idx_opt is .Some(ix) {
+        ix
+    } else {
+        if sim.srv_stripes.len() >= 64u64 {
+            return
+        }
+        let s0 = TsubasaStripe {
+            first: first, span: back, count: 0u64, count_known: false,
+            sources: [], held: 0u64, repairs: [], created_ns: now_ns,
+        }
+        sim.srv_stripes.push(s0)
+        sim.srv_stripes.len() - 1u64
+    }
+    if sim.srv_stripes[idx].count_known && index >= sim.srv_stripes[idx].count {
+        return
+    }
+    if sim.srv_stripes[idx].sources.len() > index {
+        match sim.srv_stripes[idx].sources[index] {
+            .Some(_) => return,
+            .None => {},
+        }
+    }
+    while sim.srv_stripes[idx].sources.len() <= index {
+        sim.srv_stripes[idx].sources.push(.None)
+    }
+    let cp: Vec<u8> = []
+    for j in 0..source.len() {
+        cp.push(source[j])
+    }
+    sim.srv_stripes[idx].sources[index] = .Some(cp)
+    sim.srv_stripes[idx].held += 1u64
+    if back > sim.srv_stripes[idx].span {
+        sim.srv_stripes[idx].span = back
+    }
+    if sim.srv_stripes[idx].count_known {
+        sim_stripe_finalize(mut sim, idx, now_ns)
+    }
+}
+
+priv fn sim_stripe_add_repair(mut sim: SimServer, packet_base: u64, first: u64, span: u64, count: u64, seed: u32, symbol: [u8], now_ns: u64) {
+    if first < 1u64 || first >= TSUBASA_NUMBER_LIMIT || first < packet_base || first < sim.srv_pktwin.base {
+        return
+    }
+    if packet_base < 1u64 || packet_base >= TSUBASA_NUMBER_LIMIT {
+        return
+    }
+    if count < 1u64 || count > 256u64 {
+        return
+    }
+    if span >= TSUBASA_RX_WINDOW || span >= TSUBASA_NUMBER_LIMIT || span >= TSUBASA_NUMBER_LIMIT - first {
+        return
+    }
+    if count > span + 1u64 {
+        return
+    }
+    if symbol.len < 2u64 || symbol.len > TSUBASA_FEC_MAX_WIDTH {
+        return
+    }
+    let idx_opt = sim_find_stripe(sim, first)
+    let idx = if idx_opt is .Some(ix) {
+        ix
+    } else {
+        if sim.srv_stripes.len() >= 64u64 {
+            return
+        }
+        let s0 = TsubasaStripe {
+            first: first, span: span, count: count, count_known: true,
+            sources: [], held: 0u64, repairs: [], created_ns: now_ns,
+        }
+        sim.srv_stripes.push(s0)
+        let ni = sim.srv_stripes.len() - 1u64
+        for _i in 0..count {
+            sim.srv_stripes[ni].sources.push(.None)
+        }
+        ni
+    }
+    if sim.srv_stripes[idx].count_known {
+        if sim.srv_stripes[idx].count != count || sim.srv_stripes[idx].span != span {
+            return
+        }
+    } else {
+        if sim.srv_stripes[idx].sources.len() > count || sim.srv_stripes[idx].span > span {
+            return
+        }
+        sim.srv_stripes[idx].count = count
+        sim.srv_stripes[idx].span = span
+        sim.srv_stripes[idx].count_known = true
+        while sim.srv_stripes[idx].sources.len() < count {
+            sim.srv_stripes[idx].sources.push(.None)
+        }
+    }
+    if sim.srv_stripes[idx].repairs.len() >= TSUBASA_MAX_STRIPE_REPAIRS {
+        return
+    }
+    let cp: Vec<u8> = []
+    for j in 0..symbol.len() {
+        cp.push(symbol[j])
+    }
+    sim.srv_stripes[idx].repairs.push(TsubasaRepair { seed: seed, data: cp })
+    sim_stripe_finalize(mut sim, idx, now_ns)
+}
+
+priv fn sim_handle_client_tally(mut sim: SimServer, t: TsubasaTally, now_ns: u64) {
+    if t.largest >= TSUBASA_NUMBER_LIMIT {
+        return
+    }
+    let settled = if t.late <= t.largest + 1u64 {
+        t.largest + 1u64 - t.late
+    } else {
+        0u64
+    }
+    for i in 0..sim.srv_unacked.len() {
+        if sim.srv_unacked[i].acked {
+            continue
+        }
+        if sim.srv_unacked[i].packet_number < settled {
+            sim.srv_unacked[i].acked = true
+            continue
+        }
+        for j in 0..t.entries.len() {
+            let e = t.entries[j]
+            if e.first == sim.srv_unacked[i].packet_number {
+                if e.complete || e.held >= 1u64 {
+                    sim.srv_unacked[i].acked = true
+                } else {
+                    sim.srv_unacked[i].repair_due = true
+                }
+                break
+            }
+        }
+    }
+    let old = std.mem.replace(mut sim.srv_unacked, [])
+    let kept: Vec<SimUnacked> = []
+    for p in move old {
+        if !p.acked {
+            kept.push(move p)
+        }
+    }
+    sim.srv_unacked = kept
+}
+
+pub fn sim_process_client_stream(mut sim: SimServer, packet: [u8], now_ns: u64) {
+    let pkt_opt = tsubasa_parse_inner_packet(packet)
+    if pkt_opt is .None {
+        return
+    }
+    let pkt = pkt_opt ?? TsubasaInnerPacket {
+        has_report: false, has_numbered: false, packet_number: 0u64, base: 0u64,
+        reports: [], frames: [], numbered_bytes: [],
+    }
+    for i in 0..pkt.reports.len() {
+        let r = pkt.reports[i]
+        if r.kind == 0x0du8 {
+            match r.tally {
+                .Some(t) => sim_handle_client_tally(mut sim, t, now_ns),
+                .None => {},
+            }
+        }
+    }
+    if pkt.has_numbered {
+        let pn = pkt.packet_number
+        if tsubasa_pktwin_check(sim.srv_pktwin, pn) {
+            tsubasa_pktwin_accept(mut sim.srv_pktwin, pn)
+            tsubasa_pktwin_advance(mut sim.srv_pktwin, pkt.base)
+            // clear old stripes released by base
+            if sim.srv_stripes.len() > 0u64 {
+                let base_adv = sim.srv_pktwin.base
+                let old = std.mem.replace(mut sim.srv_stripes, [])
+                let kept: Vec<TsubasaStripe> = []
+                for s in move old {
+                    if s.first >= base_adv {
+                        kept.push(move s)
+                    }
+                }
+                sim.srv_stripes = kept
+            }
+            sim_deliver_frames_only(mut sim, pkt.frames, now_ns)
+            for i in 0..pkt.frames.len() {
+                let f = pkt.frames[i]
+                if f.kind == 0x0bu8 || f.kind == 0x10u8 || ((f.kind >= 0x18u8) && (f.kind <= 0x1bu8)) {
+                    let first = pn - f.back
+                    sim_stripe_add_source(mut sim, first, f.index, f.back, pkt.numbered_bytes, now_ns)
+                }
+            }
+            for i in 0..pkt.frames.len() {
+                let f = pkt.frames[i]
+                if f.kind == 0x07u8 || f.kind == 0x14u8 || f.kind == 0x11u8 || ((f.kind >= 0x1cu8) && (f.kind <= 0x1fu8)) {
+                    sim_stripe_add_repair(mut sim, pkt.base, f.first, f.span, f.count, f.seed, f.symbol.view_of(), now_ns)
+                }
+            }
+        }
+    }
+    sim.rx_stream_since_report += 1u64
+    if sim.first_unreported_stream_ns == 0u64 {
+        sim.first_unreported_stream_ns = now_ns
+    }
+}
+
+pub fn sim_on_datagram(mut sim: SimServer, datagram: [u8], now_ns: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if !sim.handshaked {
+        return out
+    }
+    let raw_opt: Option<Vec<u8>> = if sim.obfs {
+        tsubasa_obfs_unwrap(sim.psk, sim.obfs_tls, datagram)
+    } else {
+        .Some(tsubasa_test_copy(datagram, 0u64, datagram.len()))
+    }
+    if raw_opt is .None {
+        return out
+    }
+    let raw = raw_opt ?? []
+    let opened_opt = tsubasa_outer_open(sim.key_c2s, raw)
+    if opened_opt is .None {
+        return out
+    }
+    let opened = opened_opt ?? TsubasaOuterOpened {
+        session_id: 0u32, counter: 0u64, path: 0u8, number: 0u64, plaintext: [],
+    }
+    if opened.session_id != sim.session_id {
+        return out
+    }
+    let parsed_opt = tsubasa_outer_parse_plain(opened.plaintext)
+    if parsed_opt is .None {
+        return out
+    }
+    let parsed = parsed_opt ?? TsubasaOuterParsed { frame_type: 0u8, want_report: false, content: [], fields: [] }
+    if parsed.fields.len() > 0u64 {
+        sim.last_client_fields = tsubasa_test_copy(parsed.fields.view_of(), 0u64, parsed.fields.len())
+        let fv = parsed.fields.view_of()
+        let pos = 0u64
+        while pos + 2u64 <= fv.len {
+            let tag = fv[pos]
+            if tag == 0u8 {
+                break
+            }
+            let l = fv[pos + 1u64].to_u64()
+            if pos + 2u64 + l > fv.len {
+                break
+            }
+            if tag == 0x02u8 {
+                sim.seen_fields += 1u64
+            }
+            pos = pos + 2u64 + l
+        }
+    }
+    if parsed.frame_type == 0x0fu8 {
+        let content = parsed.content
+        if content.len() >= 6u64 {
+            let plen = std.bytes.load_u16_be(content.view_of(), 0u64).to_u64()
+            if 6u64 + plen <= content.len() {
+                let tok = std.bytes.load_u32_be(content.view_of(), 2u64)
+                if sim.token == 0u32 {
+                    sim.token = tok
+                }
+                if tok == sim.token {
+                    sim_process_client_stream(mut sim, content[6u64..6u64 + plen], now_ns)
+                }
+            }
+        }
+    } else if parsed.frame_type == 0x03u8 {
+        sim.client_keepalives += 1u64
+    }
+    let ob = std.mem.replace(mut sim.outbox, [])
+    for d in move ob {
+        out.push(move d)
+    }
+    out
+}
+
+pub fn sim_build_tally_payload(sim: SimServer) -> Vec<u8> {
+    let entries: Vec<TsubasaTallyEntry> = []
+    let used: Vec<bool> = []
+    for _i in 0..sim.srv_stripes.len() {
+        used.push(false)
+    }
+    while entries.len() < TSUBASA_TALLY_MAX_ENTRIES {
+        let best = 0u64
+        let found = false
+        for i in 0..sim.srv_stripes.len() {
+            if used[i] {
+                continue
+            }
+            if !found || sim.srv_stripes[i].first < sim.srv_stripes[best].first {
+                best = i
+                found = true
+            }
+        }
+        if !found {
+            break
+        }
+        used[best] = true
+        let held = sim.srv_stripes[best].held
+        entries.push(TsubasaTallyEntry {
+            first: sim.srv_stripes[best].first,
+            held_status: held + 1u64,
+            held: held,
+            repairs: sim.srv_stripes[best].repairs.len(),
+            complete: false,
+        })
+    }
+    let largest = sim.srv_pktwin.largest
+    let next = sim.srv_pktwin.next
+    let late = if largest < TSUBASA_NUMBER_LIMIT && largest + 1u64 >= next { largest + 1u64 - next } else { 0u64 }
+    let tally = TsubasaTally {
+        largest: largest, late: late, gap: late, flags: 0u64,
+        more: sim.srv_stripes.len() > TSUBASA_TALLY_MAX_ENTRIES, entries: entries,
+    }
+    let rb = std.bytes.Bytes.with_capacity(128u64)
+    tsubasa_tally_encode(tally, mut rb)
+    let payload = std.bytes.Bytes.with_capacity(rb.len() + 8u64)
+    payload.push_byte(0u8)
+    tsubasa_varint_push(mut payload, rb.len())
+    payload.push_bytes(rb.view_of())
+    payload.into_vec()
+}
+
+pub fn sim_poll(mut sim: SimServer, now_ns: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if !sim.handshaked {
+        return out
+    }
+    // RTO / TALLY-triggered repairs
+    for i in 0..sim.srv_unacked.len() {
+        if !sim.srv_unacked[i].repair_due && sim.srv_unacked[i].sent_ns > 0u64 && now_ns >= sim.srv_unacked[i].next_due_ns {
+            sim.srv_unacked[i].repair_due = true
+        }
+    }
+    for i in 0..sim.srv_unacked.len() {
+        if sim.srv_unacked[i].acked || !sim.srv_unacked[i].repair_due {
+            continue
+        }
+        if sim.srv_unacked[i].last_action_ns > 0u64 && now_ns < sim.srv_unacked[i].last_action_ns + 50_000_000u64 {
+            continue
+        }
+        if sim.srv_unacked[i].retries >= TSUBASA_MAX_RETRIES {
+            sim.srv_unacked[i].acked = true
+            continue
+        }
+        let seed = sim_rng_u32(mut sim.rng)
+        let srcs: Vec<Vec<u8>> = []
+        let cp: Vec<u8> = []
+        for j in 0..sim.srv_unacked[i].source_bytes.len() {
+            cp.push(sim.srv_unacked[i].source_bytes[j])
+        }
+        srcs.push(cp)
+        let symbol = tsubasa_fec_encode(srcs, seed, false)
+        if symbol.len() >= 2u64 && symbol.len() <= TSUBASA_FEC_MAX_WIDTH {
+            let pn_r = sim.srv_next_pn
+            let base = if sim.srv_unacked.len() > 0u64 { sim.srv_unacked[0].packet_number } else { pn_r }
+            let behind = pn_r - base
+            let frames = std.bytes.Bytes.with_capacity(32u64 + symbol.len())
+            tsubasa_frame_push_repair(mut frames, sim.srv_unacked[i].packet_number, 0u64, 1u64, seed, symbol.view_of())
+            let payload = std.bytes.Bytes.with_capacity(24u64 + symbol.len())
+            tsubasa_varint_push(mut payload, pn_r)
+            tsubasa_varint_push(mut payload, behind)
+            payload.push_bytes(frames.view_of())
+            sim.srv_next_pn = pn_r + 1u64
+            sim.srv_unacked[i].retries += 1u32
+            sim.srv_unacked[i].repair_due = false
+            sim.srv_unacked[i].last_action_ns = now_ns
+            sim.srv_unacked[i].next_due_ns = now_ns + TSUBASA_MAX_RTO_NS
+            sim.srv_repairs_tx += 1u64
+            let dg = sim_send_stream_payload(mut sim, payload.view_of())
+            out.push(dg)
+        }
+    }
+    if sim.srv_unacked.len() > 0u64 {
+        let old = std.mem.replace(mut sim.srv_unacked, [])
+        let kept: Vec<SimUnacked> = []
+        for u in move old {
+            if !u.acked {
+                kept.push(move u)
+            }
+        }
+        sim.srv_unacked = kept
+    }
+    // TALLY report scheduling
+    let due = sim.rx_stream_since_report > 0u64 && (sim.rx_stream_since_report >= sim.ack_every || (sim.first_unreported_stream_ns != 0u64 && now_ns >= sim.first_unreported_stream_ns + sim.ack_delay_us * 1000u64))
+    if due {
+        let payload = sim_build_tally_payload(sim)
+        let dg = sim_send_stream_payload(mut sim, payload.view_of())
+        out.push(dg)
+        sim.rx_stream_since_report = 0u64
+        sim.first_unreported_stream_ns = 0u64
+    }
+    out
+}
+
+pub fn sim_deliver_from_client(mut sim: SimServer, datagram: [u8], now_ns: u64) -> Vec<Vec<u8>> {
+    sim_on_datagram(mut sim, datagram, now_ns)
+}
+
+pub fn tsubasa_test_establish_avoid(mut c: TsubasaClient, mut sim: SimServer, now_ns: u64, low: u64, high: u64, max_mtu: u64) -> bool {
+    let pr = tsubasa_poll(mut c, now_ns)
+    if pr.datagrams.len() == 0u64 {
+        return false
+    }
+    for i in 0..pr.datagrams.len() {
+        let l = pr.datagrams[i].data.len()
+        assert l <= max_mtu
+        assert !(l >= low && l <= high)
+    }
+    let resp_opt = sim_handle_init(mut sim, pr.datagrams[0].data.view_of(), now_ns)
+    if resp_opt is .None {
+        return false
+    }
+    let resp = resp_opt ?? []
+    if !tsubasa_on_datagram_at(mut c, resp.view_of(), now_ns) {
+        return false
+    }
+    let pr2 = tsubasa_poll(mut c, now_ns)
+    for i in 0..pr2.datagrams.len() {
+        let l = pr2.datagrams[i].data.len()
+        assert l <= max_mtu
+        assert !(l >= low && l <= high)
+        let _ = sim_on_datagram(mut sim, pr2.datagrams[i].data.view_of(), now_ns)
+    }
+    true
+}
+
+// Establish a started client against a simulator using direct (lossless) exchange.
+pub fn tsubasa_test_establish(mut c: TsubasaClient, mut sim: SimServer, now_ns: u64) -> bool {
+    let pr = tsubasa_poll(mut c, now_ns)
+    let sent = false
+    for i in 0..pr.datagrams.len() {
+        let resp_opt = sim_handle_init(mut sim, pr.datagrams[i].data.view_of(), now_ns)
+        if resp_opt is .Some(resp) {
+            let ok = tsubasa_on_datagram_at(mut c, resp.view_of(), now_ns)
+            if ok {
+                sent = true
+            }
+        }
+    }
+    if !sent {
+        return false
+    }
+    // Flush the initial WINDOWS / any immediately queued post-handshake datagrams to sim.
+    let pr2 = tsubasa_poll(mut c, now_ns)
+    for i in 0..pr2.datagrams.len() {
+        let _ = sim_on_datagram(mut sim, pr2.datagrams[i].data.view_of(), now_ns)
+    }
+    true
+}
+
+// One no-loss pump iteration: poll client, feed sim, deliver sim output to client.
+pub fn tsubasa_test_pump(mut c: TsubasaClient, mut sim: SimServer, now_ns: u64) -> u64 {
+    let n = 0u64
+    let pr = tsubasa_poll(mut c, now_ns)
+    for i in 0..pr.datagrams.len() {
+        let out = sim_on_datagram(mut sim, pr.datagrams[i].data.view_of(), now_ns)
+        for j in 0..out.len() {
+            let _ = tsubasa_on_datagram_at(mut c, out[j].view_of(), now_ns)
+            n += 1u64
+        }
+        n += 1u64
+    }
+    let sout = sim_poll(mut sim, now_ns)
+    for j in 0..sout.len() {
+        let _ = tsubasa_on_datagram_at(mut c, sout[j].view_of(), now_ns)
+        n += 1u64
+    }
+    n
+}
+
+pub fn tsubasa_test_read_all(mut c: TsubasaClient, id: u64, max_len: u64, now_ns: u64) -> (Vec<u8>, bool, bool) {
+    let res = tsubasa_stream_read(mut c, id, max_len, now_ns) ?? TsubasaReadResult {
+        data: [], eof: false, reset: false, reset_code: 0u8, would_block: false,
+    }
+    (res.data, res.eof, res.reset)
+}
+
+pub fn tsubasa_test_key(seed: u8) -> [u8; 32] {
+    let k: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        k[i] = (seed.to_u64() * 17u64 + i * 7u64 + 3u64).to_u8()
+    }
+    k
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "tsubasa crypto vectors aes256 block obfs ctr and obfs wrappers" {
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        key[i] = i.to_u8()
+    }
+    let block: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 {
+        block[i] = (i * 17u64).to_u8()
+    }
+    let ct = tsubasa_aes256_encrypt_block(key, block)
+    assert std.enc.hex_str(ct) == "8ea2b7ca516745bfeafc49904b496089"
+    let psk = tsubasa_test_psk()
+    let okey = tsubasa_obfs_key(psk)
+    assert std.enc.hex_str(okey) == "2cf090f39087d6cab9861e96112f534c53fee5c7c461b3c37a40662bdad27316"
+    let nonce: [u8; 12] = [0x00u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8, 0x99u8, 0xaau8, 0xbbu8]
+    let data = std.bytes.of_str("hello-tsubasa-obfs-ctr-0123456789")
+    let out = tsubasa_aes256_ctr_xor(okey, nonce, data.view_of())
+    assert std.enc.hex_str(out.view_of()) == "38b1d54fb5283d4d83a53eb01cd6223eabc02bdf99df57404bde11add1c59b5267"
+
+    // obfs roundtrip: none prefix and tls prefix
+    let plain = std.bytes.of_str("handshake-init-payload-test-bytes")
+    let r17: [u8; 17] = [0u8; 17]
+    for i in 0..17u64 {
+        r17[i] = (i * 13u64 + 5u64).to_u8()
+    }
+    let wrapped_none = tsubasa_obfs_wrap(psk, false, r17, plain.view_of())
+    assert wrapped_none.len() == plain.len() + 17u64
+    assert std.enc.hex_str(wrapped_none.view_of()[0..5]) == std.enc.hex_str(r17[0..5])
+    let unwrapped = tsubasa_obfs_unwrap(psk, false, wrapped_none.view_of())
+    assert unwrapped is .Some(_)
+    let unw_re = unwrapped ?? []
+    assert unw_re == plain.view_of()
+    let wrapped_tls = tsubasa_obfs_wrap(psk, true, r17, plain.view_of())
+    assert wrapped_tls[0] == 0x17u8 && wrapped_tls[1] == 0x03u8 && wrapped_tls[2] == 0x03u8
+    assert std.bytes.load_u16_be(wrapped_tls.view_of(), 3u64).to_u64() == 12u64 + plain.len()
+    assert tsubasa_obfs_unwrap(psk, true, wrapped_tls.view_of()) is .Some(_)
+    // wrong tls prefix rejected
+    let bad = tsubasa_test_copy(wrapped_tls.view_of(), 0u64, wrapped_tls.len())
+    bad[0] = 0x16u8
+    assert tsubasa_obfs_unwrap(psk, true, bad.view_of()) is .None
+    // short input rejected
+    assert tsubasa_obfs_unwrap(psk, false, wrapped_none.view_of()[0..10]) is .None
+}
+
+test "tsubasa handshake success derives keys and rejects tampered response" {
+    let now = 1_700_000_000_000_000_000u64
+    let psk = tsubasa_test_psk()
+    let cfg = TsubasaConfig.default(psk)
+    let seed = tsubasa_test_key(1u8)
+    let c = tsubasa_client_new(cfg, seed)?
+    let sim = SimServer.new(psk, 0x1234u64)
+    assert tsubasa_client_phase(c) == .Idle
+    assert tsubasa_client_start(mut c, now)
+    assert tsubasa_client_phase(c) == .Handshaking
+    let pr = tsubasa_poll(mut c, now)
+    assert pr.datagrams.len() == 1u64
+    assert pr.datagrams[0].path == 0u8
+    let init = pr.datagrams[0].data
+    assert init.len() >= 128u64 && init.len() <= 280u64
+    let info_opt = sim_parse_init(psk, init.view_of())
+    let .Some(info) = info_opt else { assert false; return }
+    assert info.version_low == 2u8 && info.version_high == 2u8
+    assert info.caps == (TSUBASA_CAP_STREAMS | TSUBASA_CAP_UDP)
+    assert info.timestamp == now / 1_000_000_000u64
+    assert info.eph_c[0] != 0u8 || info.eph_c[1] != 0u8 || info.eph_c[2] != 0u8
+
+    let resp_opt = sim_handle_init(mut sim, init.view_of(), now)
+    let .Some(resp) = resp_opt else { assert false; return }
+    assert sim.handshaked
+    // tampered response ignored, still handshaking
+    let tampered = tsubasa_test_copy(resp.view_of(), 0u64, resp.len())
+    let last = tampered.len() - 1u64
+    tampered[last] = tampered[last] ^ 0xffu8
+    let ok_bad = tsubasa_on_datagram_at(mut c, tampered.view_of(), now)
+    assert !ok_bad
+    assert tsubasa_client_phase(c) == .Handshaking
+    assert c.stats.rx_tampered >= 1u64
+    // valid response completes handshake
+    let ok = tsubasa_on_datagram_at(mut c, resp.view_of(), now)
+    assert ok
+    assert tsubasa_client_phase(c) == .Established
+    assert tsubasa_client_session_id(c) == 0x12345678u32
+    assert tsubasa_client_caps(c) == (TSUBASA_CAP_STREAMS | TSUBASA_CAP_UDP)
+    assert tsubasa_client_token(c) != 0u32
+    assert c.key_c2s == sim.key_c2s
+    assert c.key_s2c == sim.key_s2c
+    assert c.outstanding.len() == 0u64
+    assert c.pending_handshake.len() == 0u64
+    // client emits WINDOWS immediately on poll
+    let pr2 = tsubasa_poll(mut c, now)
+    assert pr2.datagrams.len() >= 1u64
+    let mut_exchanged = 0u64
+    for i in 0..pr2.datagrams.len() {
+        let out = sim_on_datagram(mut sim, pr2.datagrams[i].data.view_of(), now)
+        assert out.len() == 0u64
+        mut_exchanged += 1u64
+    }
+    assert mut_exchanged >= 1u64
+    assert sim.token == tsubasa_client_token(c)
+    assert c.stats.stream_packets_rx == 0u64
+}
+
+test "tsubasa handshake retries with fresh ephemeral keys and times out at 5s" {
+    let t0 = 1_700_000_000_000_000_000u64
+    let psk = tsubasa_test_psk()
+    let cfg = TsubasaConfig.default(psk)
+    let c = tsubasa_client_new(cfg, tsubasa_test_key(2u8))?
+    assert tsubasa_client_start(mut c, t0)
+    let pr = tsubasa_poll(mut c, t0)
+    assert pr.datagrams.len() == 1u64
+    let first = tsubasa_test_copy(pr.datagrams[0].data.view_of(), 0u64, pr.datagrams[0].data.len())
+    let i1 = sim_parse_init(psk, first.view_of())
+    let .Some(info1) = i1 else { assert false; return }
+    // next deadline should be t0 + 250ms
+    assert pr.next_deadline_ns is .Some(_)
+    let dl1 = pr.next_deadline_ns ?? 0u64
+    assert dl1 == t0 + 250_000_000u64
+    // no poll before deadline emits nothing
+    let pr_early = tsubasa_poll(mut c, t0 + 100_000_000u64)
+    assert pr_early.datagrams.len() == 0u64
+    // retry at 250ms: fresh ephemeral key / nonce
+    let pr2 = tsubasa_poll(mut c, dl1)
+    assert pr2.datagrams.len() == 1u64
+    let second = pr2.datagrams[0].data
+    let i2 = sim_parse_init(psk, second.view_of())
+    let .Some(info2) = i2 else { assert false; return }
+    assert info2.eph_c != info1.eph_c
+    assert info2.nonce != info1.nonce
+    assert second.len() >= 128u64 && second.len() <= 280u64
+    assert c.stats.handshake_attempts == 2u64
+    assert c.stats.handshake_retries == 1u64
+    assert c.outstanding.len() == 2u64
+    // backoff doubles: next at 250+500 = 750ms
+    let dl2 = pr2.next_deadline_ns ?? 0u64
+    assert dl2 == dl1 + 500_000_000u64
+    let pr3 = tsubasa_poll(mut c, dl2)
+    assert pr3.datagrams.len() == 1u64
+    let dl3 = pr3.next_deadline_ns ?? 0u64
+    assert dl3 == dl2 + 1_000_000_000u64
+    let pr4 = tsubasa_poll(mut c, dl3)
+    assert pr4.datagrams.len() == 1u64
+    let dl4 = pr4.next_deadline_ns ?? 0u64
+    assert dl4 == dl3 + 2_000_000_000u64
+    assert dl4 == t0 + 3_750_000_000u64
+    let pr5 = tsubasa_poll(mut c, dl4)
+    assert pr5.datagrams.len() == 1u64
+    assert c.stats.handshake_attempts == 5u64
+    assert c.outstanding.len() == 5u64
+    // next retry would exceed 5s deadline -> poll at 5s fails HandshakeTimeout
+    let pr6 = tsubasa_poll(mut c, t0 + 5_000_000_000u64)
+    assert pr6.datagrams.len() == 0u64
+    assert tsubasa_client_phase(c) == .Closed
+    assert tsubasa_client_error(c) is .Some(.HandshakeTimeout)
+    assert c.outstanding.len() == 0u64
+    assert pr6.next_deadline_ns is .None
+}
+
+test "tsubasa handshake rejection cases session0 version caps and udp" {
+    let now = 1_700_000_000_000_000_000u64
+    let psk = tsubasa_test_psk()
+    // mode 1: session 0 + versions [1,1] -> VersionMismatch
+    let cfg = TsubasaConfig.default(psk)
+    let c1 = tsubasa_client_new(cfg, tsubasa_test_key(3u8))?
+    let sim1 = SimServer.new(psk, 11u64)
+    sim1.reject_mode = 1u8
+    assert tsubasa_client_start(mut c1, now)
+    let pr = tsubasa_poll(mut c1, now)
+    let resp = sim_handle_init(mut sim1, pr.datagrams[0].data.view_of(), now) ?? []
+    let _ = tsubasa_on_datagram_at(mut c1, resp.view_of(), now)
+    assert tsubasa_client_phase(c1) == .Closed
+    assert tsubasa_client_error(c1) is .Some(.VersionMismatch)
+
+    // mode 2: session 0 + versions [2,2] -> HandshakeRejected
+    let c2 = tsubasa_client_new(cfg, tsubasa_test_key(4u8))?
+    let sim2 = SimServer.new(psk, 12u64)
+    sim2.reject_mode = 2u8
+    assert tsubasa_client_start(mut c2, now)
+    let pr2 = tsubasa_poll(mut c2, now)
+    let resp2 = sim_handle_init(mut sim2, pr2.datagrams[0].data.view_of(), now) ?? []
+    let _ = tsubasa_on_datagram_at(mut c2, resp2.view_of(), now)
+    assert tsubasa_client_phase(c2) == .Closed
+    assert tsubasa_client_error(c2) is .Some(.HandshakeRejected)
+
+    // mode 3: selected version 1 -> VersionMismatch
+    let c3 = tsubasa_client_new(cfg, tsubasa_test_key(5u8))?
+    let sim3 = SimServer.new(psk, 13u64)
+    sim3.reject_mode = 3u8
+    assert tsubasa_client_start(mut c3, now)
+    let pr3 = tsubasa_poll(mut c3, now)
+    let resp3 = sim_handle_init(mut sim3, pr3.datagrams[0].data.view_of(), now) ?? []
+    let _ = tsubasa_on_datagram_at(mut c3, resp3.view_of(), now)
+    assert tsubasa_client_phase(c3) == .Closed
+    assert tsubasa_client_error(c3) is .Some(.VersionMismatch)
+
+    // mode 4: missing caps -> NoStreams
+    let c4 = tsubasa_client_new(cfg, tsubasa_test_key(6u8))?
+    let sim4 = SimServer.new(psk, 14u64)
+    sim4.reject_mode = 4u8
+    assert tsubasa_client_start(mut c4, now)
+    let pr4 = tsubasa_poll(mut c4, now)
+    let resp4 = sim_handle_init(mut sim4, pr4.datagrams[0].data.view_of(), now) ?? []
+    let _ = tsubasa_on_datagram_at(mut c4, resp4.view_of(), now)
+    assert tsubasa_client_phase(c4) == .Closed
+    assert tsubasa_client_error(c4) is .Some(.NoStreams)
+
+    // mode 5: caps without streams -> NoStreams
+    let c5 = tsubasa_client_new(cfg, tsubasa_test_key(7u8))?
+    let sim5 = SimServer.new(psk, 15u64)
+    sim5.reject_mode = 5u8
+    assert tsubasa_client_start(mut c5, now)
+    let pr5 = tsubasa_poll(mut c5, now)
+    let resp5 = sim_handle_init(mut sim5, pr5.datagrams[0].data.view_of(), now) ?? []
+    let _ = tsubasa_on_datagram_at(mut c5, resp5.view_of(), now)
+    assert tsubasa_client_phase(c5) == .Closed
+    assert tsubasa_client_error(c5) is .Some(.NoStreams)
+
+    // udp=true client, server only streams -> UdpUnsupported
+    let c6 = tsubasa_client_new(cfg, tsubasa_test_key(8u8))?
+    let sim6 = SimServer.new(psk, 16u64)
+    sim6.server_caps = TSUBASA_CAP_STREAMS
+    assert tsubasa_client_start(mut c6, now)
+    let pr6 = tsubasa_poll(mut c6, now)
+    let resp6 = sim_handle_init(mut sim6, pr6.datagrams[0].data.view_of(), now) ?? []
+    let _ = tsubasa_on_datagram_at(mut c6, resp6.view_of(), now)
+    assert tsubasa_client_phase(c6) == .Closed
+    assert tsubasa_client_error(c6) is .Some(.UdpUnsupported)
+
+    // udp=false client to streams-only server succeeds; UDP open rejected
+    let mut_cfg_noudp = TsubasaConfig.default(psk)
+    mut_cfg_noudp.udp = false
+    let c7 = tsubasa_client_new(mut_cfg_noudp, tsubasa_test_key(9u8))?
+    let sim7 = SimServer.new(psk, 17u64)
+    sim7.server_caps = TSUBASA_CAP_STREAMS
+    assert tsubasa_client_start(mut c7, now)
+    let pr7 = tsubasa_poll(mut c7, now)
+    let init7 = pr7.datagrams[0].data
+    let info7_opt = sim_parse_init(psk, init7.view_of())
+    let .Some(info7) = info7_opt else { assert false; return }
+    assert info7.caps == TSUBASA_CAP_STREAMS
+    let resp7 = sim_handle_init(mut sim7, init7.view_of(), now) ?? []
+    let ok7 = tsubasa_on_datagram_at(mut c7, resp7.view_of(), now)
+    assert ok7 && tsubasa_client_phase(c7) == .Established
+    assert tsubasa_client_caps(c7) == TSUBASA_CAP_STREAMS
+    let udp_res = try {
+        let _ = tsubasa_open_udp(mut c7, "1.1.1.1", 53u16, now)?
+        true
+    } catch {
+        TsubasaError.UdpUnsupported {} => false,
+        e => fail e,
+    }
+    assert !udp_res
+}
+
+test "tsubasa outer data plane tamper replay and unknown frames" {
+    let now = 1_700_000_000_000_000_000u64
+    let psk = tsubasa_test_psk()
+    let cfg = TsubasaConfig.default(psk)
+    let c = tsubasa_client_new(cfg, tsubasa_test_key(10u8))?
+    let sim = SimServer.new(psk, 21u64)
+    assert tsubasa_client_start(mut c, now)
+    assert tsubasa_test_establish(mut c, mut sim, now)
+    // Send a valid outer KEEPALIVE from server (path 0, first data counter 0)
+    let dg = sim_send_outer_frame(mut sim, 0x03u8, [], [], false, 0u8)
+    assert dg.len() > 0u64
+    // tamper -> rejected, tampered counter increases
+    let bad = tsubasa_test_copy(dg.view_of(), 0u64, dg.len())
+    let last = bad.len() - 1u64
+    bad[last] = bad[last] ^ 0x01u8
+    let ok_bad = tsubasa_on_datagram_at(mut c, bad.view_of(), now)
+    assert !ok_bad
+    assert c.stats.rx_tampered >= 1u64
+    assert c.stats.rx_accepted == 0u64
+    // valid accepted, replay rejected
+    let ok1 = tsubasa_on_datagram_at(mut c, dg.view_of(), now)
+    assert ok1
+    assert c.stats.rx_accepted == 1u64
+    let ok2 = tsubasa_on_datagram_at(mut c, dg.view_of(), now)
+    assert !ok2
+    assert c.stats.rx_replay >= 1u64
+    assert c.stats.rx_accepted == 1u64
+    // wrong session id ignored
+    let wrong_plain = tsubasa_outer_build_plain(0x03u8, [], [], false, 0u64) ?? []
+    let wrong_sealed = tsubasa_outer_seal(sim.key_s2c, 0xdeadbeefu32, 0u8, 99u64, wrong_plain.view_of()) ?? []
+    let ok_wrong = tsubasa_on_datagram_at(mut c, wrong_sealed.view_of(), now)
+    assert !ok_wrong
+    // tampered replay: auth must run before replay window (counts as tampered not replay)
+    let tamper_again = tsubasa_test_copy(dg.view_of(), 0u64, dg.len())
+    tamper_again[last] = tamper_again[last] ^ 0x02u8
+    let t_before = c.stats.rx_tampered
+    let r_before = c.stats.rx_replay
+    let _ = tsubasa_on_datagram_at(mut c, tamper_again.view_of(), now)
+    assert c.stats.rx_tampered == t_before + 1u64
+    assert c.stats.rx_replay == r_before
+    // unknown outer frame type accepted and ignored
+    let unknown = sim_send_outer_frame(mut sim, 0x1au8, [1u8, 2u8, 3u8], [], false, 0u8)
+    let ok_unknown = tsubasa_on_datagram_at(mut c, unknown.view_of(), now)
+    assert ok_unknown
+    // path 1 with counter 0 accepted independently via path-bound API; path-0 wrapper rejects it
+    let p1_plain = tsubasa_outer_build_plain(0x03u8, [], [], false, 0u64) ?? []
+    let p1_sealed = tsubasa_outer_seal(sim.key_s2c, sim.session_id, 1u8, 0u64, p1_plain.view_of()) ?? []
+    assert !tsubasa_on_datagram_at(mut c, p1_sealed.view_of(), now)
+    let ok_p1 = tsubasa_on_datagram_on_path_at(mut c, p1_sealed.view_of(), 1u8, now)
+    assert ok_p1
+    let ok_p1_dup = tsubasa_on_datagram_on_path_at(mut c, p1_sealed.view_of(), 1u8, now)
+    assert !ok_p1_dup
+    // obsolete counter far behind window rejected even if authentic: counter number 0 is at highest 0 -> duplicate;
+    // craft number 9000 ahead then old number 1 rejected as replay window (>8192 behind)
+    let far_plain = tsubasa_outer_build_plain(0x03u8, [], [], false, 0u64) ?? []
+    let far = tsubasa_outer_seal(sim.key_s2c, sim.session_id, 0u8, 9000u64, far_plain.view_of()) ?? []
+    let ok_far = tsubasa_on_datagram_at(mut c, far.view_of(), now)
+    assert ok_far
+    let old = tsubasa_outer_seal(sim.key_s2c, sim.session_id, 0u8, 1u64, far_plain.view_of()) ?? []
+    let ok_old = tsubasa_on_datagram_at(mut c, old.view_of(), now)
+    assert !ok_old
+    assert c.stats.rx_replay >= 3u64
+}
+
+pub fn tsubasa_test_client_open(sim: SimServer, dg: [u8]) -> Option<TsubasaOuterOpened> {
+    tsubasa_outer_open(sim.key_c2s, dg)
+}
+
+pub fn tsubasa_test_parse_client_outer(sim: SimServer, dg: [u8]) -> Option<TsubasaOuterParsed> {
+    let opened_opt = tsubasa_outer_open(sim.key_c2s, dg)
+    if opened_opt is .None {
+        return .None
+    }
+    let opened = opened_opt ?? TsubasaOuterOpened { session_id: 0u32, counter: 0u64, path: 0u8, number: 0u64, plaintext: [] }
+    tsubasa_outer_parse_plain(opened.plaintext)
+}
+
+pub fn tsubasa_test_client_inner(sim: SimServer, dg: [u8]) -> Option<TsubasaInnerPacket> {
+    let parsed_opt = tsubasa_test_parse_client_outer(sim, dg)
+    if parsed_opt is .None {
+        return .None
+    }
+    let parsed = parsed_opt ?? TsubasaOuterParsed { frame_type: 0u8, want_report: false, content: [], fields: [] }
+    if parsed.frame_type != 0x0fu8 {
+        return .None
+    }
+    let content = parsed.content
+    if content.len() < 6u64 {
+        return .None
+    }
+    let plen = std.bytes.load_u16_be(content.view_of(), 0u64).to_u64()
+    if 6u64 + plen > content.len() {
+        return .None
+    }
+    tsubasa_parse_inner_packet(content[6u64..6u64 + plen])
+}
+
+pub fn tsubasa_test_find_field(fields: [u8], tag: u8) -> Option<Vec<u8>> {
+    let pos = 0u64
+    while pos + 2u64 <= fields.len {
+        let t = fields[pos]
+        if t == 0u8 {
+            break
+        }
+        let l = fields[pos + 1u64].to_u64()
+        if pos + 2u64 + l > fields.len {
+            return .None
+        }
+        if t == tag {
+            return .Some(tsubasa_test_copy(fields, pos + 2u64, pos + 2u64 + l))
+        }
+        pos = pos + 2u64 + l
+    }
+    .None
+}
+
+pub fn tsubasa_test_seen_version(fields: [u8], want_tag: u8) -> Option<u16> {
+    let v_opt = tsubasa_test_find_field(fields, 0x02u8)
+    if v_opt is .None {
+        return .None
+    }
+    let v = v_opt ?? []
+    let vv = v.view_of()
+    let n = v.len() / 3u64
+    for i in 0..n {
+        if vv[i * 3u64] == want_tag {
+            return .Some(std.bytes.load_u16_be(vv, i * 3u64 + 1u64))
+        }
+    }
+    .None
+}
+
+test "tsubasa outer fields seen replies sizes reports probes and bounds" {
+    let now = 1_700_000_000_000_000_000u64
+    let psk = tsubasa_test_psk()
+    let cfg = TsubasaConfig.default(psk)
+    let c = tsubasa_client_new(cfg, tsubasa_test_key(11u8))?
+    let sim = SimServer.new(psk, 31u64)
+    assert tsubasa_client_start(mut c, now)
+    assert tsubasa_test_establish(mut c, mut sim, now)
+    // server sends fields: sizes, reports wanted, declaration tag 0x13 ports, unknown tag
+    let fields = std.bytes.Bytes.with_capacity(64u64)
+    tsubasa_field_push_sizes(mut fields, 3u16, 700u16, 900u16, 1000u16)
+    tsubasa_field_push_reports_wanted(mut fields, 4u16, 10_000u32)
+    let ports_val = std.bytes.Bytes.with_capacity(8u64)
+    ports_val.push_u16_be(7u16)
+    ports_val.push_byte(0xaau8)
+    tsubasa_field_push(mut fields, 0x13u8, ports_val.view_of())
+    tsubasa_field_push(mut fields, 0x7fu8, [9u8, 8u8, 7u8])
+    let fdg = sim_send_outer_frame(mut sim, 0x03u8, [], fields.view_of(), true, 0u8)
+    let ok = tsubasa_on_datagram_at(mut c, fdg.view_of(), now)
+    assert ok
+    assert c.peer_sizes_version == 3u16
+    assert c.peer_sizes_low == 700u64 && c.peer_sizes_high == 900u64 && c.peer_sizes_largest == 1000u64
+    assert c.report_interval_us == 10_000u32
+    // want_report bit6 -> immediate outer report field with report + seen
+    let pr = tsubasa_poll(mut c, now)
+    assert pr.datagrams.len() >= 1u64
+    let mut_saw_report = false
+    let mut_saw_seen = false
+    for i in 0..pr.datagrams.len() {
+        let po = tsubasa_test_parse_client_outer(sim, pr.datagrams[i].data.view_of())
+        let .Some(parsed) = po else { continue }
+        let fields_got = parsed.fields.view_of()
+        let rep_opt = tsubasa_test_find_field(fields_got, 0x01u8)
+        if rep_opt is .Some(repv) {
+            mut_saw_report = true
+            let rp = tsubasa_parse_report_field(repv.view_of())
+            let .Some(rep) = rp else { assert false; return }
+            assert rep.path == 0u8
+            assert rep.counter == 0u64
+            assert rep.packets == 1u64
+            assert rep.bytes > 0u64
+            assert rep.received_at_us == now / 1000u64
+        }
+        if tsubasa_test_find_field(fields_got, 0x02u8) is .Some(_) {
+            mut_saw_seen = true
+            assert tsubasa_test_seen_version(fields_got, 0x11u8) is .Some(3u16)
+            assert tsubasa_test_seen_version(fields_got, 0x17u8) is .Some(4u16)
+            assert tsubasa_test_seen_version(fields_got, 0x13u8) is .Some(7u16)
+        }
+    }
+    assert mut_saw_report
+    assert mut_saw_seen
+    assert c.stats.outer_reports_tx >= 1u64
+    assert c.pending_report_field == false && c.pending_seen.len() == 0u64
+    // no new traffic -> no more field-only packets immediately
+    let pr_idle = tsubasa_poll(mut c, now)
+    for i in 0..pr_idle.datagrams.len() {
+        let po = tsubasa_test_parse_client_outer(sim, pr_idle.datagrams[i].data.view_of())
+        if po is .Some(parsed) {
+            assert parsed.fields.len() == 0u64
+        }
+    }
+
+    // peer sizes honored: open stream, write data, all emitted payloads <= 1000 and outside 700..900
+    let id = tsubasa_open_tcp(mut c, "example.com:80", now)?
+    let payload = std.bytes.Bytes.with_capacity(850u64)
+    for i in 0..850u64 {
+        payload.push_byte((i % 251u64).to_u8())
+    }
+    let _ = tsubasa_stream_write(mut c, id, payload.view_of(), now)?
+    let pr2 = tsubasa_poll(mut c, now)
+    assert pr2.datagrams.len() >= 1u64
+    let mut_data_bytes = 0u64
+    let mut_checked = 0u64
+    for i in 0..pr2.datagrams.len() {
+        let l = pr2.datagrams[i].data.len()
+        mut_checked += 1u64
+        assert l <= 1000u64
+        assert !(l >= 700u64 && l <= 900u64)
+        let ino = tsubasa_test_client_inner(sim, pr2.datagrams[i].data.view_of())
+        if ino is .Some(pkt) {
+            for j in 0..pkt.frames.len() {
+                if pkt.frames[j].kind == 0x01u8 {
+                    mut_data_bytes += pkt.frames[j].data.len()
+                }
+            }
+        }
+    }
+    assert mut_checked >= 1u64
+    assert mut_data_bytes == 850u64
+
+    // tighter peer largest only (avoid range cleared), new sizes version
+    let fields2 = std.bytes.Bytes.with_capacity(32u64)
+    tsubasa_field_push_sizes(mut fields2, 4u16, 0u16, 0u16, 700u16)
+    let fdg2 = sim_send_outer_frame(mut sim, 0x03u8, [], fields2.view_of(), false, 0u8)
+    assert tsubasa_on_datagram_at(mut c, fdg2.view_of(), now)
+    let id2 = tsubasa_open_tcp(mut c, "example.org:443", now)?
+    let _ = tsubasa_stream_write(mut c, id2, payload.view_of(), now)?
+    let pr3 = tsubasa_poll(mut c, now + 1_000_000u64)
+    let mut_limited = 0u64
+    for i in 0..pr3.datagrams.len() {
+        let l = pr3.datagrams[i].data.len()
+        assert l <= 700u64
+        mut_limited += 1u64
+    }
+    assert mut_limited >= 1u64
+    // seen echo now has version 4 for sizes 0x11
+    let pr3b = tsubasa_poll(mut c, now + 1_000_000u64)
+    let mut_saw_v4 = false
+    for i in 0..pr3b.datagrams.len() {
+        let po = tsubasa_test_parse_client_outer(sim, pr3b.datagrams[i].data.view_of())
+        if po is .Some(parsed) {
+            if tsubasa_test_seen_version(parsed.fields.view_of(), 0x11u8) is .Some(4u16) {
+                mut_saw_v4 = true
+            }
+        }
+    }
+    // seen may already have been attached to pr3 datagrams
+    for i in 0..pr3.datagrams.len() {
+        let po = tsubasa_test_parse_client_outer(sim, pr3.datagrams[i].data.view_of())
+        if po is .Some(parsed) {
+            if tsubasa_test_seen_version(parsed.fields.view_of(), 0x11u8) is .Some(4u16) {
+                mut_saw_v4 = true
+            }
+        }
+    }
+    assert mut_saw_v4
+
+    // PROBEREQ -> PROBE replies
+    let preq = std.bytes.Bytes.with_capacity(16u64)
+    preq.push_u32_be(0x11223344u32)
+    preq.push_byte(1u8)
+    preq.push_u16_be(300u16)
+    preq.push_byte(2u8)
+    let preq_dg = sim_send_outer_frame(mut sim, 0x04u8, preq.view_of(), [], false, 0u8)
+    assert tsubasa_on_datagram_at(mut c, preq_dg.view_of(), now)
+    let pr4 = tsubasa_poll(mut c, now + 2_000_000u64)
+    let mut_probes = 0u64
+    for i in 0..pr4.datagrams.len() {
+        assert pr4.datagrams[i].data.len() <= 700u64
+        let po = tsubasa_test_parse_client_outer(sim, pr4.datagrams[i].data.view_of())
+        if po is .Some(parsed) {
+            if parsed.frame_type == 0x05u8 && parsed.content.len() >= 6u64 {
+                let content = parsed.content.view_of()
+                assert std.bytes.load_u32_be(content, 0u64) == 0x11223344u32
+                mut_probes += 1u64
+            }
+        }
+    }
+    assert mut_probes >= 1u64
+    assert c.stats.probes_tx >= mut_probes
+    // PROBEREQ budget: count=20 must be capped to TSUBASA_MAX_PROBE_REPLIES (8)
+    let preq2 = std.bytes.Bytes.with_capacity(16u64)
+    preq2.push_u32_be(0x55667788u32)
+    preq2.push_byte(1u8)
+    preq2.push_u16_be(320u16)
+    preq2.push_byte(20u8)
+    let preq2_dg = sim_send_outer_frame(mut sim, 0x04u8, preq2.view_of(), [], false, 0u8)
+    assert tsubasa_on_datagram_at(mut c, preq2_dg.view_of(), now + 3_000_000u64)
+    let pr4b = tsubasa_poll(mut c, now + 3_000_000u64)
+    let mut_probes2 = 0u64
+    for i in 0..pr4b.datagrams.len() {
+        let po = tsubasa_test_parse_client_outer(sim, pr4b.datagrams[i].data.view_of())
+        if po is .Some(parsed) {
+            if parsed.frame_type == 0x05u8 && parsed.content.len() >= 6u64 {
+                mut_probes2 += 1u64
+            }
+        }
+    }
+    assert mut_probes2 == TSUBASA_MAX_PROBE_REPLIES
+    // PROBE incoming parsed/ignored
+    let probe_in = std.bytes.Bytes.with_capacity(8u64)
+    probe_in.push_u32_be(0x55667788u32)
+    probe_in.push_u16_be(400u16)
+    let pin_dg = sim_send_outer_frame(mut sim, 0x05u8, probe_in.view_of(), [], false, 0u8)
+    assert tsubasa_on_datagram_at(mut c, pin_dg.view_of(), now)
+    assert c.stats.probes_rx == 1u64
+    assert c.last_probe_round == 0x55667788u32
+    assert c.last_probe_size == 400u16
+
+    // malformed field length rejected
+    let bad_plain: Vec<u8> = [0x83u8, 0x00u8, 0x01u8, 0xffu8, 0xffu8]
+    let bad_sealed = tsubasa_outer_seal(sim.key_s2c, sim.session_id, 0u8, sim.next_tx_counter, bad_plain.view_of()) ?? []
+    sim.next_tx_counter += 1u64
+    let mal_before = c.stats.rx_malformed
+    let ok_bad = tsubasa_on_datagram_at(mut c, bad_sealed.view_of(), now)
+    assert !ok_bad
+    assert c.stats.rx_malformed == mal_before + 1u64
+}
+
+test "tsubasa tcp stream open echo multi-stream fin eof" {
+    let now0 = 1_700_000_000_000_000_000u64
+    let psk = tsubasa_test_psk()
+    let cfg = TsubasaConfig.default(psk)
+    let c = tsubasa_client_new(cfg, tsubasa_test_key(12u8))?
+    let sim = SimServer.new(psk, 32u64)
+    assert tsubasa_client_start(mut c, now0)
+    assert tsubasa_test_establish(mut c, mut sim, now0)
+    let id1 = tsubasa_open_tcp(mut c, "example.com:80", now0)?
+    let id2 = tsubasa_open_tcp(mut c, "example.org:443", now0)?
+    let id3 = tsubasa_open_tcp(mut c, "1.2.3.4:8080", now0)?
+    assert id1 == 1u64 && id2 == 3u64 && id3 == 5u64
+    assert tsubasa_client_stream_count(c) == 3u64
+    assert tsubasa_client_stream_target(c, id1) is .Some("example.com:80")
+
+    let p1 = std.bytes.of_str("hello stream one")
+    let p2 = std.bytes.Bytes.with_capacity(3000u64)
+    for i in 0..3000u64 {
+        p2.push_byte(((i * 31u64 + 7u64) % 256u64).to_u8())
+    }
+    let p3 = std.bytes.of_str("third-stream-payload-xyz")
+
+    let _ = tsubasa_stream_write(mut c, id1, p1.view_of(), now0)?
+    let _ = tsubasa_stream_write(mut c, id2, p2.view_of(), now0)?
+    let _ = tsubasa_stream_write(mut c, id3, p3.view_of(), now0)?
+    tsubasa_stream_fin(mut c, id1, now0)?
+    tsubasa_stream_fin(mut c, id2, now0)?
+    tsubasa_stream_fin(mut c, id3, now0)?
+
+    let got1: Vec<u8> = []
+    let got2: Vec<u8> = []
+    let got3: Vec<u8> = []
+    let eof1 = false
+    let eof2 = false
+    let eof3 = false
+    let step = 0u64
+    while step < 40u64 && !(eof1 && eof2 && eof3) {
+        let now = now0 + step * 1_000_000u64
+        let _ = tsubasa_test_pump(mut c, mut sim, now)
+        let r1 = tsubasa_stream_read(mut c, id1, 4096u64, now)?
+        for k in 0..r1.data.len() { got1.push(r1.data[k]) }
+        if r1.eof { eof1 = true }
+        let r2 = tsubasa_stream_read(mut c, id2, 4096u64, now)?
+        for k in 0..r2.data.len() { got2.push(r2.data[k]) }
+        if r2.eof { eof2 = true }
+        let r3 = tsubasa_stream_read(mut c, id3, 4096u64, now)?
+        for k in 0..r3.data.len() { got3.push(r3.data[k]) }
+        if r3.eof { eof3 = true }
+        step += 1u64
+    }
+    assert eof1 && eof2 && eof3
+    assert got1.len() == p1.len()
+    for i in 0..p1.len() {
+        assert got1[i] == p1.view_of()[i]
+    }
+    assert got2.len() == p2.len()
+    for i in 0..p2.len() {
+        assert got2[i] == p2.view_of()[i]
+    }
+    assert got3.len() == p3.len()
+    for i in 0..p3.len() {
+        assert got3[i] == p3.view_of()[i]
+    }
+    // simulator captured OPEN targets
+    assert sim.srv_streams.len() == 3u64
+    assert sim.last_target == "1.2.3.4:8080"
+    let mut_found_org = false
+    for i in 0..sim.srv_streams.len() {
+        if sim.srv_streams[i].target == "example.org:443" {
+            mut_found_org = true
+        }
+    }
+    assert mut_found_org
+    // pump extra time so TALLY acks drain unacked queues on both sides
+    let step2 = 0u64
+    while step2 < 10u64 && (c.unacked.len() > 0u64 || sim.srv_unacked.len() > 0u64) {
+        let now = now0 + 100_000_000u64 + step2 * 20_000_000u64
+        let _ = tsubasa_test_pump(mut c, mut sim, now)
+        step2 += 1u64
+    }
+    assert c.unacked.len() == 0u64
+    assert c.stats.unacked_packets == 0u64
+    assert sim.srv_unacked.len() == 0u64
+    assert c.stats.reports_tx >= 1u64 || sim.rx_stream_since_report > 0u64
+}
+
+pub fn tsubasa_test_named_packet(pn: u64, behind: u64, frames: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(24u64 + frames.len)
+    tsubasa_varint_push(mut b, pn)
+    tsubasa_varint_push(mut b, behind)
+    b.push_bytes(frames)
+    b.into_vec()
+}
+
+test "tsubasa data reassembly out of order duplicate window reset cleanup" {
+    let now0 = 1_700_000_000_000_000_000u64
+    let psk = tsubasa_test_psk()
+    let mut_cfg = TsubasaConfig.default(psk)
+    mut_cfg.stream_window = 16u64 * 1024u64
+    mut_cfg.conn_window = 256u64 * 1024u64
+    let c = tsubasa_client_new(mut_cfg, tsubasa_test_key(13u8))?
+    let sim = SimServer.new(psk, 33u64)
+    assert tsubasa_client_start(mut c, now0)
+    assert tsubasa_test_establish(mut c, mut sim, now0)
+    let id1 = tsubasa_open_tcp(mut c, "reasm.test:80", now0)?
+    let _ = tsubasa_test_pump(mut c, mut sim, now0)
+    assert tsubasa_client_stream_target(c, id1) is .Some("reasm.test:80")
+
+    // pn1: DATA offset 6 "world"
+    let f1 = std.bytes.Bytes.with_capacity(32u64)
+    tsubasa_frame_push_data(mut f1, id1, 6u64, false, std.bytes.of_str("world").view_of())
+    tsubasa_frame_push_member(mut f1, 0u64, 0u64)
+    let dg1 = sim_send_stream_payload(mut sim, tsubasa_test_named_packet(1u64, 0u64, f1.view_of()).view_of())
+    assert tsubasa_on_datagram_at(mut c, dg1.view_of(), now0)
+    let r_empty = tsubasa_stream_read(mut c, id1, 100u64, now0)?
+    assert r_empty.data.len() == 0u64 && r_empty.would_block
+    assert tsubasa_client_stream_buffered(c, id1) == 5u64
+
+    // pn2: DATA offset 0 "hello "
+    let f2 = std.bytes.Bytes.with_capacity(32u64)
+    tsubasa_frame_push_data(mut f2, id1, 0u64, false, std.bytes.of_str("hello ").view_of())
+    tsubasa_frame_push_member(mut f2, 0u64, 0u64)
+    let dg2 = sim_send_stream_payload(mut sim, tsubasa_test_named_packet(2u64, 0u64, f2.view_of()).view_of())
+    assert tsubasa_on_datagram_at(mut c, dg2.view_of(), now0)
+    let r1 = tsubasa_stream_read(mut c, id1, 100u64, now0)?
+    assert r1.data.len() == 11u64
+    assert std.enc.hex_str(r1.data.view_of()) == std.enc.hex_str(std.bytes.of_str("hello world").view_of())
+    assert !r1.eof
+
+    // pn3: duplicate data offset 0 (different packet number) trimmed
+    let f3 = std.bytes.Bytes.with_capacity(32u64)
+    tsubasa_frame_push_data(mut f3, id1, 0u64, false, std.bytes.of_str("hello ").view_of())
+    tsubasa_frame_push_member(mut f3, 0u64, 0u64)
+    let dg3 = sim_send_stream_payload(mut sim, tsubasa_test_named_packet(3u64, 0u64, f3.view_of()).view_of())
+    assert tsubasa_on_datagram_at(mut c, dg3.view_of(), now0)
+    let r2 = tsubasa_stream_read(mut c, id1, 100u64, now0)?
+    assert r2.data.len() == 0u64 && r2.would_block
+
+    // duplicate inner packet number (new outer counter) -> rx_duplicates
+    let dup_before = c.stats.rx_duplicates
+    let dg2_dup = sim_send_stream_payload(mut sim, tsubasa_test_named_packet(2u64, 0u64, f2.view_of()).view_of())
+    assert tsubasa_on_datagram_at(mut c, dg2_dup.view_of(), now0)
+    assert c.stats.rx_duplicates == dup_before + 1u64
+
+    // pn4: FIN at offset 11
+    let f4 = std.bytes.Bytes.with_capacity(16u64)
+    tsubasa_frame_push_data(mut f4, id1, 11u64, true, [])
+    tsubasa_frame_push_member(mut f4, 0u64, 0u64)
+    let dg4 = sim_send_stream_payload(mut sim, tsubasa_test_named_packet(4u64, 0u64, f4.view_of()).view_of())
+    assert tsubasa_on_datagram_at(mut c, dg4.view_of(), now0)
+    let r3 = tsubasa_stream_read(mut c, id1, 100u64, now0)?
+    assert r3.data.len() == 0u64 && r3.eof
+    assert !r3.would_block
+
+    // window overflow: offset 16380 len 10 > recv_limit 16384
+    let wv_before = c.stats.window_violations
+    let fw = std.bytes.Bytes.with_capacity(32u64)
+    tsubasa_frame_push_data(mut fw, id1, 16380u64, false, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8])
+    tsubasa_frame_push_member(mut fw, 0u64, 0u64)
+    let dgw = sim_send_stream_payload(mut sim, tsubasa_test_named_packet(5u64, 0u64, fw.view_of()).view_of())
+    assert tsubasa_on_datagram_at(mut c, dgw.view_of(), now0)
+    assert c.stats.window_violations == wv_before + 1u64
+    assert tsubasa_client_stream_buffered(c, id1) <= mut_cfg.stream_window
+    // in-window out-of-order segment accepted and bounded
+    let fw2 = std.bytes.Bytes.with_capacity(160u64)
+    tsubasa_frame_push_data(mut fw2, id1, 16000u64, false, [7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8])
+    tsubasa_frame_push_member(mut fw2, 0u64, 0u64)
+    let dgw2 = sim_send_stream_payload(mut sim, tsubasa_test_named_packet(6u64, 0u64, fw2.view_of()).view_of())
+    assert tsubasa_on_datagram_at(mut c, dgw2.view_of(), now0)
+    assert tsubasa_client_stream_buffered(c, id1) <= mut_cfg.stream_window
+
+    // RESET received on stream 3 cleans buffers and reports reset on read
+    let id3 = tsubasa_open_tcp(mut c, "reset.test:80", now0)?
+    let _ = tsubasa_stream_write(mut c, id3, std.bytes.of_str("pending-send").view_of(), now0)?
+    let fr = std.bytes.Bytes.with_capacity(32u64)
+    tsubasa_frame_push_data(mut fr, id3, 100u64, false, [1u8, 2u8, 3u8, 4u8])
+    tsubasa_frame_push_member(mut fr, 0u64, 0u64)
+    let dgr0 = sim_send_stream_payload(mut sim, tsubasa_test_named_packet(7u64, 0u64, fr.view_of()).view_of())
+    assert tsubasa_on_datagram_at(mut c, dgr0.view_of(), now0)
+    assert tsubasa_client_stream_buffered(c, id3) > 0u64
+    let freset = std.bytes.Bytes.with_capacity(16u64)
+    tsubasa_frame_push_reset(mut freset, id3, 7u8)
+    tsubasa_frame_push_member(mut freset, 0u64, 0u64)
+    let dgr = sim_send_stream_payload(mut sim, tsubasa_test_named_packet(8u64, 0u64, freset.view_of()).view_of())
+    assert tsubasa_on_datagram_at(mut c, dgr.view_of(), now0)
+    assert c.stats.stream_resets >= 1u64
+    assert tsubasa_client_stream_count(c) == 1u64
+    assert tsubasa_client_stream_buffered(c, id3) == 0u64
+    assert tsubasa_client_stream_reset_code(c, id3) is .Some(7u8)
+    let rr = tsubasa_stream_read(mut c, id3, 100u64, now0)?
+    assert rr.reset && rr.reset_code == 7u8 && rr.data.len() == 0u64
+    let reread = try { let _ = tsubasa_stream_read(mut c, id3, 100u64, now0)?; true } catch { TsubasaError.NotFound {} => false, e => fail e }
+    assert !reread
+
+    // local RESET sends RESET frame and frees stream buffers
+    let _ = tsubasa_stream_write(mut c, id1, std.bytes.of_str("local-buffered").view_of(), now0)?
+    tsubasa_stream_reset(mut c, id1, 9u8, now0)?
+    assert c.stats.stream_resets >= 2u64
+    assert tsubasa_client_stream_buffered(c, id1) == 0u64
+    let pr = tsubasa_poll(mut c, now0)
+    let mut_saw_reset = false
+    for i in 0..pr.datagrams.len() {
+        let _ = sim_on_datagram(mut sim, pr.datagrams[i].data.view_of(), now0)
+    }
+    for i in 0..sim.resets.len() {
+        if sim.resets[i].id == id1 && sim.resets[i].code == 9u8 {
+            mut_saw_reset = true
+        }
+    }
+    assert mut_saw_reset
+}
+
+test "tsubasa flow control windows credit limits and credit generation" {
+    let now0 = 1_700_000_000_000_000_000u64
+    let psk = tsubasa_test_psk()
+    let mut_cfg = TsubasaConfig.default(psk)
+    mut_cfg.conn_window = 256u64 * 1024u64
+    mut_cfg.stream_window = 16u64 * 1024u64
+    let c = tsubasa_client_new(mut_cfg, tsubasa_test_key(14u8))?
+    let sim = SimServer.new(psk, 34u64)
+    assert tsubasa_client_start(mut c, now0)
+    assert tsubasa_test_establish(mut c, mut sim, now0)
+
+    // server sends WINDOWS(initial=1000, conn=1500)
+    let fw = std.bytes.Bytes.with_capacity(32u64)
+    tsubasa_frame_push_windows(mut fw, 1000u64, 1500u64)
+    tsubasa_frame_push_member(mut fw, 0u64, 0u64)
+    let dgw = sim_send_stream_payload(mut sim, tsubasa_test_named_packet(1u64, 0u64, fw.view_of()).view_of())
+    assert tsubasa_on_datagram_at(mut c, dgw.view_of(), now0)
+    assert c.conn_send_max == 1500u64
+    let id1 = tsubasa_open_tcp(mut c, "flow.test:80", now0)?
+    assert c.streams[0].send_max == 1000u64
+    let payload = std.bytes.Bytes.with_capacity(3000u64)
+    for i in 0..3000u64 {
+        payload.push_byte(((i * 7u64 + 1u64) % 256u64).to_u8())
+    }
+    let _ = tsubasa_stream_write(mut c, id1, payload.view_of(), now0)?
+    let collected: Vec<u8> = []
+    let max_end = 0u64
+    let pr1 = tsubasa_poll(mut c, now0)
+    for i in 0..pr1.datagrams.len() {
+        let ino = tsubasa_test_client_inner(sim, pr1.datagrams[i].data.view_of())
+        if ino is .Some(pkt) {
+            for j in 0..pkt.frames.len() {
+                let f = pkt.frames[j]
+                if f.kind == 0x01u8 && f.stream_id == id1 {
+                    assert f.offset == collected.len()
+                    for k in 0..f.data.len() { collected.push(f.data[k]) }
+                    if f.offset + f.data.len() > max_end { max_end = f.offset + f.data.len() }
+                }
+            }
+        }
+    }
+    assert collected.len() == 1000u64
+    assert max_end <= 1000u64 && max_end <= 1500u64
+
+    // CREDIT conn=1500 + stream id1=2000 -> min(2000,1500)=1500 => +500 bytes
+    let fc1 = std.bytes.Bytes.with_capacity(32u64)
+    tsubasa_frame_push_credit(mut fc1, 0u64, 1500u64)
+    tsubasa_frame_push_credit(mut fc1, id1, 2000u64)
+    tsubasa_frame_push_member(mut fc1, 0u64, 0u64)
+    let dgc1 = sim_send_stream_payload(mut sim, tsubasa_test_named_packet(2u64, 0u64, fc1.view_of()).view_of())
+    assert tsubasa_on_datagram_at(mut c, dgc1.view_of(), now0)
+    let pr2 = tsubasa_poll(mut c, now0)
+    for i in 0..pr2.datagrams.len() {
+        let ino = tsubasa_test_client_inner(sim, pr2.datagrams[i].data.view_of())
+        if ino is .Some(pkt) {
+            for j in 0..pkt.frames.len() {
+                let f = pkt.frames[j]
+                if f.kind == 0x01u8 && f.stream_id == id1 {
+                    assert f.offset == collected.len()
+                    assert f.offset + f.data.len() <= 1500u64
+                    for k in 0..f.data.len() { collected.push(f.data[k]) }
+                }
+            }
+        }
+    }
+    assert collected.len() == 1500u64
+    // conn credit raised to 4000 -> stream limit 2000 => +500 bytes (1500..2000)
+    let fc2 = std.bytes.Bytes.with_capacity(24u64)
+    tsubasa_frame_push_credit(mut fc2, 0u64, 4000u64)
+    tsubasa_frame_push_member(mut fc2, 0u64, 0u64)
+    let dgc2 = sim_send_stream_payload(mut sim, tsubasa_test_named_packet(3u64, 0u64, fc2.view_of()).view_of())
+    assert tsubasa_on_datagram_at(mut c, dgc2.view_of(), now0)
+    let pr3 = tsubasa_poll(mut c, now0)
+    for i in 0..pr3.datagrams.len() {
+        let ino = tsubasa_test_client_inner(sim, pr3.datagrams[i].data.view_of())
+        if ino is .Some(pkt) {
+            for j in 0..pkt.frames.len() {
+                let f = pkt.frames[j]
+                if f.kind == 0x01u8 && f.stream_id == id1 {
+                    assert f.offset == collected.len()
+                    assert f.offset + f.data.len() <= 2000u64
+                    for k in 0..f.data.len() { collected.push(f.data[k]) }
+                }
+            }
+        }
+    }
+    assert collected.len() == 2000u64
+    // stream credit raised to 4000 -> remaining 1000 bytes
+    let fc3 = std.bytes.Bytes.with_capacity(24u64)
+    tsubasa_frame_push_credit(mut fc3, id1, 4000u64)
+    tsubasa_frame_push_member(mut fc3, 0u64, 0u64)
+    let dgc3 = sim_send_stream_payload(mut sim, tsubasa_test_named_packet(4u64, 0u64, fc3.view_of()).view_of())
+    assert tsubasa_on_datagram_at(mut c, dgc3.view_of(), now0)
+    let pr4 = tsubasa_poll(mut c, now0)
+    for i in 0..pr4.datagrams.len() {
+        let ino = tsubasa_test_client_inner(sim, pr4.datagrams[i].data.view_of())
+        if ino is .Some(pkt) {
+            for j in 0..pkt.frames.len() {
+                let f = pkt.frames[j]
+                if f.kind == 0x01u8 && f.stream_id == id1 {
+                    assert f.offset == collected.len()
+                    for k in 0..f.data.len() { collected.push(f.data[k]) }
+                }
+            }
+        }
+    }
+    assert collected.len() == 3000u64
+    for i in 0..3000u64 {
+        assert collected[i] == payload.view_of()[i]
+    }
+
+    // --- client receive credits: server sends data, client reads and emits CREDIT ---
+    // helper inline loop: send 16384 bytes from server in 1024-byte chunks
+    let srv_pn = 10u64
+    let srv_off = 0u64
+    while srv_off < 16384u64 {
+        let n = if 16384u64 - srv_off > 1024u64 { 1024u64 } else { 16384u64 - srv_off }
+        let chunk = std.bytes.Bytes.with_capacity(n)
+        for k in 0..n {
+            chunk.push_byte(((srv_off + k) % 251u64).to_u8())
+        }
+        let fr = std.bytes.Bytes.with_capacity(32u64 + n)
+        tsubasa_frame_push_data(mut fr, id1, srv_off, false, chunk.view_of())
+        tsubasa_frame_push_member(mut fr, 0u64, 0u64)
+        let dg = sim_send_stream_payload(mut sim, tsubasa_test_named_packet(srv_pn, 0u64, fr.view_of()).view_of())
+        assert tsubasa_on_datagram_at(mut c, dg.view_of(), now0)
+        srv_pn += 1u64
+        srv_off += n
+    }
+    let read_off = 0u64
+    let mut_saw_credit_stream = false
+    let mut_saw_credit_conn = false
+    // First read 4096 -> stream CREDIT limit = 4096 + 16384 = 20480
+    let rd0 = tsubasa_stream_read(mut c, id1, 4096u64, now0)?
+    assert rd0.data.len() == 4096u64
+    read_off += 4096u64
+    let prc0 = tsubasa_poll(mut c, now0)
+    for i in 0..prc0.datagrams.len() {
+        let ino = tsubasa_test_client_inner(sim, prc0.datagrams[i].data.view_of())
+        if ino is .Some(pkt) {
+            for j in 0..pkt.frames.len() {
+                let f = pkt.frames[j]
+                if f.kind == 0x03u8 && f.stream_id == id1 && f.limit == 20480u64 {
+                    mut_saw_credit_stream = true
+                }
+            }
+        }
+    }
+    assert mut_saw_credit_stream
+    assert c.streams[0].recv_limit == 20480u64
+    // Keep sending/reading 4096-byte blocks until conn credit triggers at 32768 consumed.
+    let extra = 0u64
+    let cur_off = 16384u64
+    while extra < 7u64 {
+        // send 4096 more bytes within updated recv_limit
+        let off = cur_off + extra * 4096u64
+        let rem = 4096u64
+        let pos = 0u64
+        while pos < rem {
+            let n = if rem - pos > 1024u64 { 1024u64 } else { rem - pos }
+            let chunk = std.bytes.Bytes.with_capacity(n)
+            for k in 0..n {
+                chunk.push_byte(((off + pos + k) % 251u64).to_u8())
+            }
+            let fr = std.bytes.Bytes.with_capacity(32u64 + n)
+            tsubasa_frame_push_data(mut fr, id1, off + pos, false, chunk.view_of())
+            tsubasa_frame_push_member(mut fr, 0u64, 0u64)
+            let dg = sim_send_stream_payload(mut sim, tsubasa_test_named_packet(srv_pn, 0u64, fr.view_of()).view_of())
+            assert tsubasa_on_datagram_at(mut c, dg.view_of(), now0)
+            srv_pn += 1u64
+            pos += n
+        }
+        let rd = tsubasa_stream_read(mut c, id1, 4096u64, now0)?
+        assert rd.data.len() == 4096u64
+        read_off += 4096u64
+        let prc = tsubasa_poll(mut c, now0)
+        for i in 0..prc.datagrams.len() {
+            let ino = tsubasa_test_client_inner(sim, prc.datagrams[i].data.view_of())
+            if ino is .Some(pkt) {
+                for j in 0..pkt.frames.len() {
+                    let f = pkt.frames[j]
+                    if f.kind == 0x03u8 && f.stream_id == 0u64 && f.limit == 294912u64 {
+                        mut_saw_credit_conn = true
+                    }
+                }
+            }
+        }
+        extra += 1u64
+    }
+    assert read_off == 32768u64
+    assert mut_saw_credit_conn
+    assert c.stats.flow_credit_tx >= 2u64
+}
+
+test "tsubasa udp stream datagram echo and oversize reject" {
+    let now0 = 1_700_000_000_000_000_000u64
+    let psk = tsubasa_test_psk()
+    let cfg = TsubasaConfig.default(psk)
+    let c = tsubasa_client_new(cfg, tsubasa_test_key(15u8))?
+    let sim = SimServer.new(psk, 35u64)
+    assert tsubasa_client_start(mut c, now0)
+    assert tsubasa_test_establish(mut c, mut sim, now0)
+    let uid = tsubasa_open_udp(mut c, "127.0.0.1", 5353u16, now0)?
+    assert uid == 1u64
+    assert tsubasa_client_stream_target(c, uid) is .Some("udp:127.0.0.1:5353")
+    let q = std.bytes.of_str("dns-query-1")
+    let _ = tsubasa_udp_send(mut c, uid, q.view_of(), now0)?
+    assert c.stats.udp_datagrams_tx == 1u64
+    let pr = tsubasa_poll(mut c, now0)
+    for i in 0..pr.datagrams.len() {
+        let out = sim_on_datagram(mut sim, pr.datagrams[i].data.view_of(), now0)
+        for j in 0..out.len() {
+            assert tsubasa_on_datagram_at(mut c, out[j].view_of(), now0)
+        }
+    }
+    assert sim.last_target == "udp:127.0.0.1:5353"
+    assert c.stats.udp_datagrams_rx == 1u64
+    let got = tsubasa_udp_read(mut c, uid)
+    let .Some(dat) = got else { assert false; return }
+    assert std.enc.hex_str(dat.view_of()) == std.enc.hex_str(q.view_of())
+    // wrong kind operations
+    let wres = try { let _ = tsubasa_stream_write(mut c, uid, q.view_of(), now0)?; true } catch { TsubasaError.WrongStreamKind {} => false, e => fail e }
+    assert !wres
+    // max size datagram accepted; obeys mtu bound
+    let max_p = tsubasa_udp_max_payload(c)
+    assert max_p > 0u64
+    let big = std.bytes.Bytes.with_capacity(max_p)
+    for i in 0..max_p {
+        big.push_byte((i % 251u64).to_u8())
+    }
+    let _ = tsubasa_udp_send(mut c, uid, big.view_of(), now0)?
+    let pr2 = tsubasa_poll(mut c, now0)
+    let mut_big_sent = false
+    for i in 0..pr2.datagrams.len() {
+        assert pr2.datagrams[i].data.len() <= cfg.mtu
+        let ino = tsubasa_test_client_inner(sim, pr2.datagrams[i].data.view_of())
+        if ino is .Some(pkt) {
+            for j in 0..pkt.frames.len() {
+                if pkt.frames[j].kind == 0x0au8 && pkt.frames[j].stream_id == uid && pkt.frames[j].data.len() == max_p {
+                    mut_big_sent = true
+                }
+            }
+        }
+    }
+    assert mut_big_sent
+    // oversize rejected, no truncation
+    let too = std.bytes.Bytes.with_capacity(max_p + 1u64)
+    for i in 0..max_p + 1u64 {
+        too.push_byte(0x5au8)
+    }
+    let ares = try { let _ = tsubasa_udp_send(mut c, uid, too.view_of(), now0)?; true } catch { TsubasaError.TooLarge {} => false, e => fail e }
+    assert !ares
+    assert c.stats.udp_datagrams_tx == 2u64
+}
+
+test "tsubasa obfs none and tls roundtrip with simulator and mtu budget" {
+    tsubasa_test_obfs_scenario(false)?
+    tsubasa_test_obfs_scenario(true)?
+    // also small MTU with obfs keeps +17B inside budget
+    tsubasa_test_obfs_small_mtu()?
+}
+
+fn tsubasa_test_obfs_scenario(tls_prefix: bool) fails { TsubasaError } {
+    let now0 = 1_700_000_000_000_000_000u64
+    let psk = tsubasa_test_psk()
+    let mut_cfg = TsubasaConfig.default(psk)
+    mut_cfg.obfs = true
+    mut_cfg.obfs_tls = tls_prefix
+    let c = tsubasa_client_new(mut_cfg, if tls_prefix { tsubasa_test_key(17u8) } else { tsubasa_test_key(16u8) })?
+    let sim = SimServer.new(psk, if tls_prefix { 37u64 } else { 36u64 })
+    sim.obfs = true
+    sim.obfs_tls = tls_prefix
+    assert tsubasa_client_start(mut c, now0)
+    assert tsubasa_test_establish(mut c, mut sim, now0)
+    let id = tsubasa_open_tcp(mut c, "obfs.test:80", now0)?
+    let payload = std.bytes.Bytes.with_capacity(700u64)
+    for i in 0..700u64 {
+        payload.push_byte(((i * 11u64 + 3u64) % 256u64).to_u8())
+    }
+    let _ = tsubasa_stream_write(mut c, id, payload.view_of(), now0)?
+    tsubasa_stream_fin(mut c, id, now0)?
+    let got: Vec<u8> = []
+    let eof = false
+    let step = 0u64
+    while step < 30u64 && !eof {
+        let now = now0 + step * 1_000_000u64
+        let pr = tsubasa_poll(mut c, now)
+        for i in 0..pr.datagrams.len() {
+            let dg = pr.datagrams[i].data
+            assert dg.len() <= mut_cfg.mtu
+            if tls_prefix {
+                assert dg[0] == 0x17u8 && dg[1] == 0x03u8 && dg[2] == 0x03u8
+                assert std.bytes.load_u16_be(dg.view_of(), 3u64).to_u64() + 5u64 == dg.len()
+            } else {
+                assert dg.len() >= 17u64
+            }
+            let out = sim_on_datagram(mut sim, dg.view_of(), now)
+            for j in 0..out.len() {
+                assert tsubasa_on_datagram_at(mut c, out[j].view_of(), now)
+            }
+        }
+        let sout = sim_poll(mut sim, now)
+        for j in 0..sout.len() {
+            assert tsubasa_on_datagram_at(mut c, sout[j].view_of(), now)
+        }
+        let rr = tsubasa_stream_read(mut c, id, 4096u64, now)?
+        for k in 0..rr.data.len() { got.push(rr.data[k]) }
+        if rr.eof { eof = true }
+        step += 1u64
+    }
+    assert eof
+    assert got.len() == payload.len()
+    for i in 0..payload.len() {
+        assert got[i] == payload.view_of()[i]
+    }
+}
+
+fn tsubasa_test_obfs_small_mtu() fails { TsubasaError } {
+    let now0 = 1_700_000_000_000_000_000u64
+    let psk = tsubasa_test_psk()
+    let mut_cfg = TsubasaConfig.default(psk)
+    mut_cfg.obfs = true
+    mut_cfg.obfs_tls = true
+    mut_cfg.mtu = 508u64
+    let c = tsubasa_client_new(mut_cfg, tsubasa_test_key(18u8))?
+    let sim = SimServer.new(psk, 38u64)
+    sim.obfs = true
+    sim.obfs_tls = true
+    assert tsubasa_client_start(mut c, now0)
+    assert tsubasa_test_establish(mut c, mut sim, now0)
+    let id = tsubasa_open_tcp(mut c, "tiny.test:80", now0)?
+    let payload = std.bytes.Bytes.with_capacity(2000u64)
+    for i in 0..2000u64 {
+        payload.push_byte(((i * 5u64 + 9u64) % 256u64).to_u8())
+    }
+    let _ = tsubasa_stream_write(mut c, id, payload.view_of(), now0)?
+    tsubasa_stream_fin(mut c, id, now0)?
+    let got: Vec<u8> = []
+    let eof = false
+    let step = 0u64
+    while step < 60u64 && !eof {
+        let now = now0 + step * 1_000_000u64
+        let pr = tsubasa_poll(mut c, now)
+        for i in 0..pr.datagrams.len() {
+            assert pr.datagrams[i].data.len() <= 508u64
+            let out = sim_on_datagram(mut sim, pr.datagrams[i].data.view_of(), now)
+            for j in 0..out.len() {
+                assert tsubasa_on_datagram_at(mut c, out[j].view_of(), now)
+            }
+        }
+        let sout = sim_poll(mut sim, now)
+        for j in 0..sout.len() {
+            assert tsubasa_on_datagram_at(mut c, sout[j].view_of(), now)
+        }
+        let rr = tsubasa_stream_read(mut c, id, 4096u64, now)?
+        for k in 0..rr.data.len() { got.push(rr.data[k]) }
+        if rr.eof { eof = true }
+        step += 1u64
+    }
+    assert eof && got.len() == payload.len()
+    for i in 0..payload.len() {
+        assert got[i] == payload.view_of()[i]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lossy link simulator
+// ---------------------------------------------------------------------------
+
+pub struct SimLinkItem {
+    pub at_ns: u64
+    pub seq: u64
+    pub to_server: bool
+    pub data: Vec<u8>
+}
+
+pub struct SimLink {
+    pub rng: SimRng,
+    pub drop_permille: u64,
+    pub dup_permille: u64,
+    pub max_delay_ns: u64,
+    pub queue: Vec<SimLinkItem>,
+    pub sent: u64,
+    pub dropped: u64,
+    pub duplicated: u64,
+    pub delivered: u64,
+    pub reordered: u64,
+    pub seq_counter: u64,
+    pub max_delivered_seq: u64,
+}
+
+pub fn SimLink.new(seed: u64, drop_permille: u64, dup_permille: u64, max_delay_ns: u64) -> SimLink {
+    SimLink {
+        rng: sim_rng_new(seed),
+        drop_permille: drop_permille,
+        dup_permille: dup_permille,
+        max_delay_ns: max_delay_ns,
+        queue: [],
+        sent: 0u64,
+        dropped: 0u64,
+        duplicated: 0u64,
+        delivered: 0u64,
+        reordered: 0u64,
+        seq_counter: 0u64,
+        max_delivered_seq: 0u64,
+    }
+}
+
+pub fn sim_link_schedule(mut link: SimLink, data: [u8], to_server: bool, now_ns: u64) {
+    let delay = if link.max_delay_ns > 0u64 { link.rng.next_u64() % (link.max_delay_ns + 1u64) } else { 0u64 }
+    let cp = tsubasa_test_copy(data, 0u64, data.len)
+    link.seq_counter += 1u64
+    link.queue.push(SimLinkItem { at_ns: now_ns + delay, seq: link.seq_counter, to_server: to_server, data: cp })
+}
+
+pub fn sim_link_send(mut link: SimLink, data: [u8], to_server: bool, now_ns: u64) {
+    link.sent += 1u64
+    let roll = link.rng.next_u64() % 1000u64
+    if roll < link.drop_permille {
+        link.dropped += 1u64
+        return
+    }
+    sim_link_schedule(mut link, data, to_server, now_ns)
+    if link.dup_permille > 0u64 {
+        let roll2 = link.rng.next_u64() % 1000u64
+        if roll2 < link.dup_permille {
+            link.duplicated += 1u64
+            sim_link_schedule(mut link, data, to_server, now_ns + 1_000_000u64)
+        }
+    }
+}
+
+pub fn sim_link_take_due(mut link: SimLink, now_ns: u64) -> Vec<SimLinkItem> {
+    let due: Vec<SimLinkItem> = []
+    if link.queue.len() == 0u64 {
+        return due
+    }
+    let old = std.mem.replace(mut link.queue, [])
+    let kept: Vec<SimLinkItem> = []
+    for it in move old {
+        if it.at_ns <= now_ns {
+            link.delivered += 1u64
+            if it.seq < link.max_delivered_seq {
+                link.reordered += 1u64
+            } else {
+                link.max_delivered_seq = it.seq
+            }
+            due.push(move it)
+        } else {
+            kept.push(move it)
+        }
+    }
+    link.queue = kept
+    due
+}
+
+fn tsubasa_test_pattern(len: u64, mul: u64, add: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(len)
+    for i in 0..len {
+        out.push_byte(((i * mul + add) % 256u64).to_u8())
+    }
+    out.into_vec()
+}
+
+test "tsubasa window avoidance policies peer sizes mtu and endpoint scheduler" {
+    let now0 = 1_700_000_000_000_000_000u64
+    let psk = tsubasa_test_psk()
+    // --- Auto policy: pad up to escape configured avoid range [312, 532] ---
+    let mut_cfg = TsubasaConfig.default(psk)
+    mut_cfg.avoid_enabled = true
+    mut_cfg.avoid_low = 312u64
+    mut_cfg.avoid_high = 532u64
+    mut_cfg.policy = .Auto
+    let c = tsubasa_client_new(mut_cfg, tsubasa_test_key(20u8))?
+    let sim = SimServer.new(psk, 40u64)
+    assert tsubasa_client_start(mut c, now0)
+    assert tsubasa_test_establish_avoid(mut c, mut sim, now0, 312u64, 532u64, 1452u64)
+    let id = tsubasa_open_tcp(mut c, "avoid.test:80", now0)?
+    let data = tsubasa_test_pattern(350u64, 3u64, 5u64)
+    let _ = tsubasa_stream_write(mut c, id, data.view_of(), now0)?
+    let pr = tsubasa_poll(mut c, now0)
+    let mut_padded = false
+    let mut_bytes = 0u64
+    let mut_open_seen = false
+    for i in 0..pr.datagrams.len() {
+        let l = pr.datagrams[i].data.len()
+        assert l <= 1452u64
+        assert !(l >= 312u64 && l <= 532u64)
+        if l > 532u64 { mut_padded = true }
+        let ino = tsubasa_test_client_inner(sim, pr.datagrams[i].data.view_of())
+        if ino is .Some(pkt) {
+            for j in 0..pkt.frames.len() {
+                let f = pkt.frames[j]
+                if f.kind == 0x05u8 { mut_open_seen = true }
+                if f.kind == 0x01u8 {
+                    for k in 0..f.data.len() { assert f.data[k] == data[f.offset + k] }
+                    mut_bytes += f.data.len()
+                }
+            }
+        }
+    }
+    assert mut_open_seen
+    assert mut_bytes == 350u64
+    assert mut_padded
+
+    // --- Split policy: stay below the avoid range ---
+    let mut_cfg_s = TsubasaConfig.default(psk)
+    mut_cfg_s.avoid_enabled = true
+    mut_cfg_s.avoid_low = 312u64
+    mut_cfg_s.avoid_high = 532u64
+    mut_cfg_s.policy = .Split
+    let c2 = tsubasa_client_new(mut_cfg_s, tsubasa_test_key(21u8))?
+    let sim2 = SimServer.new(psk, 41u64)
+    assert tsubasa_client_start(mut c2, now0)
+    assert tsubasa_test_establish_avoid(mut c2, mut sim2, now0, 312u64, 532u64, 1452u64)
+    let id2 = tsubasa_open_tcp(mut c2, "split.test:80", now0)?
+    let data2 = tsubasa_test_pattern(600u64, 7u64, 9u64)
+    let _ = tsubasa_stream_write(mut c2, id2, data2.view_of(), now0)?
+    let pr2 = tsubasa_poll(mut c2, now0)
+    let mut_data_pkts = 0u64
+    let mut_bytes2 = 0u64
+    let buf = std.bytes.Bytes.with_capacity(600u64)
+    for i in 0..pr2.datagrams.len() {
+        let l = pr2.datagrams[i].data.len()
+        assert l <= 1452u64
+        assert !(l >= 312u64 && l <= 532u64)
+        let ino = tsubasa_test_client_inner(sim2, pr2.datagrams[i].data.view_of())
+        if ino is .Some(pkt) {
+            for j in 0..pkt.frames.len() {
+                let f = pkt.frames[j]
+                if f.kind == 0x01u8 && f.stream_id == id2 {
+                    assert l <= 311u64
+                    mut_data_pkts += 1u64
+                    for k in 0..f.data.len() { buf.push_byte(f.data[k]) }
+                    mut_bytes2 += f.data.len()
+                }
+            }
+        }
+    }
+    assert mut_data_pkts >= 2u64
+    assert mut_bytes2 == 600u64
+    assert buf.len() == 600u64
+    for i in 0..600u64 {
+        assert buf.view_of()[i] == data2[i]
+    }
+
+    // --- standalone endpoint scheduler bounded rotation ---
+    let eps: Vec<TsubasaEndpoint> = []
+    for i in 0..20u64 {
+        eps.push(TsubasaEndpoint { addr: "h", port: (1000u64 + i).to_u16() })
+    }
+    let sch = tsubasa_endpoint_scheduler_new(eps, 20u64)
+    assert sch.endpoints.len() == 16u64
+    assert sch.paths == 16u64
+    let expected_max = 16u64 * 2u64 + 16u64
+    let fails = 0u64
+    let rotated = true
+    while rotated && fails < 200u64 {
+        rotated = tsubasa_endpoint_scheduler_record_failure(mut sch)
+        if rotated {
+            fails += 1u64
+        }
+    }
+    assert !rotated
+    assert fails == expected_max
+    assert sch.rotations.to_u64() == expected_max
+    assert !tsubasa_endpoint_scheduler_record_failure(mut sch)
+    let empty_eps: Vec<TsubasaEndpoint> = []
+    let sch0 = tsubasa_endpoint_scheduler_new(empty_eps, 1u64)
+    assert !tsubasa_endpoint_scheduler_record_failure(mut sch0)
+    assert tsubasa_endpoint_scheduler_current(sch0) is .None
+    let one_ep: Vec<TsubasaEndpoint> = []
+    one_ep.push(TsubasaEndpoint { addr: "a", port: 1u16 })
+    let sch2 = tsubasa_endpoint_scheduler_new(one_ep, 4u64)
+    assert tsubasa_endpoint_scheduler_current(sch2) is .Some(_)
+    let p1 = tsubasa_endpoint_scheduler_select_path(mut sch2)
+    assert p1 == 1u8
+    let p2 = tsubasa_endpoint_scheduler_select_path(mut sch2)
+    assert p2 == 2u8
+    let p3 = tsubasa_endpoint_scheduler_select_path(mut sch2)
+    assert p3 == 3u8
+    let p0 = tsubasa_endpoint_scheduler_select_path(mut sch2)
+    assert p0 == 0u8
+
+    // --- client endpoint rotation on handshake failure bounded ---
+    let c3 = tsubasa_client_new(TsubasaConfig.default(psk), tsubasa_test_key(22u8))?
+    let small_eps: Vec<TsubasaEndpoint> = []
+    small_eps.push(TsubasaEndpoint { addr: "a.test", port: 100u16 })
+    small_eps.push(TsubasaEndpoint { addr: "b.test", port: 200u16 })
+    assert tsubasa_client_set_endpoints(mut c3, small_eps)
+    let too_many: Vec<TsubasaEndpoint> = []
+    for i in 0..17u64 {
+        too_many.push(TsubasaEndpoint { addr: "x", port: i.to_u16() })
+    }
+    assert !tsubasa_client_set_endpoints(mut c3, too_many)
+    assert tsubasa_client_start(mut c3, now0)
+    let prh = tsubasa_poll(mut c3, now0)
+    assert prh.datagrams.len() == 1u64
+    assert prh.datagrams[0].endpoint == 0u64 && prh.datagrams[0].path == 0u8
+    assert tsubasa_client_rotate_endpoint(mut c3, now0)
+    assert c3.stats.rotations == 1u64
+    let prh2 = tsubasa_poll(mut c3, now0)
+    assert prh2.datagrams.len() == 1u64
+    assert prh2.datagrams[0].endpoint == 1u64
+    // simulate repeated 5s handshake timeouts; rotations bounded by endpoints*2+paths
+    let t = now0
+    let steps = 0u64
+    while steps < 40u64 && tsubasa_client_phase(c3) == .Handshaking {
+        t += 5_000_000_000u64
+        let prt = tsubasa_poll(mut c3, t)
+        let _ = prt
+        steps += 1u64
+    }
+    assert tsubasa_client_phase(c3) == .Closed
+    assert tsubasa_client_error(c3) is .Some(.HandshakeTimeout)
+    // max rotations = endpoints(2)*2 + paths(1) = 5
+    assert c3.stats.rotations == 5u64
+    assert !tsubasa_client_rotate_endpoint(mut c3, t)
+}
+
+test "tsubasa inner fec multi-source recovery and tally roundtrip generation" {
+    let now0 = 1_700_000_000_000_000_000u64
+    let psk = tsubasa_test_psk()
+    let cfg = TsubasaConfig.default(psk)
+    let c = tsubasa_client_new(cfg, tsubasa_test_key(23u8))?
+    let sim = SimServer.new(psk, 43u64)
+    assert tsubasa_client_start(mut c, now0)
+    assert tsubasa_test_establish(mut c, mut sim, now0)
+    let id = tsubasa_open_tcp(mut c, "fec.test:80", now0)?
+    let _ = tsubasa_test_pump(mut c, mut sim, now0)
+
+    // Build 3-source stripe: pn1..pn3 with DATA "AAA","BBB","CCC" + MEMBER(index, back)
+    let parts: Vec<Vec<u8>> = [std.bytes.of_str("AAA"), std.bytes.of_str("BBB"), std.bytes.of_str("CCC")]
+    let srcs: Vec<Vec<u8>> = []
+    for i in 0..3u64 {
+        let fr = std.bytes.Bytes.with_capacity(32u64)
+        tsubasa_frame_push_data(mut fr, id, i * 3u64, false, parts[i].view_of())
+        tsubasa_frame_push_member(mut fr, i, i)
+        srcs.push(tsubasa_test_named_packet(i + 1u64, i, fr.view_of()))
+    }
+    // deliver pn1 and pn3 (drop pn2)
+    let dg1 = sim_send_stream_payload(mut sim, srcs[0].view_of())
+    assert tsubasa_on_datagram_at(mut c, dg1.view_of(), now0)
+    let dg3 = sim_send_stream_payload(mut sim, srcs[2].view_of())
+    assert tsubasa_on_datagram_at(mut c, dg3.view_of(), now0)
+    let r0 = tsubasa_stream_read(mut c, id, 100u64, now0)?
+    assert r0.data.len() == 3u64
+    assert std.enc.hex_str(r0.data.view_of()) == std.enc.hex_str(std.bytes.of_str("AAA").view_of())
+    assert tsubasa_client_stream_buffered(c, id) == 3u64 // "CCC" held out-of-order
+
+    // malformed REPAIR (count 4 > span+1=3) rejected deterministically
+    let badfr = std.bytes.Bytes.with_capacity(32u64)
+    tsubasa_frame_push_repair(mut badfr, 1u64, 2u64, 4u64, 0x01020304u32, [1u8, 2u8, 3u8, 4u8])
+    let badpkt = tsubasa_test_named_packet(9u64, 8u64, badfr.view_of())
+    let parse_bad = tsubasa_parse_inner_packet(badpkt.view_of())
+    assert parse_bad is .None
+    let bad_dg = sim_send_stream_payload(mut sim, badpkt.view_of())
+    let mal_before = c.stats.rx_malformed
+    assert !tsubasa_on_datagram_at(mut c, bad_dg.view_of(), now0)
+    assert c.stats.rx_malformed == mal_before + 1u64
+
+    // encode repair over all 3 source packets and deliver as new numbered packet pn4 (base 1)
+    let enc_srcs: Vec<Vec<u8>> = []
+    for i in 0..3u64 {
+        let cp: Vec<u8> = []
+        for j in 0..srcs[i].len() { cp.push(srcs[i][j]) }
+        enc_srcs.push(cp)
+    }
+    let seed = 0x0a0b0c0du32
+    let symbol = tsubasa_fec_encode(enc_srcs, seed, false)
+    assert symbol.len() >= 2u64
+    let frr = std.bytes.Bytes.with_capacity(32u64 + symbol.len())
+    tsubasa_frame_push_repair(mut frr, 1u64, 2u64, 3u64, seed, symbol.view_of())
+    let repair_pkt = tsubasa_test_named_packet(4u64, 3u64, frr.view_of())
+    let dgr = sim_send_stream_payload(mut sim, repair_pkt.view_of())
+    assert tsubasa_on_datagram_at(mut c, dgr.view_of(), now0)
+    assert c.stats.fec_recovered >= 1u64
+    // stripe first=1 released
+    let mut_still = false
+    for i in 0..c.stripes.len() {
+        if c.stripes[i].first == 1u64 { mut_still = true }
+    }
+    assert !mut_still
+    let r1 = tsubasa_stream_read(mut c, id, 100u64, now0)?
+    assert r1.data.len() == 6u64
+    assert std.enc.hex_str(r1.data.view_of()) == std.enc.hex_str(std.bytes.of_str("BBBCCC").view_of())
+
+    // TALLY encode/parse roundtrip
+    let entries: Vec<TsubasaTallyEntry> = []
+    entries.push(TsubasaTallyEntry { first: 10u64, held_status: 0u64, held: 0u64, repairs: 0u64, complete: true })
+    entries.push(TsubasaTallyEntry { first: 15u64, held_status: 3u64, held: 2u64, repairs: 4u64, complete: false })
+    let tal0 = TsubasaTally { largest: 20u64, late: 4u64, gap: 2u64, flags: 0u64, more: false, entries: entries }
+    let tb = std.bytes.Bytes.with_capacity(64u64)
+    tsubasa_tally_encode(tal0, mut tb)
+    let tv = tb.view_of()
+    assert tv.len() >= 5u64 && tv[0] == 0x0du8
+    let pt_opt = tsubasa_tally_parse(tv, 1u64)
+    let .Some((pt, next)) = pt_opt else { assert false; return }
+    assert next == tv.len()
+    assert pt.largest == 20u64 && pt.late == 4u64 && pt.gap == 2u64
+    assert pt.entries.len() == 2u64 && !pt.more
+    assert pt.entries[0].first == 10u64 && pt.entries[0].complete
+    assert pt.entries[1].first == 15u64 && !pt.entries[1].complete
+    assert pt.entries[1].held == 2u64 && pt.entries[1].repairs == 4u64
+    // reject entries count > 32 (flags count = 33)
+    let badt = std.bytes.Bytes.with_capacity(8u64)
+    tsubasa_varint_push(mut badt, 10u64)
+    tsubasa_varint_push(mut badt, 0u64)
+    tsubasa_varint_push(mut badt, 0u64)
+    tsubasa_varint_push(mut badt, 66u64)
+    assert tsubasa_tally_parse(badt.view_of(), 0u64) is .None
+
+    // combined report prefix + numbered packet parse compatibility
+    let numfr = std.bytes.Bytes.with_capacity(16u64)
+    tsubasa_frame_push_ping(mut numfr)
+    tsubasa_frame_push_member(mut numfr, 0u64, 0u64)
+    let num_pkt = tsubasa_test_named_packet(7u64, 0u64, numfr.view_of())
+    let comb = std.bytes.Bytes.with_capacity(64u64 + num_pkt.len())
+    comb.push_byte(0u8)
+    tsubasa_varint_push(mut comb, tv.len())
+    comb.push_bytes(tv)
+    comb.push_bytes(num_pkt.view_of())
+    let pc_opt = tsubasa_parse_inner_packet(comb.view_of())
+    let .Some(pc) = pc_opt else { assert false; return }
+    assert pc.has_report && pc.has_numbered
+    assert pc.packet_number == 7u64 && pc.base == 7u64
+    assert pc.reports.len() == 1u64 && pc.frames.len() == 2u64
+
+    // Client-generated TALLY with >32 stripes: entries capped at 32, more=true
+    let c2 = tsubasa_client_new(cfg, tsubasa_test_key(24u8))?
+    let sim2 = SimServer.new(psk, 44u64)
+    assert tsubasa_client_start(mut c2, now0)
+    assert tsubasa_test_establish(mut c2, mut sim2, now0)
+    for k in 1..=40u64 {
+        let fr = std.bytes.Bytes.with_capacity(16u64)
+        tsubasa_frame_push_member(mut fr, 0u64, 0u64)
+        let pkt = tsubasa_test_named_packet(k, k - 1u64, fr.view_of())
+        let dg = sim_send_stream_payload(mut sim2, pkt.view_of())
+        assert tsubasa_on_datagram_at(mut c2, dg.view_of(), now0)
+    }
+    assert c2.stripes.len() == 40u64
+    let pr = tsubasa_poll(mut c2, now0 + 10_000_000u64)
+    let mut_seen_tally = false
+    for i in 0..pr.datagrams.len() {
+        let ino = tsubasa_test_client_inner(sim2, pr.datagrams[i].data.view_of())
+        if ino is .Some(pkt) {
+            if pkt.has_report && !pkt.has_numbered && pkt.reports.len() >= 1u64 {
+                let r = pkt.reports[0]
+                assert r.kind == 0x0du8
+                match r.tally {
+                    .Some(t) => {
+                        assert t.largest == 40u64
+                        assert t.late == 0u64 && t.gap == 0u64
+                        assert t.entries.len() == 32u64
+                        assert t.more
+                        assert t.entries[0].first == 1u64
+                        assert t.entries[31].first == 32u64
+                        assert t.entries[0].held == 1u64 && t.entries[0].held_status == 2u64
+                        mut_seen_tally = true
+                    },
+                    .None => {},
+                }
+            }
+        }
+    }
+    assert mut_seen_tally
+    assert c2.stats.reports_tx >= 1u64
+}
+
+fn tsubasa_test_loss_scenario(drop_permille: u64, seed: u64, fec: bool) fails { TsubasaError } {
+    let now0 = 1_700_000_000_000_000_000u64
+    let psk = tsubasa_test_psk()
+    let mut_cfg = TsubasaConfig.default(psk)
+    mut_cfg.fec = fec
+    let key_seed = ((seed % 150u64) + 30u64).to_u8()
+    let c = tsubasa_client_new(mut_cfg, tsubasa_test_key(key_seed))?
+    let sim = SimServer.new(psk, seed + 1000u64)
+    assert tsubasa_client_start(mut c, now0)
+    assert tsubasa_test_establish(mut c, mut sim, now0)
+    let id1 = tsubasa_open_tcp(mut c, "loss1.test:80", now0)?
+    let id2 = tsubasa_open_tcp(mut c, "loss2.test:80", now0)?
+    let p1 = tsubasa_test_pattern(1500u64, 13u64, 1u64)
+    let p2 = tsubasa_test_pattern(700u64, 29u64, 5u64)
+    let _ = tsubasa_stream_write(mut c, id1, p1.view_of(), now0)?
+    let _ = tsubasa_stream_write(mut c, id2, p2.view_of(), now0)?
+    tsubasa_stream_fin(mut c, id1, now0)?
+    tsubasa_stream_fin(mut c, id2, now0)?
+    let link = SimLink.new(seed ^ 0x5a5au64, drop_permille, 150u64, 12_000_000u64)
+    let got1: Vec<u8> = []
+    let got2: Vec<u8> = []
+    let eof1 = false
+    let eof2 = false
+    let now = now0 + 100_000_000u64
+    let steps = 0u64
+    while steps < 8000u64 && !(eof1 && eof2) {
+        let pr = tsubasa_poll(mut c, now)
+        for i in 0..pr.datagrams.len() {
+            sim_link_send(mut link, pr.datagrams[i].data.view_of(), true, now)
+        }
+        let due = sim_link_take_due(mut link, now)
+        for i in 0..due.len() {
+            if due[i].to_server {
+                let outs = sim_on_datagram(mut sim, due[i].data.view_of(), now)
+                for j in 0..outs.len() {
+                    sim_link_send(mut link, outs[j].view_of(), false, now)
+                }
+            } else {
+                let _ = tsubasa_on_datagram_at(mut c, due[i].data.view_of(), now)
+            }
+        }
+        let sout = sim_poll(mut sim, now)
+        for j in 0..sout.len() {
+            sim_link_send(mut link, sout[j].view_of(), false, now)
+        }
+        if tsubasa_client_phase(c) == .Closed {
+            break
+        }
+        if !eof1 {
+            let r1 = tsubasa_stream_read(mut c, id1, 4096u64, now)?
+            for k in 0..r1.data.len() { got1.push(r1.data[k]) }
+            if r1.eof { eof1 = true }
+        }
+        if !eof2 {
+            let r2 = tsubasa_stream_read(mut c, id2, 4096u64, now)?
+            for k in 0..r2.data.len() { got2.push(r2.data[k]) }
+            if r2.eof { eof2 = true }
+        }
+        if tsubasa_client_phase(c) == .Closed {
+            break
+        }
+        let st = tsubasa_client_stats(c)
+        assert st.unacked_packets <= TSUBASA_MAX_UNACKED_PACKETS
+        assert st.unacked_bytes <= TSUBASA_MAX_UNACKED_BYTES
+        assert st.active_stripes <= TSUBASA_MAX_STRIPES
+        assert st.buffered_recv_bytes <= mut_cfg.conn_window
+        assert st.buffered_send_bytes <= mut_cfg.conn_window
+        assert got1.len() <= p1.len() && got2.len() <= p2.len()
+        now += 5_000_000u64
+        steps += 1u64
+    }
+    assert tsubasa_client_phase(c) == .Established
+    assert eof1 && eof2
+    assert got1.len() == p1.len() && got2.len() == p2.len()
+    for i in 0..p1.len() {
+        assert got1[i] == p1[i]
+    }
+    for i in 0..p2.len() {
+        assert got2[i] == p2[i]
+    }
+    assert link.dropped > 0u64
+    assert link.reordered > 0u64
+    assert link.duplicated > 0u64
+    if fec {
+        assert c.stats.repairs_tx >= 1u64
+    }
+    // drain acks briefly to confirm no unbounded growth
+    let extra = 0u64
+    while extra < 5u64 {
+        let pr2 = tsubasa_poll(mut c, now)
+        for i in 0..pr2.datagrams.len() {
+            sim_link_send(mut link, pr2.datagrams[i].data.view_of(), true, now)
+        }
+        let due2 = sim_link_take_due(mut link, now)
+        for i in 0..due2.len() {
+            if due2[i].to_server {
+                let outs = sim_on_datagram(mut sim, due2[i].data.view_of(), now)
+                for j in 0..outs.len() { sim_link_send(mut link, outs[j].view_of(), false, now) }
+            } else {
+                let _ = tsubasa_on_datagram_at(mut c, due2[i].data.view_of(), now)
+            }
+        }
+        let sout2 = sim_poll(mut sim, now)
+        for j in 0..sout2.len() { sim_link_send(mut link, sout2[j].view_of(), false, now) }
+        now += 10_000_000u64
+        extra += 1u64
+    }
+}
+
+test "tsubasa lossy link ten twenty thirty percent delivers exactly once" {
+    // deterministic duplicate path sanity
+    let dl = SimLink.new(7u64, 0u64, 1000u64, 0u64)
+    sim_link_send(mut dl, [1u8, 2u8, 3u8], true, 100_000_000u64)
+    let due_dl = sim_link_take_due(mut dl, 102_000_000u64)
+    assert due_dl.len() == 2u64
+    tsubasa_test_loss_scenario(100u64, 0x101u64, false)?
+    tsubasa_test_loss_scenario(200u64, 0x202u64, false)?
+    tsubasa_test_loss_scenario(300u64, 0x303u64, false)?
+}
+
+test "tsubasa proactive fec lossy link delivers with repairs" {
+    tsubasa_test_loss_scenario(300u64, 0x404u64, true)?
+}
+
+test "tsubasa keepalive and idle ping emission" {
+    let now0 = 1_700_000_000_000_000_000u64
+    let psk = tsubasa_test_psk()
+    let mut_cfg = TsubasaConfig.default(psk)
+    mut_cfg.keepalive_ns = 1_000_000_000u64
+    let c = tsubasa_client_new(mut_cfg, tsubasa_test_key(25u8))?
+    let sim = SimServer.new(psk, 45u64)
+    assert tsubasa_client_start(mut c, now0)
+    assert tsubasa_test_establish(mut c, mut sim, now0)
+    // no keepalive before 1s
+    let pr0 = tsubasa_poll(mut c, now0 + 500_000_000u64)
+    for i in 0..pr0.datagrams.len() {
+        let po = tsubasa_test_parse_client_outer(sim, pr0.datagrams[i].data.view_of())
+        if po is .Some(parsed) {
+            assert parsed.frame_type != 0x03u8
+        }
+    }
+    // at 1s emits outer KEEPALIVE frame type 0x03
+    let pr1 = tsubasa_poll(mut c, now0 + 1_000_000_000u64)
+    let mut_saw_keepalive = false
+    for i in 0..pr1.datagrams.len() {
+        let po = tsubasa_test_parse_client_outer(sim, pr1.datagrams[i].data.view_of())
+        if po is .Some(parsed) {
+            if parsed.frame_type == 0x03u8 {
+                mut_saw_keepalive = true
+            }
+        }
+    }
+    assert mut_saw_keepalive
+    assert c.stats.keepalives_tx >= 1u64
+    // open a stream, then idle -> numbered PING packet
+    let _ = tsubasa_open_tcp(mut c, "ping.test:80", now0 + 1_100_000_000u64)?
+    let pr2 = tsubasa_poll(mut c, now0 + 1_200_000_000u64)
+    for i in 0..pr2.datagrams.len() {
+        let _ = sim_on_datagram(mut sim, pr2.datagrams[i].data.view_of(), now0 + 1_200_000_000u64)
+    }
+    let sout_ack = sim_poll(mut sim, now0 + 1_200_000_000u64)
+    for j in 0..sout_ack.len() {
+        assert tsubasa_on_datagram_at(mut c, sout_ack[j].view_of(), now0 + 1_200_000_000u64)
+    }
+    assert c.unacked.len() == 0u64
+    // idle for > keepalive interval with no unsent buffers: stream idle PING numbered packet
+    let pr3 = tsubasa_poll(mut c, now0 + 2_300_000_000u64)
+    let mut_saw_ping = false
+    for i in 0..pr3.datagrams.len() {
+        let ino = tsubasa_test_client_inner(sim, pr3.datagrams[i].data.view_of())
+        if ino is .Some(pkt) {
+            for j in 0..pkt.frames.len() {
+                if pkt.frames[j].kind == 0x06u8 {
+                    mut_saw_ping = true
+                }
+            }
+        }
+    }
+    assert mut_saw_ping
+}
+
+test "tsubasa close cleanup caps idle timeout and reset events" {
+    let now0 = 1_700_000_000_000_000_000u64
+    let psk = tsubasa_test_psk()
+    let cfg = TsubasaConfig.default(psk)
+
+    // --- inner GONE closes session and frees all state ---
+    let c = tsubasa_client_new(cfg, tsubasa_test_key(26u8))?
+    let sim = SimServer.new(psk, 46u64)
+    assert tsubasa_client_start(mut c, now0)
+    assert tsubasa_test_establish(mut c, mut sim, now0)
+    let id = tsubasa_open_tcp(mut c, "gone.test:80", now0)?
+    let _ = tsubasa_stream_write(mut c, id, std.bytes.of_str("buffered-before-gone").view_of(), now0)?
+    let _ = tsubasa_test_pump(mut c, mut sim, now0)
+    // server out-of-order data leaves recv segment + stripe
+    let fseg = std.bytes.Bytes.with_capacity(32u64)
+    tsubasa_frame_push_data(mut fseg, id, 50u64, false, [1u8, 2u8, 3u8, 4u8])
+    tsubasa_frame_push_member(mut fseg, 0u64, 0u64)
+    let dgseg = sim_send_stream_payload(mut sim, tsubasa_test_named_packet(50u64, 0u64, fseg.view_of()).view_of())
+    assert tsubasa_on_datagram_at(mut c, dgseg.view_of(), now0)
+    assert tsubasa_client_stream_buffered(c, id) > 0u64
+    let gone_payload: Vec<u8> = [0x00u8, 0x01u8, 0x0fu8]
+    let gone_dg = sim_send_stream_payload(mut sim, gone_payload.view_of())
+    assert tsubasa_on_datagram_at(mut c, gone_dg.view_of(), now0)
+    assert tsubasa_client_phase(c) == .Closed
+    assert tsubasa_client_error(c) is .Some(.Gone)
+    let st = tsubasa_client_stats(c)
+    assert st.active_streams == 0u64
+    assert st.unacked_packets == 0u64 && st.unacked_bytes == 0u64
+    assert st.active_stripes == 0u64
+    assert st.pending_repairs == 0u64 && st.pending_handshake == 0u64
+    assert st.buffered_send_bytes == 0u64 && st.buffered_recv_bytes == 0u64
+    let pr_closed = tsubasa_poll(mut c, now0)
+    assert pr_closed.datagrams.len() == 0u64 && pr_closed.next_deadline_ns is .None
+
+    // --- KEEPALIVE 2|anew closes session ---
+    let c2 = tsubasa_client_new(cfg, tsubasa_test_key(27u8))?
+    let sim2 = SimServer.new(psk, 47u64)
+    assert tsubasa_client_start(mut c2, now0)
+    assert tsubasa_test_establish(mut c2, mut sim2, now0)
+    let _ = tsubasa_open_tcp(mut c2, "anew.test:80", now0)?
+    let anew_dg = sim_send_outer_frame(mut sim2, 0x03u8, [2u8, 1u8], [], false, 0u8)
+    assert tsubasa_on_datagram_at(mut c2, anew_dg.view_of(), now0)
+    assert tsubasa_client_phase(c2) == .Closed
+    assert tsubasa_client_error(c2) is .Some(.PeerClosed)
+    assert tsubasa_client_stream_count(c2) == 0u64
+    assert tsubasa_client_stats(c2).unacked_packets == 0u64
+
+    // --- idle timeout 120s ---
+    let c3 = tsubasa_client_new(cfg, tsubasa_test_key(28u8))?
+    let sim3 = SimServer.new(psk, 48u64)
+    assert tsubasa_client_start(mut c3, now0)
+    assert tsubasa_test_establish(mut c3, mut sim3, now0)
+    let _ = tsubasa_open_tcp(mut c3, "idle.test:80", now0)?
+    let _ = tsubasa_stream_write(mut c3, 1u64, std.bytes.of_str("idle-data").view_of(), now0)?
+    let _ = tsubasa_poll(mut c3, now0)
+    assert tsubasa_client_stats(c3).unacked_packets > 0u64
+    let pr_idle = tsubasa_poll(mut c3, now0 + TSUBASA_DEFAULT_IDLE_NS + 1u64)
+    assert pr_idle.datagrams.len() == 0u64 && pr_idle.next_deadline_ns is .None
+    assert tsubasa_client_phase(c3) == .Closed
+    assert tsubasa_client_error(c3) is .Some(.IdleTimeout)
+    let st3 = tsubasa_client_stats(c3)
+    assert st3.active_streams == 0u64 && st3.unacked_packets == 0u64 && st3.unacked_bytes == 0u64
+    assert st3.buffered_send_bytes == 0u64 && st3.buffered_recv_bytes == 0u64
+
+    // --- per-stream send buffer cap and stream count cap 256 ---
+    let mut_cfg_small = TsubasaConfig.default(psk)
+    mut_cfg_small.stream_window = 16u64 * 1024u64
+    mut_cfg_small.conn_window = 256u64 * 1024u64
+    let c4 = tsubasa_client_new(mut_cfg_small, tsubasa_test_key(29u8))?
+    let sim4 = SimServer.new(psk, 49u64)
+    assert tsubasa_client_start(mut c4, now0)
+    assert tsubasa_test_establish(mut c4, mut sim4, now0)
+    let id4 = tsubasa_open_tcp(mut c4, "bufcap.test:80", now0)?
+    let fill16 = tsubasa_test_pattern(16384u64, 1u64, 0u64)
+    let _ = tsubasa_stream_write(mut c4, id4, fill16.view_of(), now0)?
+    let over_res = try { let _ = tsubasa_stream_write(mut c4, id4, [0x01u8], now0)?; true } catch { TsubasaError.QueueFull {} => false, e => fail e }
+    assert !over_res
+    // open 256 streams (single stream exists -> open 255 more)
+    let opened = 1u64
+    while opened < 256u64 {
+        let _ = tsubasa_open_tcp(mut c4, "s.test:80", now0)?
+        opened += 1u64
+    }
+    assert tsubasa_client_stream_count(c4) == 256u64
+    let lim_res = try { let _ = tsubasa_open_tcp(mut c4, "overflow.test:80", now0)?; true } catch { TsubasaError.StreamLimit {} => false, e => fail e }
+    assert !lim_res
+    tsubasa_client_close(mut c4)
+    assert c4.streams.len() == 0u64 && c4.unacked.len() == 0u64 && c4.unacked_bytes == 0u64
+    assert tsubasa_client_phase(c4) == .Closed
+
+    // --- sender unacked queue packet cap 4096 via enqueue helper ---
+    let cq = tsubasa_client_new(cfg, tsubasa_test_key(30u8))?
+    let succ = 0u64
+    for _i in 0..4100u64 {
+        let r = tsubasa_enqueue_numbered(mut cq, [0x06u8], 0u64, false)
+        if r is .Some(_) {
+            succ += 1u64
+        }
+    }
+    assert succ == TSUBASA_MAX_UNACKED_PACKETS
+    assert cq.unacked.len() == 4096u64
+    assert cq.unacked_bytes <= TSUBASA_MAX_UNACKED_BYTES
+    tsubasa_client_close(mut cq)
+    assert cq.unacked.len() == 0u64 && cq.unacked_bytes == 0u64
+
+    // --- receive stripe cache cap 64 ---
+    let c5 = tsubasa_client_new(cfg, tsubasa_test_key(31u8))?
+    let sim5 = SimServer.new(psk, 51u64)
+    assert tsubasa_client_start(mut c5, now0)
+    assert tsubasa_test_establish(mut c5, mut sim5, now0)
+    for k in 1..=70u64 {
+        let fr = std.bytes.Bytes.with_capacity(8u64)
+        tsubasa_frame_push_member(mut fr, 0u64, 0u64)
+        let pkt = tsubasa_test_named_packet(k, k - 1u64, fr.view_of())
+        let dg = sim_send_stream_payload(mut sim5, pkt.view_of())
+        assert tsubasa_on_datagram_at(mut c5, dg.view_of(), now0)
+        assert c5.stripes.len() <= 64u64
+    }
+    assert c5.stripes.len() == 64u64
+    assert c5.stats.stripes_dropped == 6u64
+    tsubasa_client_close(mut c5)
+    assert c5.stripes.len() == 0u64
+
+    // --- UDP datagram receive queue cap 256 ---
+    let c6 = tsubasa_client_new(cfg, tsubasa_test_key(32u8))?
+    let sim6 = SimServer.new(psk, 52u64)
+    assert tsubasa_client_start(mut c6, now0)
+    assert tsubasa_test_establish(mut c6, mut sim6, now0)
+    let uid = tsubasa_open_udp(mut c6, "8.8.8.8", 53u16, now0)?
+    for k in 1..=260u64 {
+        let fr = std.bytes.Bytes.with_capacity(24u64)
+        let d4: Vec<u8> = [k.to_u8(), 2u8, 3u8, 4u8]
+        tsubasa_frame_push_datagram(mut fr, uid, d4.view_of())
+        tsubasa_frame_push_member(mut fr, 0u64, 0u64)
+        let pkt = tsubasa_test_named_packet(k, 0u64, fr.view_of())
+        let dg = sim_send_stream_payload(mut sim6, pkt.view_of())
+        assert tsubasa_on_datagram_at(mut c6, dg.view_of(), now0)
+    }
+    assert c6.streams[0].datagrams_in.len() == 256u64
+    assert c6.stats.udp_datagrams_dropped == 4u64
+    assert c6.streams[0].datagram_bytes == 1024u64
+    let first_dg = tsubasa_udp_read(mut c6, uid)
+    assert first_dg is .Some(_)
+    let .Some(d0) = first_dg else { assert false; return }
+    assert d0.len() == 4u64 && d0[0] == 1u8
+}
+
+// ---------------------------------------------------------------------------
+// Wave 5.1 QA regression tests
+// ---------------------------------------------------------------------------
+
+pub fn tsubasa_test_inner_packets(sim: SimServer, pr: TsubasaPollResult) -> Vec<TsubasaInnerPacket> {
+    let out: Vec<TsubasaInnerPacket> = []
+    for i in 0..pr.datagrams.len() {
+        let ino = tsubasa_test_client_inner(sim, pr.datagrams[i].data.view_of())
+        if ino is .Some(pkt) {
+            out.push(pkt)
+        }
+    }
+    out
+}
+
+pub fn tsubasa_test_report_values_dg(sim: SimServer, dg: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let po = tsubasa_test_parse_client_outer(sim, dg)
+    if po is .Some(parsed) {
+        let fv = parsed.fields.view_of()
+        let pos = 0u64
+        while pos + 2u64 <= fv.len {
+            let tag = fv[pos]
+            if tag == 0u8 {
+                break
+            }
+            let l = fv[pos + 1u64].to_u64()
+            if pos + 2u64 + l > fv.len {
+                break
+            }
+            if tag == 0x01u8 {
+                out.push(tsubasa_test_copy(fv, pos + 2u64, pos + 2u64 + l))
+            }
+            pos = pos + 2u64 + l
+        }
+    }
+    out
+}
+
+pub fn tsubasa_test_report_values(sim: SimServer, pr: TsubasaPollResult) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for i in 0..pr.datagrams.len() {
+        let one = tsubasa_test_report_values_dg(sim, pr.datagrams[i].data.view_of())
+        for j in 0..one.len() {
+            out.push(tsubasa_test_copy(one[j].view_of(), 0u64, one[j].len()))
+        }
+    }
+    out
+}
+
+pub fn tsubasa_test_seen_entries(sim: SimServer, pr: TsubasaPollResult) -> Vec<(u8, u16)> {
+    let out: Vec<(u8, u16)> = []
+    for i in 0..pr.datagrams.len() {
+        let po = tsubasa_test_parse_client_outer(sim, pr.datagrams[i].data.view_of())
+        if po is .Some(parsed) {
+            let sv_opt = tsubasa_test_find_field(parsed.fields.view_of(), 0x02u8)
+            if sv_opt is .Some(sv) {
+                let vv = sv.view_of()
+                let n = sv.len() / 3u64
+                for k in 0..n {
+                    out.push((vv[k * 3u64], std.bytes.load_u16_be(vv, k * 3u64 + 1u64)))
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn tsubasa_test_server_outer_manual(sim: SimServer, frame_type: u8, content: [u8], fields: [u8], want_report: bool, path: u8, number: u64, pad_plain_to: u64) -> Vec<u8> {
+    let plain_opt = tsubasa_outer_build_plain(frame_type, content, fields, want_report, pad_plain_to)
+    if plain_opt is .None {
+        return []
+    }
+    let plain = plain_opt ?? []
+    tsubasa_outer_seal(sim.key_s2c, sim.session_id, path, number, plain.view_of()) ?? []
+}
+
+pub fn tsubasa_test_server_numbered(mut sim: SimServer, pn: u64, behind: u64, frames: [u8]) -> Vec<u8> {
+    let pkt = tsubasa_test_named_packet(pn, behind, frames)
+    sim_send_stream_payload(mut sim, pkt.view_of())
+}
+
+test "tsubasa golden wire vectors report field tally inner frames padding" {
+    // --- report field: exact 37-byte TLV body ---
+    let fb = std.bytes.Bytes.with_capacity(64u64)
+    tsubasa_field_push_report(mut fb, 3u8, 0x0102030405060708u64, 2u64, 41u64, 255u64, 300u32)
+    let fbytes = fb.view_of()
+    assert fbytes.len() == 39u64
+    assert std.enc.hex_str(fbytes) == "01250301020304050607080000000000000002000000000000002900000000000000ff0000012c"
+    let parsed_opt = tsubasa_parse_report_field(fbytes[2..39])
+    let .Some(rep) = parsed_opt else { assert false; return }
+    assert rep.path == 3u8
+    assert rep.counter == 0x0102030405060708u64
+    assert rep.packets == 2u64 && rep.bytes == 41u64
+    assert rep.received_at_us == 255u64 && rep.held_us == 300u32
+    // 41B body (old bug) rejected; 53B with came accepted; other lengths rejected.
+    let bad41: Vec<u8> = Vec.filled(41u64, 0u8)
+    assert tsubasa_parse_report_field(bad41.view_of()) is .None
+    let came53: Vec<u8> = Vec.filled(53u64, 0u8)
+    assert tsubasa_parse_report_field(came53.view_of()) is .Some(_)
+    let bad36: Vec<u8> = Vec.filled(36u64, 0u8)
+    assert tsubasa_parse_report_field(bad36.view_of()) is .None
+
+    // --- outer TALLY encode golden ---
+    let entries: Vec<TsubasaTallyEntry> = []
+    entries.push(TsubasaTallyEntry { first: 10u64, held_status: 0u64, held: 0u64, repairs: 0u64, complete: true })
+    entries.push(TsubasaTallyEntry { first: 15u64, held_status: 3u64, held: 2u64, repairs: 4u64, complete: false })
+    let tal = TsubasaTally { largest: 20u64, late: 4u64, gap: 2u64, flags: 0u64, more: false, entries: entries }
+    let tb = std.bytes.Bytes.with_capacity(64u64)
+    tsubasa_tally_encode(tal, mut tb)
+    let tb_bytes = tb.view_of()
+    assert std.enc.hex_str(tb_bytes) == "0d140402040a00050304"
+    let pt_opt = tsubasa_tally_parse(tb_bytes, 1u64)
+    let .Some((pt, pt_next)) = pt_opt else { assert false; return }
+    assert pt_next == tb_bytes.len && pt.largest == 20u64 && pt.late == 4u64 && pt.gap == 2u64
+    assert pt.entries.len() == 2u64 && pt.entries[0].first == 10u64 && pt.entries[0].complete
+    assert pt.entries[1].first == 15u64 && pt.entries[1].held == 2u64 && pt.entries[1].repairs == 4u64
+
+    // --- inner frame golden bytes ---
+    let fd = std.bytes.Bytes.with_capacity(32u64)
+    tsubasa_frame_push_data(mut fd, 1u64, 0u64, false, std.bytes.of_str("hi").view_of())
+    assert std.enc.hex_str(fd.view_of()) == "01000100026869"
+    let fop = std.bytes.Bytes.with_capacity(32u64)
+    tsubasa_frame_push_open(mut fop, 1u64, std.bytes.of_str("a:1").view_of())
+    assert std.enc.hex_str(fop.view_of()) == "050103613a31"
+    let fm = std.bytes.Bytes.with_capacity(8u64)
+    tsubasa_frame_push_member(mut fm, 0u64, 0u64)
+    assert std.enc.hex_str(fm.view_of()) == "0b0000"
+    // numbered packet pn=1 behind=0: PING + MEMBER(0,0)
+    let nfr = std.bytes.Bytes.with_capacity(16u64)
+    tsubasa_frame_push_ping(mut nfr)
+    tsubasa_frame_push_member(mut nfr, 0u64, 0u64)
+    let npkt = tsubasa_test_named_packet(1u64, 0u64, nfr.view_of())
+    assert std.enc.hex_str(npkt.view_of()) == "0100060b0000"
+    let parsed_pkt = tsubasa_parse_numbered_packet(npkt.view_of())
+    let .Some(pp) = parsed_pkt else { assert false; return }
+    assert pp.packet_number == 1u64 && pp.base == 1u64
+    assert pp.frames.len() == 2u64 && pp.frames[0].kind == 0x06u8 && pp.frames[1].kind == 0x0bu8
+
+    // --- outer frame padding + fields golden ---
+    let fields = std.bytes.Bytes.with_capacity(8u64)
+    tsubasa_field_push(mut fields, 0x77u8, [0xaau8, 0xbbu8])
+    let plain_opt = tsubasa_outer_build_plain(0x00u8, [], fields.view_of(), false, 8u64)
+    let .Some(plain) = plain_opt else { assert false; return }
+    assert plain.len() == 8u64
+    assert std.enc.hex_str(plain.view_of()) == "80007702aabb0004"
+    let op = tsubasa_outer_parse_plain(plain.view_of())
+    let .Some(parsed_plain) = op else { assert false; return }
+    assert parsed_plain.frame_type == 0x00u8 && !parsed_plain.want_report
+    assert parsed_plain.fields.len() == 4u64
+    assert tsubasa_test_find_field(parsed_plain.fields.view_of(), 0x77u8) is .Some(_)
+}
+
+test "tsubasa malformed values and authenticated malformed packets rejected without trap" {
+    // Direct TALLY malformed values: u64::MAX largest, invalid late/gap, entry bounds.
+    let t1 = std.bytes.Bytes.with_capacity(32u64)
+    tsubasa_varint_push(mut t1, 0xffffffffffffffffu64)
+    tsubasa_varint_push(mut t1, 0u64)
+    tsubasa_varint_push(mut t1, 0u64)
+    tsubasa_varint_push(mut t1, 0u64)
+    assert tsubasa_tally_parse(t1.view_of(), 0u64) is .None
+    // largest=10, late=12 (> largest+1)
+    let t2 = std.bytes.Bytes.with_capacity(32u64)
+    tsubasa_varint_push(mut t2, 10u64)
+    tsubasa_varint_push(mut t2, 12u64)
+    tsubasa_varint_push(mut t2, 0u64)
+    tsubasa_varint_push(mut t2, 0u64)
+    assert tsubasa_tally_parse(t2.view_of(), 0u64) is .None
+    // entry first==0 (largest=10, delta=10, status=0)
+    let t3 = std.bytes.Bytes.with_capacity(32u64)
+    tsubasa_varint_push(mut t3, 10u64)
+    tsubasa_varint_push(mut t3, 0u64)
+    tsubasa_varint_push(mut t3, 0u64)
+    tsubasa_varint_push(mut t3, 2u64)
+    tsubasa_varint_push(mut t3, 10u64)
+    tsubasa_varint_push(mut t3, 0u64)
+    assert tsubasa_tally_parse(t3.view_of(), 0u64) is .None
+    // entries first=10 then first=11 (> largest=10)
+    let t4 = std.bytes.Bytes.with_capacity(32u64)
+    tsubasa_varint_push(mut t4, 10u64)
+    tsubasa_varint_push(mut t4, 0u64)
+    tsubasa_varint_push(mut t4, 0u64)
+    tsubasa_varint_push(mut t4, 4u64)
+    tsubasa_varint_push(mut t4, 0u64)
+    tsubasa_varint_push(mut t4, 0u64)
+    tsubasa_varint_push(mut t4, 1u64)
+    tsubasa_varint_push(mut t4, 0u64)
+    assert tsubasa_tally_parse(t4.view_of(), 0u64) is .None
+    // 33 entries rejected
+    let t5 = std.bytes.Bytes.with_capacity(16u64)
+    tsubasa_varint_push(mut t5, 10u64)
+    tsubasa_varint_push(mut t5, 0u64)
+    tsubasa_varint_push(mut t5, 0u64)
+    tsubasa_varint_push(mut t5, 66u64)
+    assert tsubasa_tally_parse(t5.view_of(), 0u64) is .None
+
+    // Direct inner frame/packet rejects (no trap on huge pn/offset/repair values).
+    let huge_pn = std.bytes.Bytes.with_capacity(16u64)
+    tsubasa_varint_push(mut huge_pn, 0xffffffffffffffffu64)
+    tsubasa_varint_push(mut huge_pn, 0u64)
+    tsubasa_frame_push_ping(mut huge_pn)
+    assert tsubasa_parse_inner_packet(huge_pn.view_of()) is .None
+    // pn=5, behind=0 => base=5; MEMBER(0,4) => first=1 < base
+    let mb_bad = std.bytes.Bytes.with_capacity(16u64)
+    tsubasa_frame_push_member(mut mb_bad, 0u64, 4u64)
+    assert tsubasa_parse_inner_packet(tsubasa_test_named_packet(5u64, 0u64, mb_bad.view_of()).view_of()) is .None
+    // index > pn - first (pn=5 behind4 base1, MEMBER index5 back4)
+    let mb_bad2 = std.bytes.Bytes.with_capacity(16u64)
+    tsubasa_frame_push_member(mut mb_bad2, 5u64, 4u64)
+    assert tsubasa_parse_inner_packet(tsubasa_test_named_packet(5u64, 4u64, mb_bad2.view_of()).view_of()) is .None
+    // DATA offset overflow: UINT64_MAX + len 1
+    let d_ov = std.bytes.Bytes.with_capacity(32u64)
+    d_ov.push_byte(0x01u8)
+    d_ov.push_byte(0u8)
+    tsubasa_varint_push(mut d_ov, 1u64)
+    tsubasa_varint_push(mut d_ov, 0xffffffffffffffffu64)
+    tsubasa_varint_push(mut d_ov, 1u64)
+    d_ov.push_byte(0x61u8)
+    let d_ov_pkt = tsubasa_test_named_packet(1u64, 0u64, d_ov.view_of())
+    assert tsubasa_parse_inner_packet(d_ov_pkt.view_of()) is .None
+    // REPAIR future/oversized bounds: pn=5
+    let r_future = std.bytes.Bytes.with_capacity(64u64)
+    tsubasa_frame_push_repair(mut r_future, 6u64, 0u64, 1u64, 1u32, [0u8, 0u8, 0u8, 0u8])
+    assert tsubasa_parse_inner_packet(tsubasa_test_named_packet(5u64, 0u64, r_future.view_of()).view_of()) is .None
+    let r_span = std.bytes.Bytes.with_capacity(64u64)
+    tsubasa_frame_push_repair(mut r_span, 1u64, 4u64, 1u64, 1u32, [0u8, 0u8, 0u8, 0u8])
+    assert tsubasa_parse_inner_packet(tsubasa_test_named_packet(5u64, 0u64, r_span.view_of()).view_of()) is .None
+    let r_same = std.bytes.Bytes.with_capacity(64u64)
+    tsubasa_frame_push_repair(mut r_same, 5u64, 0u64, 1u64, 1u32, [0u8, 0u8, 0u8, 0u8])
+    assert tsubasa_parse_inner_packet(tsubasa_test_named_packet(5u64, 0u64, r_same.view_of()).view_of()) is .None
+    let r_cnt = std.bytes.Bytes.with_capacity(64u64)
+    tsubasa_frame_push_repair(mut r_cnt, 1u64, 2u64, 4u64, 1u32, [0u8, 0u8, 0u8, 0u8])
+    assert tsubasa_parse_inner_packet(tsubasa_test_named_packet(5u64, 0u64, r_cnt.view_of()).view_of()) is .None
+    // LAST_REPAIR with back24=1 pn3 first2 span1 => first+span=3 == pn => reject
+    let lr = std.bytes.Bytes.with_capacity(32u64)
+    lr.push_byte(0x1cu8)
+    lr.push_u24_be(1u32)
+    lr.push_u16_be(1u16)
+    lr.push_byte(0u8)
+    lr.push_u16_be(1u16)
+    lr.push_byte(0u8)
+    lr.push_byte(0u8)
+    let lr_pkt = tsubasa_test_named_packet(3u64, 0u64, lr.view_of())
+    assert tsubasa_parse_inner_packet(lr_pkt.view_of()) is .None
+    // LAST with first < base: pn=5, behind=0 base=5, LAST back=4 => first=1<5
+    let last_bad = std.bytes.Bytes.with_capacity(32u64)
+    last_bad.push_byte(0x18u8)
+    tsubasa_varint_push(mut last_bad, 1u64)
+    tsubasa_varint_push(mut last_bad, 0u64)
+    last_bad.push_byte(0u8)
+    last_bad.push_u16_be(4u16)
+    let last_pkt = tsubasa_test_named_packet(5u64, 0u64, last_bad.view_of())
+    assert tsubasa_parse_inner_packet(last_pkt.view_of()) is .None
+
+    // Authenticated outer malformed packets rejected without trap.
+    let now0 = 1_700_000_000_000_000_000u64
+    let psk = tsubasa_test_psk()
+    let cfg = TsubasaConfig.default(psk)
+    let c = tsubasa_client_new(cfg, tsubasa_test_key(40u8))?
+    let sim = SimServer.new(psk, 60u64)
+    assert tsubasa_client_start(mut c, now0)
+    assert tsubasa_test_establish(mut c, mut sim, now0)
+    // malformed TALLY in report prefix (largest=u64::MAX)
+    let bad_tally_pkt = std.bytes.Bytes.with_capacity(32u64)
+    bad_tally_pkt.push_byte(0u8)
+    tsubasa_varint_push(mut bad_tally_pkt, 10u64)
+    bad_tally_pkt.push_byte(0x0du8)
+    tsubasa_varint_push(mut bad_tally_pkt, 0xffffffffffffffffu64)
+    tsubasa_varint_push(mut bad_tally_pkt, 0u64)
+    tsubasa_varint_push(mut bad_tally_pkt, 0u64)
+    tsubasa_varint_push(mut bad_tally_pkt, 0u64)
+    let dg_t = sim_send_stream_payload(mut sim, bad_tally_pkt.view_of())
+    let mal0 = c.stats.rx_malformed
+    assert !tsubasa_on_datagram_at(mut c, dg_t.view_of(), now0)
+    assert c.stats.rx_malformed == mal0 + 1u64
+    // empty numbered inner packet (no frames) rejected
+    let empty_num = tsubasa_test_named_packet(1u64, 0u64, [])
+    assert tsubasa_parse_inner_packet(empty_num.view_of()) is .None
+    let empty_num_dg = sim_send_stream_payload(mut sim, empty_num.view_of())
+    let mal_e = c.stats.rx_malformed
+    assert !tsubasa_on_datagram_at(mut c, empty_num_dg.view_of(), now0)
+    assert c.stats.rx_malformed == mal_e + 1u64
+    // pn near u64::MAX
+    let dg_h1 = sim_send_stream_payload(mut sim, huge_pn.view_of())
+    assert !tsubasa_on_datagram_at(mut c, dg_h1.view_of(), now0)
+    // MEMBER first<base authenticated
+    let dg_mb = sim_send_stream_payload(mut sim, tsubasa_test_named_packet(5u64, 0u64, mb_bad.view_of()).view_of())
+    assert !tsubasa_on_datagram_at(mut c, dg_mb.view_of(), now0)
+    // future REPAIR authenticated
+    let dg_rf = sim_send_stream_payload(mut sim, tsubasa_test_named_packet(5u64, 0u64, r_future.view_of()).view_of())
+    assert !tsubasa_on_datagram_at(mut c, dg_rf.view_of(), now0)
+    assert tsubasa_client_phase(c) == .Established
+}
+
+test "tsubasa outer report counter path sealed bytes and path aware inbound" {
+    let now0 = 1_700_000_000_000_000_000u64
+    let psk = tsubasa_test_psk()
+    let cfg = TsubasaConfig.default(psk)
+    let c = tsubasa_client_new(cfg, tsubasa_test_key(41u8))?
+    let sim = SimServer.new(psk, 61u64)
+    assert tsubasa_client_start(mut c, now0)
+    assert tsubasa_test_establish(mut c, mut sim, now0)
+
+    // path 0 packet number 7 (plaintext 1B keepalive, sealed len 29)
+    let dg0 = tsubasa_test_server_outer_manual(sim, 0x03u8, [], [], false, 0u8, 7u64, 0u64)
+    assert tsubasa_on_datagram_at(mut c, dg0.view_of(), now0)
+    // path 3 packet number 42; path-aware rejects wrong bound path without consuming the packet
+    let dg3a = tsubasa_test_server_outer_manual(sim, 0x03u8, [], [], false, 3u8, 42u64, 0u64)
+    assert !tsubasa_on_datagram_on_path_at(mut c, dg3a.view_of(), 2u8, now0)
+    assert !tsubasa_on_datagram_on_path_at(mut c, dg3a.view_of(), 0u8, now0)
+    assert tsubasa_on_datagram_on_path_at(mut c, dg3a.view_of(), 3u8, now0)
+    // path-aware handshake path restriction is covered by API; path 3 packet with want_report
+    let dg3b = tsubasa_test_server_outer_manual(sim, 0x03u8, [], [], true, 3u8, 44u64, 0u64)
+    assert tsubasa_on_datagram_on_path_at(mut c, dg3b.view_of(), 3u8, now0)
+    let pr = tsubasa_poll(mut c, now0)
+    let rvals = tsubasa_test_report_values(sim, pr)
+    assert rvals.len() == 2u64
+    let mut_found0 = false
+    let mut_found3 = false
+    for i in 0..rvals.len() {
+        assert rvals[i].len() == 37u64
+        let rp_opt = tsubasa_parse_report_field(rvals[i].view_of())
+        let .Some(rp) = rp_opt else { assert false; return }
+        if rp.path == 0u8 {
+            assert rp.counter == 7u64
+            assert rp.packets == 1u64 && rp.bytes == 29u64
+            mut_found0 = true
+        } else if rp.path == 3u8 {
+            assert rp.counter == 0x030000000000002cu64
+            assert rp.packets == 2u64 && rp.bytes == 58u64
+            mut_found3 = true
+        }
+    }
+    assert mut_found0 && mut_found3
+
+    // 41-byte report field rejected as malformed.
+    let fb = std.bytes.Bytes.with_capacity(64u64)
+    fb.push_byte(0x01u8)
+    fb.push_byte(41u8)
+    for _i in 0..41u64 {
+        fb.push_byte(0u8)
+    }
+    let bad_dg = tsubasa_test_server_outer_manual(sim, 0x03u8, [], fb.view_of(), false, 0u8, 8u64, 0u64)
+    let mal_before = c.stats.rx_malformed
+    assert !tsubasa_on_datagram_at(mut c, bad_dg.view_of(), now0)
+    assert c.stats.rx_malformed == mal_before + 1u64
+
+    // Inbound oversized datagram rejected before unwrap/copy.
+    let huge: Vec<u8> = Vec.filled(TSUBASA_MAX_DATAGRAM_WIRE + 1u64, 0u8)
+    let mal2 = c.stats.rx_malformed
+    assert !tsubasa_on_datagram_at(mut c, huge.view_of(), now0)
+    assert c.stats.rx_malformed == mal2 + 1u64
+}
+
+test "tsubasa packet window base advance clears hole and drops old stripes" {
+    let now0 = 1_700_000_000_000_000_000u64
+    let psk = tsubasa_test_psk()
+    let cfg = TsubasaConfig.default(psk)
+    let c = tsubasa_client_new(cfg, tsubasa_test_key(42u8))?
+    let sim = SimServer.new(psk, 62u64)
+    assert tsubasa_client_start(mut c, now0)
+    assert tsubasa_test_establish(mut c, mut sim, now0)
+    // pn1 behind0 base1; pn3 behind2 base1 (hole at pn2); both MEMBER(0,0) single-source stripes
+    let mfr = std.bytes.Bytes.with_capacity(8u64)
+    tsubasa_frame_push_member(mut mfr, 0u64, 0u64)
+    let dg1 = tsubasa_test_server_numbered(mut sim, 1u64, 0u64, mfr.view_of())
+    assert tsubasa_on_datagram_at(mut c, dg1.view_of(), now0)
+    let dg3 = tsubasa_test_server_numbered(mut sim, 3u64, 2u64, mfr.view_of())
+    assert tsubasa_on_datagram_at(mut c, dg3.view_of(), now0)
+    assert c.pktwin.next == 2u64 && c.pktwin.largest == 3u64
+    assert c.stripes.len() == 2u64
+    let pr1 = tsubasa_poll(mut c, now0 + 6_000_000u64)
+    let pk1 = tsubasa_test_inner_packets(sim, pr1)
+    let mut_found_t1 = false
+    for i in 0..pk1.len() {
+        if pk1[i].has_report {
+            let r = pk1[i].reports[0]
+            match r.tally {
+                .Some(t) => {
+                    assert t.largest == 3u64
+                    assert t.late == 2u64 && t.gap == 2u64
+                    assert t.entries.len() == 2u64
+                    mut_found_t1 = true
+                },
+                .None => {},
+            }
+        }
+    }
+    assert mut_found_t1
+    // pn4 behind1 base3 advances receiver base to 3: skips pn2 hole, next -> 5, drops stripe first=1
+    let dg4 = tsubasa_test_server_numbered(mut sim, 4u64, 1u64, mfr.view_of())
+    assert tsubasa_on_datagram_at(mut c, dg4.view_of(), now0 + 7_000_000u64)
+    assert c.pktwin.base == 3u64
+    assert c.pktwin.next == 5u64 && c.pktwin.largest == 4u64
+    let mut_has1 = false
+    let mut_has3 = false
+    let mut_has4 = false
+    for i in 0..c.stripes.len() {
+        if c.stripes[i].first == 1u64 { mut_has1 = true }
+        if c.stripes[i].first == 3u64 { mut_has3 = true }
+        if c.stripes[i].first == 4u64 { mut_has4 = true }
+    }
+    assert !mut_has1 && mut_has3 && mut_has4
+    let pr2 = tsubasa_poll(mut c, now0 + 13_000_000u64)
+    let pk2 = tsubasa_test_inner_packets(sim, pr2)
+    let mut_found_t2 = false
+    for i in 0..pk2.len() {
+        if pk2[i].has_report {
+            let r = pk2[i].reports[0]
+            match r.tally {
+                .Some(t) => {
+                    assert t.largest == 4u64
+                    assert t.late == 0u64 && t.gap == 0u64
+                    assert t.entries.len() == 2u64
+                    assert t.entries[0].first == 3u64 && t.entries[1].first == 4u64
+                    mut_found_t2 = true
+                },
+                .None => {},
+            }
+        }
+    }
+    assert mut_found_t2
+}
+
+test "tsubasa sequential streams auto reap over 256 and explicit release" {
+    let now0 = 1_700_000_000_000_000_000u64
+    let psk = tsubasa_test_psk()
+    let cfg = TsubasaConfig.default(psk)
+    let c = tsubasa_client_new(cfg, tsubasa_test_key(43u8))?
+    let sim = SimServer.new(psk, 63u64)
+    assert tsubasa_client_start(mut c, now0)
+    assert tsubasa_test_establish(mut c, mut sim, now0)
+    let now = now0 + 1_000_000u64
+    let seq = 0u64
+    while seq < 270u64 {
+        let id = tsubasa_open_tcp(mut c, "seq.test:80", now)?
+        let msg = [0x41u8, (seq % 26u64).to_u8() + 0x61u8]
+        let _ = tsubasa_stream_write(mut c, id, msg, now)?
+        tsubasa_stream_fin(mut c, id, now)?
+        let got: Vec<u8> = []
+        let eof = false
+        let tries = 0u64
+        while tries < 40u64 && !eof {
+            now += 2_000_000u64
+            let _ = tsubasa_test_pump(mut c, mut sim, now)
+            let rr = tsubasa_stream_read(mut c, id, 100u64, now)?
+            for k in 0..rr.data.len() { got.push(rr.data[k]) }
+            if rr.eof { eof = true }
+            tries += 1u64
+        }
+        assert eof && got.len() == 2u64 && got[0] == 0x41u8 && got[1] == msg[1]
+        // wait for auto-reap (no pending unacked for this stream)
+        let rtries = 0u64
+        while rtries < 30u64 && tsubasa_client_stream_target(c, id) is .Some(_) {
+            now += 5_000_000u64
+            let _ = tsubasa_test_pump(mut c, mut sim, now)
+            rtries += 1u64
+        }
+        assert tsubasa_client_stream_target(c, id) is .None
+        assert tsubasa_client_stream_count(c) == 0u64
+        seq += 1u64
+    }
+    // explicit release and reset tombstone preservation across polls
+    let rid = tsubasa_open_tcp(mut c, "rel.test:80", now)?
+    let _ = tsubasa_stream_write(mut c, rid, std.bytes.of_str("rel-data").view_of(), now)?
+    assert tsubasa_stream_release(mut c, rid)
+    assert tsubasa_client_stream_target(c, rid) is .None
+    assert !tsubasa_stream_release(mut c, rid)
+    let sid = tsubasa_open_tcp(mut c, "tomb.test:80", now)?
+    let rfr = std.bytes.Bytes.with_capacity(16u64)
+    tsubasa_frame_push_reset(mut rfr, sid, 5u8)
+    tsubasa_frame_push_member(mut rfr, 0u64, 0u64)
+    // use a fresh high server pn not previously seen; token already captured during establish
+    let rpn = sim.srv_next_pn + 5u64
+    let dgr = sim_send_stream_payload(mut sim, tsubasa_test_named_packet(rpn, 0u64, rfr.view_of()).view_of())
+    assert tsubasa_on_datagram_at(mut c, dgr.view_of(), now)
+    let _ = tsubasa_poll(mut c, now)
+    assert tsubasa_client_stream_reset_code(c, sid) is .Some(5u8)
+    let rr2 = tsubasa_stream_read(mut c, sid, 10u64, now)?
+    assert rr2.reset && rr2.reset_code == 5u8
+    assert tsubasa_client_stream_reset_code(c, sid) is .None
+}
+
+test "tsubasa flow control udp send window and reset credit replenishment" {
+    let now0 = 1_700_000_000_000_000_000u64
+    let psk = tsubasa_test_psk()
+    // --- UDP send window: WINDOWS(50, 100) ---
+    let cfg = TsubasaConfig.default(psk)
+    let c = tsubasa_client_new(cfg, tsubasa_test_key(44u8))?
+    let sim = SimServer.new(psk, 64u64)
+    assert tsubasa_client_start(mut c, now0)
+    assert tsubasa_test_establish(mut c, mut sim, now0)
+    let wf = std.bytes.Bytes.with_capacity(32u64)
+    tsubasa_frame_push_windows(mut wf, 50u64, 100u64)
+    tsubasa_frame_push_member(mut wf, 0u64, 0u64)
+    let dgw = tsubasa_test_server_numbered(mut sim, 1u64, 0u64, wf.view_of())
+    assert tsubasa_on_datagram_at(mut c, dgw.view_of(), now0)
+    let uid = tsubasa_open_udp(mut c, "flow-udp.test", 53u16, now0)?
+    let d100 = tsubasa_test_pattern(100u64, 1u64, 0u64)
+    let res100 = try { let _ = tsubasa_udp_send(mut c, uid, d100.view_of(), now0)?; true } catch { TsubasaError.WindowExceeded {} => false, e => fail e }
+    assert !res100
+    assert c.stats.udp_datagrams_tx == 0u64
+    let d40 = tsubasa_test_pattern(40u64, 1u64, 0u64)
+    let _ = tsubasa_udp_send(mut c, uid, d40.view_of(), now0)?
+    let d20 = tsubasa_test_pattern(20u64, 1u64, 0u64)
+    let res20 = try { let _ = tsubasa_udp_send(mut c, uid, d20.view_of(), now0)?; true } catch { TsubasaError.WindowExceeded {} => false, e => fail e }
+    assert !res20
+    // stream credit raises stream limit to 200 but conn limit stays 100 => 20 bytes fits (off 40..60)
+    let cf = std.bytes.Bytes.with_capacity(32u64)
+    tsubasa_frame_push_credit(mut cf, uid, 200u64)
+    tsubasa_frame_push_member(mut cf, 0u64, 0u64)
+    let dgc = tsubasa_test_server_numbered(mut sim, 2u64, 0u64, cf.view_of())
+    assert tsubasa_on_datagram_at(mut c, dgc.view_of(), now0)
+    let _ = tsubasa_udp_send(mut c, uid, d20.view_of(), now0)?
+    let d50 = tsubasa_test_pattern(50u64, 1u64, 0u64)
+    let res50 = try { let _ = tsubasa_udp_send(mut c, uid, d50.view_of(), now0)?; true } catch { TsubasaError.WindowExceeded {} => false, e => fail e }
+    assert !res50
+    // connection credit raises conn limit to 300 -> offset 60 + 50 <= 300
+    let cf2 = std.bytes.Bytes.with_capacity(32u64)
+    tsubasa_frame_push_credit(mut cf2, 0u64, 300u64)
+    tsubasa_frame_push_member(mut cf2, 0u64, 0u64)
+    let dgc2 = tsubasa_test_server_numbered(mut sim, 3u64, 0u64, cf2.view_of())
+    assert tsubasa_on_datagram_at(mut c, dgc2.view_of(), now0)
+    let _ = tsubasa_udp_send(mut c, uid, d50.view_of(), now0)?
+    assert c.stats.udp_datagrams_tx == 3u64
+    // rejected datagrams never emitted
+    let pr_u = tsubasa_poll(mut c, now0)
+    let mut_dgram_frames = 0u64
+    for i in 0..pr_u.datagrams.len() {
+        let ino = tsubasa_test_client_inner(sim, pr_u.datagrams[i].data.view_of())
+        if ino is .Some(pkt) {
+            for j in 0..pkt.frames.len() {
+                if pkt.frames[j].kind == 0x0au8 { mut_dgram_frames += 1u64 }
+            }
+        }
+    }
+    assert mut_dgram_frames == 3u64
+
+    // --- RESET after buffered unread data emits stream + connection CREDIT ---
+    let mut_cfg2 = TsubasaConfig.default(psk)
+    mut_cfg2.conn_window = 256u64 * 1024u64
+    mut_cfg2.stream_window = 256u64 * 1024u64
+    let c2 = tsubasa_client_new(mut_cfg2, tsubasa_test_key(45u8))?
+    let sim2 = SimServer.new(psk, 65u64)
+    assert tsubasa_client_start(mut c2, now0)
+    assert tsubasa_test_establish(mut c2, mut sim2, now0)
+    let id2 = tsubasa_open_tcp(mut c2, "credit-reset.test:80", now0)?
+    let srv_pn = 1u64
+    let off = 0u64
+    let chunk = tsubasa_test_pattern(2048u64, 3u64, 7u64)
+    while off < 40960u64 {
+        let fr = std.bytes.Bytes.with_capacity(2100u64)
+        tsubasa_frame_push_data(mut fr, id2, off, false, chunk.view_of())
+        tsubasa_frame_push_member(mut fr, 0u64, 0u64)
+        let dg = tsubasa_test_server_numbered(mut sim2, srv_pn, 0u64, fr.view_of())
+        assert tsubasa_on_datagram_at(mut c2, dg.view_of(), now0)
+        srv_pn += 1u64
+        off += 2048u64
+    }
+    assert tsubasa_client_stream_buffered(c2, id2) == 40960u64
+    let rfr = std.bytes.Bytes.with_capacity(16u64)
+    tsubasa_frame_push_reset(mut rfr, id2, 1u8)
+    tsubasa_frame_push_member(mut rfr, 0u64, 0u64)
+    let dgr = tsubasa_test_server_numbered(mut sim2, srv_pn, 0u64, rfr.view_of())
+    assert tsubasa_on_datagram_at(mut c2, dgr.view_of(), now0)
+    let pr_c = tsubasa_poll(mut c2, now0)
+    let pk_c = tsubasa_test_inner_packets(sim2, pr_c)
+    let mut_stream_credit = false
+    let mut_conn_credit = false
+    let expected_limit = 40960u64 + 262144u64
+    for i in 0..pk_c.len() {
+        for j in 0..pk_c[i].frames.len() {
+            let f = pk_c[i].frames[j]
+            if f.kind == 0x03u8 && f.limit == expected_limit {
+                if f.stream_id == id2 { mut_stream_credit = true }
+                if f.stream_id == 0u64 { mut_conn_credit = true }
+            }
+        }
+    }
+    assert mut_stream_credit && mut_conn_credit
+    assert c2.stats.flow_credit_tx >= 2u64
+    assert tsubasa_client_stream_count(c2) == 0u64
+}
+
+test "tsubasa declaration version gating interval zero and 3200 byte report trigger" {
+    let now0 = 1_700_000_000_000_000_000u64
+    let psk = tsubasa_test_psk()
+    let cfg = TsubasaConfig.default(psk)
+    let c = tsubasa_client_new(cfg, tsubasa_test_key(46u8))?
+    let sim = SimServer.new(psk, 66u64)
+    assert tsubasa_client_start(mut c, now0)
+    assert tsubasa_test_establish(mut c, mut sim, now0)
+
+    // sizes v5 applied, seen echoes v5
+    let f5 = std.bytes.Bytes.with_capacity(16u64)
+    tsubasa_field_push_sizes(mut f5, 5u16, 100u16, 200u16, 300u16)
+    let d5 = sim_send_outer_frame(mut sim, 0x03u8, [], f5.view_of(), false, 0u8)
+    assert tsubasa_on_datagram_at(mut c, d5.view_of(), now0)
+    assert c.peer_sizes_version == 5u16
+    assert c.peer_sizes_low == 100u64 && c.peer_sizes_high == 200u64 && c.peer_sizes_largest == 300u64
+    let pr_s5 = tsubasa_poll(mut c, now0)
+    let seen5 = tsubasa_test_seen_entries(sim, pr_s5)
+    let mut_found_v5 = false
+    for i in 0..seen5.len() {
+        if seen5[i].0 == 0x11u8 && seen5[i].1 == 5u16 { mut_found_v5 = true }
+    }
+    assert mut_found_v5
+    // sizes v4 older: ignored for values; seen echoes the latest declared version (v5)
+    let f4 = std.bytes.Bytes.with_capacity(16u64)
+    tsubasa_field_push_sizes(mut f4, 4u16, 400u16, 500u16, 600u16)
+    let d4 = sim_send_outer_frame(mut sim, 0x03u8, [], f4.view_of(), false, 0u8)
+    assert tsubasa_on_datagram_at(mut c, d4.view_of(), now0)
+    assert c.peer_sizes_version == 5u16
+    assert c.peer_sizes_low == 100u64 && c.peer_sizes_largest == 300u64
+    let pr_s4 = tsubasa_poll(mut c, now0)
+    let seen4 = tsubasa_test_seen_entries(sim, pr_s4)
+    let mut_found_latest = false
+    for i in 0..seen4.len() {
+        if seen4[i].0 == 0x11u8 && seen4[i].1 == 5u16 { mut_found_latest = true }
+    }
+    assert mut_found_latest
+    // sizes v6 newer: applied
+    let f6 = std.bytes.Bytes.with_capacity(16u64)
+    tsubasa_field_push_sizes(mut f6, 6u16, 700u16, 800u16, 900u16)
+    let d6 = sim_send_outer_frame(mut sim, 0x03u8, [], f6.view_of(), false, 0u8)
+    assert tsubasa_on_datagram_at(mut c, d6.view_of(), now0)
+    assert c.peer_sizes_version == 6u16 && c.peer_sizes_largest == 900u64
+
+    // reports wanted v2 interval 0 disables periodic reports
+    let rw0 = std.bytes.Bytes.with_capacity(16u64)
+    tsubasa_field_push_reports_wanted(mut rw0, 2u16, 0u32)
+    let d_rw0 = sim_send_outer_frame(mut sim, 0x03u8, [], rw0.view_of(), false, 0u8)
+    assert tsubasa_on_datagram_at(mut c, d_rw0.view_of(), now0)
+    assert c.report_interval_us == 0u32
+    // receive plain keepalive: no periodic report while interval=0
+    let d_plain = sim_send_outer_frame(mut sim, 0x03u8, [], [], false, 0u8)
+    assert tsubasa_on_datagram_at(mut c, d_plain.view_of(), now0)
+    let pr_none = tsubasa_poll(mut c, now0 + 1_000_000_000u64)
+    let rv_none = tsubasa_test_report_values(sim, pr_none)
+    assert rv_none.len() == 0u64
+    // want_report forces report
+    let d_want = sim_send_outer_frame(mut sim, 0x03u8, [], [], true, 0u8)
+    assert tsubasa_on_datagram_at(mut c, d_want.view_of(), now0 + 1_100_000_000u64)
+    let pr_want = tsubasa_poll(mut c, now0 + 1_100_000_000u64)
+    let rv_want = tsubasa_test_report_values(sim, pr_want)
+    assert rv_want.len() >= 1u64
+    // reports wanted v3 interval 10ms applies; next packet triggers at +10ms
+    let rw3 = std.bytes.Bytes.with_capacity(16u64)
+    tsubasa_field_push_reports_wanted(mut rw3, 3u16, 10_000u32)
+    let d_rw3 = sim_send_outer_frame(mut sim, 0x03u8, [], rw3.view_of(), false, 0u8)
+    assert tsubasa_on_datagram_at(mut c, d_rw3.view_of(), now0 + 1_200_000_000u64)
+    assert c.report_interval_us == 10_000u32
+    // flush the report for d_rw3 itself (new interval already elapsed vs last report)
+    let _ = tsubasa_poll(mut c, now0 + 1_200_000_000u64)
+    let t_a = now0 + 1_201_000_000u64
+    let d_p2 = sim_send_outer_frame(mut sim, 0x03u8, [], [], false, 0u8)
+    assert tsubasa_on_datagram_at(mut c, d_p2.view_of(), t_a)
+    let pr_early = tsubasa_poll(mut c, t_a + 1_000_000u64)
+    let rv_early = tsubasa_test_report_values(sim, pr_early)
+    assert rv_early.len() == 0u64
+    let pr_late = tsubasa_poll(mut c, t_a + 10_000_000u64)
+    let rv_late = tsubasa_test_report_values(sim, pr_late)
+    assert rv_late.len() >= 1u64
+
+    // 3200B threshold triggers report even with interval disabled
+    let c2 = tsubasa_client_new(cfg, tsubasa_test_key(47u8))?
+    let sim2 = SimServer.new(psk, 67u64)
+    assert tsubasa_client_start(mut c2, now0)
+    assert tsubasa_test_establish(mut c2, mut sim2, now0)
+    let rw0b = std.bytes.Bytes.with_capacity(16u64)
+    tsubasa_field_push_reports_wanted(mut rw0b, 1u16, 0u32)
+    let d_rw0b = sim_send_outer_frame(mut sim2, 0x03u8, [], rw0b.view_of(), false, 0u8)
+    assert tsubasa_on_datagram_at(mut c2, d_rw0b.view_of(), now0)
+    assert c2.report_interval_us == 0u32
+    // three padded keepalives: plaintext 1100 => sealed 1128 each, total 3384 >= 3200
+    for k in 0..3u64 {
+        let dg_big = tsubasa_test_server_outer_manual(sim2, 0x03u8, [], [], false, 0u8, 20u64 + k, 1100u64)
+        assert dg_big.len() == 1128u64
+        assert tsubasa_on_datagram_at(mut c2, dg_big.view_of(), now0)
+        if k < 2u64 {
+            let pr_mid = tsubasa_poll(mut c2, now0 + (k + 1u64) * 1_000_000u64)
+            let rv_mid = tsubasa_test_report_values(sim2, pr_mid)
+            assert rv_mid.len() == 0u64
+        }
+    }
+    let pr_big = tsubasa_poll(mut c2, now0 + 5_000_000u64)
+    let rv_big = tsubasa_test_report_values(sim2, pr_big)
+    assert rv_big.len() == 1u64
+    let rb_opt = tsubasa_parse_report_field(rv_big[0].view_of())
+    let .Some(rb) = rb_opt else { assert false; return }
+    assert rb.packets == 4u64 && rb.bytes == 3423u64 && rb.path == 0u8
+}
+
+test "tsubasa config validation timestamp window emit failure and shared timestamp rejection" {
+    let now0 = 1_700_000_000_000_000_000u64
+    let psk = tsubasa_test_psk()
+    // impossible avoid windows rejected
+    let mut_bad1 = TsubasaConfig.default(psk)
+    mut_bad1.avoid_enabled = true
+    mut_bad1.avoid_low = 100u64
+    mut_bad1.avoid_high = 500u64
+    let bad1 = try { let _ = tsubasa_client_new(mut_bad1, tsubasa_test_key(48u8))?; false } catch { TsubasaError.BadConfig {} => true, e => fail e }
+    assert bad1
+    let mut_bad2 = TsubasaConfig.default(psk)
+    mut_bad2.avoid_enabled = true
+    mut_bad2.avoid_low = 20u64
+    mut_bad2.avoid_high = 1452u64
+    let bad2 = try { let _ = tsubasa_client_new(mut_bad2, tsubasa_test_key(48u8))?; false } catch { TsubasaError.BadConfig {} => true, e => fail e }
+    assert bad2
+    let mut_ok = TsubasaConfig.default(psk)
+    mut_ok.avoid_enabled = true
+    mut_ok.avoid_low = 300u64
+    mut_ok.avoid_high = 400u64
+    let _ = tsubasa_client_new(mut_ok, tsubasa_test_key(48u8))?
+
+    // Handshake timestamp ±120s rejection: stale and future ignored, valid accepted.
+    let cfg = TsubasaConfig.default(psk)
+    let c = tsubasa_client_new(cfg, tsubasa_test_key(49u8))?
+    let sim = SimServer.new(psk, 69u64)
+    assert tsubasa_client_start(mut c, now0)
+    let pr = tsubasa_poll(mut c, now0)
+    let init = pr.datagrams[0].data
+    let resp_stale = sim_handle_init(mut sim, init.view_of(), now0 - 121_000_000_000u64) ?? []
+    assert !tsubasa_on_datagram_at(mut c, resp_stale.view_of(), now0)
+    assert tsubasa_client_phase(c) == .Handshaking
+    let resp_future = sim_handle_init(mut sim, init.view_of(), now0 + 121_000_000_000u64) ?? []
+    assert !tsubasa_on_datagram_at(mut c, resp_future.view_of(), now0)
+    assert tsubasa_client_phase(c) == .Handshaking
+    let resp_ok = sim_handle_init(mut sim, init.view_of(), now0) ?? []
+    assert tsubasa_on_datagram_at(mut c, resp_ok.view_of(), now0)
+    assert tsubasa_client_phase(c) == .Established
+
+    // Emit failure bounded retry: peer largest=1 makes any emission impossible.
+    let sim2 = SimServer.new(psk, 70u64)
+    let c2 = tsubasa_client_new(cfg, tsubasa_test_key(50u8))?
+    assert tsubasa_client_start(mut c2, now0)
+    assert tsubasa_test_establish(mut c2, mut sim2, now0)
+    let sf = std.bytes.Bytes.with_capacity(16u64)
+    tsubasa_field_push_sizes(mut sf, 1u16, 0u16, 0u16, 1u16)
+    let d_sf = sim_send_outer_frame(mut sim2, 0x03u8, [], sf.view_of(), false, 0u8)
+    assert tsubasa_on_datagram_at(mut c2, d_sf.view_of(), now0)
+    let id = tsubasa_open_tcp(mut c2, "emit-fail.test:80", now0)?
+    let _ = tsubasa_stream_write(mut c2, id, std.bytes.of_str("abc").view_of(), now0)?
+    let mut_now = now0
+    let mut_last_dl = now0
+    let steps = 0u64
+    while steps < 20u64 && tsubasa_client_phase(c2) == .Established {
+        let prf = tsubasa_poll(mut c2, mut_now)
+        if prf.next_deadline_ns is .Some(dl) {
+            assert dl > mut_now
+            assert dl >= mut_last_dl
+            mut_last_dl = dl
+            mut_now = dl
+        } else {
+            mut_now += 50_000_000u64
+        }
+        steps += 1u64
+    }
+    assert tsubasa_client_phase(c2) == .Closed
+    assert tsubasa_client_error(c2) is .Some(.TooLarge)
+    assert steps <= 12u64
+    assert c2.stats.emit_failures >= 1u64
+}
+
+test "tsubasa stripe cache byte cap enforced" {
+    let now0 = 1_700_000_000_000_000_000u64
+    let psk = tsubasa_test_psk()
+    let cfg = TsubasaConfig.default(psk)
+    let c = tsubasa_client_new(cfg, tsubasa_test_key(51u8))?
+    let sim = SimServer.new(psk, 71u64)
+    assert tsubasa_client_start(mut c, now0)
+    assert tsubasa_test_establish(mut c, mut sim, now0)
+    let big = tsubasa_test_pattern(65400u64, 1u64, 3u64)
+    let i = 0u64
+    while i < 65u64 {
+        let fr = std.bytes.Bytes.with_capacity(65535u64)
+        tsubasa_frame_push_data(mut fr, 999u64, 0u64, false, big.view_of())
+        tsubasa_frame_push_member(mut fr, i, i)
+        let pn = i + 1u64
+        let dg = tsubasa_test_server_numbered(mut sim, pn, i, fr.view_of())
+        assert tsubasa_on_datagram_at(mut c, dg.view_of(), now0)
+        i += 1u64
+    }
+    assert c.stripes.len() == 1u64
+    assert c.stripes[0].held == 64u64
+    assert c.stripes[0].sources.len() == 64u64
+    assert c.stats.stripes_dropped >= 1u64
+    assert tsubasa_client_stats(c).active_stripes == 1u64
+}
+
+test "tsubasa eof delivered gating prevents premature auto reap" {
+    let now0 = 1_700_000_000_000_000_000u64
+    let psk = tsubasa_test_psk()
+    let cfg = TsubasaConfig.default(psk)
+    let c = tsubasa_client_new(cfg, tsubasa_test_key(60u8))?
+    let sim = SimServer.new(psk, 80u64)
+    assert tsubasa_client_start(mut c, now0)
+    assert tsubasa_test_establish(mut c, mut sim, now0)
+
+    // (a) DATA "abc" read with eof=false, then empty FIN at offset 3.
+    let id1 = tsubasa_open_tcp(mut c, "eof1.test:80", now0)?
+    tsubasa_stream_fin(mut c, id1, now0)?
+    let _ = tsubasa_poll(mut c, now0) // flushes FIN => fin_sent=true
+    let d1 = std.bytes.Bytes.with_capacity(32u64)
+    tsubasa_frame_push_data(mut d1, id1, 0u64, false, std.bytes.of_str("abc").view_of())
+    tsubasa_frame_push_member(mut d1, 0u64, 0u64)
+    let dg_data = tsubasa_test_server_numbered(mut sim, 1u64, 0u64, d1.view_of())
+    assert tsubasa_on_datagram_at(mut c, dg_data.view_of(), now0)
+    let r1 = tsubasa_stream_read(mut c, id1, 100u64, now0)?
+    assert r1.data.len() == 3u64 && !r1.eof
+    let f1 = std.bytes.Bytes.with_capacity(32u64)
+    tsubasa_frame_push_data(mut f1, id1, 3u64, true, [])
+    tsubasa_frame_push_member(mut f1, 0u64, 0u64)
+    let dg_fin = tsubasa_test_server_numbered(mut sim, 2u64, 0u64, f1.view_of())
+    assert tsubasa_on_datagram_at(mut c, dg_fin.view_of(), now0)
+    assert c.streams[0].recv_eof_ready && !c.streams[0].recv_eof_delivered
+    // poll must NOT reap before EOF is observed by app
+    let _ = tsubasa_poll(mut c, now0)
+    assert tsubasa_client_stream_target(c, id1) is .Some(_)
+    assert tsubasa_client_stream_count(c) == 1u64
+    let r2 = tsubasa_stream_read(mut c, id1, 100u64, now0)?
+    assert r2.data.len() == 0u64 && r2.eof
+    assert c.streams[0].recv_eof_delivered
+    // now poll can reap
+    let _ = tsubasa_poll(mut c, now0)
+    assert tsubasa_client_stream_target(c, id1) is .None
+    assert tsubasa_client_stream_count(c) == 0u64
+
+    // (b) zero-data stream where FIN arrives before the first read.
+    let id2 = tsubasa_open_tcp(mut c, "eof2.test:80", now0)?
+    tsubasa_stream_fin(mut c, id2, now0)?
+    let _ = tsubasa_poll(mut c, now0)
+    let f2 = std.bytes.Bytes.with_capacity(24u64)
+    tsubasa_frame_push_data(mut f2, id2, 0u64, true, [])
+    tsubasa_frame_push_member(mut f2, 0u64, 0u64)
+    let dg_fin2 = tsubasa_test_server_numbered(mut sim, 3u64, 0u64, f2.view_of())
+    assert tsubasa_on_datagram_at(mut c, dg_fin2.view_of(), now0)
+    let _ = tsubasa_poll(mut c, now0)
+    assert tsubasa_client_stream_target(c, id2) is .Some(_)
+    let r3 = tsubasa_stream_read(mut c, id2, 100u64, now0)?
+    assert r3.data.len() == 0u64 && r3.eof && !r3.reset
+    let _ = tsubasa_poll(mut c, now0)
+    assert tsubasa_client_stream_target(c, id2) is .None
+    assert tsubasa_client_stream_count(c) == 0u64
+}
+
+test "tsubasa pending outer fields split across mtu and impossible budget terminates" {
+    let now0 = 1_700_000_000_000_000_000u64
+    let psk = tsubasa_test_psk()
+    // --- 16 pending reports with mtu=508 split over multiple datagrams ---
+    let mut_cfg = TsubasaConfig.default(psk)
+    mut_cfg.mtu = 508u64
+    mut_cfg.paths = 16u64
+    let c = tsubasa_client_new(mut_cfg, tsubasa_test_key(61u8))?
+    let sim = SimServer.new(psk, 81u64)
+    assert tsubasa_client_start(mut c, now0)
+    assert tsubasa_test_establish(mut c, mut sim, now0)
+    let pi = 0u64
+    while pi < 16u64 {
+        let wr = pi == 15u64
+        let dg = tsubasa_test_server_outer_manual(sim, 0x03u8, [], [], wr, pi.to_u8(), 1u64 + pi, 0u64)
+        assert tsubasa_on_datagram_on_path_at(mut c, dg.view_of(), pi.to_u8(), now0)
+        pi += 1u64
+    }
+    let pr = tsubasa_poll(mut c, now0)
+    assert pr.datagrams.len() >= 2u64
+    let seen_paths: Vec<bool> = Vec.filled(16u64, false)
+    let mut_report_count = 0u64
+    for i in 0..pr.datagrams.len() {
+        assert pr.datagrams[i].data.len() <= 508u64
+        let extra = tsubasa_test_report_values_dg(sim, pr.datagrams[i].data.view_of())
+        for j in 0..extra.len() {
+            assert extra[j].len() == 37u64
+            let rp_opt = tsubasa_parse_report_field(extra[j].view_of())
+            let .Some(rp) = rp_opt else { assert false; return }
+            assert rp.path < 16u8
+            let pidx = rp.path.to_u64()
+            assert !seen_paths[pidx]
+            seen_paths[pidx] = true
+            assert rp.counter == ((pidx << 56u64) | (1u64 + pidx))
+            mut_report_count += 1u64
+        }
+    }
+    assert mut_report_count == 16u64
+    for i in 0..16u64 { assert seen_paths[i] }
+    assert c.pending_report_field == false
+    assert c.pending_seen.len() == 0u64
+    let mut_any_pending = false
+    for i in 0..c.rx_path_pending_report.len() {
+        if c.rx_path_pending_report[i] { mut_any_pending = true }
+    }
+    assert !mut_any_pending
+    // poll again at now must not emit duplicates / busy-loop on now
+    let pr_again = tsubasa_poll(mut c, now0)
+    assert tsubasa_test_report_values(sim, pr_again).len() == 0u64
+    if pr_again.next_deadline_ns is .Some(dl) {
+        assert dl > now0
+    }
+
+    // --- peer sizes largest=60 with report+seen pending: bounded progress/terminal ---
+    let cfg2 = TsubasaConfig.default(psk)
+    let c2 = tsubasa_client_new(cfg2, tsubasa_test_key(62u8))?
+    let sim2 = SimServer.new(psk, 82u64)
+    assert tsubasa_client_start(mut c2, now0)
+    assert tsubasa_test_establish(mut c2, mut sim2, now0)
+    let sf = std.bytes.Bytes.with_capacity(16u64)
+    tsubasa_field_push_sizes(mut sf, 1u16, 0u16, 0u16, 60u16)
+    let d_sf = sim_send_outer_frame(mut sim2, 0x03u8, [], sf.view_of(), true, 0u8)
+    assert tsubasa_on_datagram_at(mut c2, d_sf.view_of(), now0)
+    assert c2.peer_sizes_largest == 60u64
+    let pr2 = tsubasa_poll(mut c2, now0)
+    // either still open with future deadline, or terminal TooLarge; never next_deadline == now
+    if pr2.next_deadline_ns is .Some(dl) {
+        assert dl > now0
+    }
+    let closed2 = tsubasa_client_phase(c2) == .Closed
+    if closed2 {
+        assert tsubasa_client_error(c2) is .Some(.TooLarge)
+    } else {
+        // must have made progress on fields (seen emitted) and still pending report
+        assert c2.pending_seen.len() == 0u64 || c2.pending_report_field == false
+    }
+    // any emitted datagrams include actual TLV field bytes and obey max 60
+    let mut_saw_fields = false
+    for i in 0..pr2.datagrams.len() {
+        assert pr2.datagrams[i].data.len() <= 60u64
+        let po = tsubasa_test_parse_client_outer(sim2, pr2.datagrams[i].data.view_of())
+        if po is .Some(parsed) {
+            if parsed.fields.len() > 0u64 {
+                mut_saw_fields = true
+            }
+        }
+    }
+    assert mut_saw_fields || closed2
+    // if not closed yet, next poll at deadline must not spin at now forever
+    let mut_now2 = now0
+    if pr2.next_deadline_ns is .Some(dl2) {
+        mut_now2 = dl2
+    }
+    let steps = 0u64
+    while steps < 12u64 && tsubasa_client_phase(c2) == .Established {
+        let prn = tsubasa_poll(mut c2, mut_now2)
+        if prn.next_deadline_ns is .Some(dn) {
+            assert dn > mut_now2
+            mut_now2 = dn
+        } else {
+            mut_now2 += 50_000_000u64
+        }
+        steps += 1u64
+    }
+    assert tsubasa_client_phase(c2) == .Closed
+    assert tsubasa_client_error(c2) is .Some(.TooLarge)
+
+    // --- pending fields still fit after avoid-window padding ---
+    let mut_cfg3 = TsubasaConfig.default(psk)
+    mut_cfg3.mtu = 508u64
+    mut_cfg3.paths = 8u64
+    mut_cfg3.avoid_enabled = true
+    mut_cfg3.avoid_low = 300u64
+    mut_cfg3.avoid_high = 450u64
+    let c3 = tsubasa_client_new(mut_cfg3, tsubasa_test_key(63u8))?
+    let sim3 = SimServer.new(psk, 83u64)
+    assert tsubasa_client_start(mut c3, now0)
+    assert tsubasa_test_establish(mut c3, mut sim3, now0)
+    let pi3 = 0u64
+    while pi3 < 8u64 {
+        let wr3 = pi3 == 7u64
+        let dg3 = tsubasa_test_server_outer_manual(sim3, 0x03u8, [], [], wr3, pi3.to_u8(), 1u64 + pi3, 0u64)
+        assert tsubasa_on_datagram_on_path_at(mut c3, dg3.view_of(), pi3.to_u8(), now0)
+        pi3 += 1u64
+    }
+    let pr3 = tsubasa_poll(mut c3, now0)
+    assert pr3.datagrams.len() >= 1u64
+    let mut_r3 = 0u64
+    let mut_padded3 = false
+    for i in 0..pr3.datagrams.len() {
+        let l = pr3.datagrams[i].data.len()
+        assert l <= 508u64
+        assert !(l >= 300u64 && l <= 450u64)
+        if l > 450u64 { mut_padded3 = true }
+        let rv3 = tsubasa_test_report_values_dg(sim3, pr3.datagrams[i].data.view_of())
+        mut_r3 += rv3.len()
+    }
+    assert mut_r3 == 8u64
+    assert mut_padded3
+    assert c3.pending_report_field == false && c3.pending_seen.len() == 0u64
+    if pr3.next_deadline_ns is .Some(dl3) {
+        assert dl3 > now0
+    }
+}

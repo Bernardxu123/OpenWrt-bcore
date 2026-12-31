@@ -1,0 +1,82 @@
+namespace bcore
+
+test "sha224 matches FIPS 180-4 test vectors" {
+    assert sha224_hex([]) == "d14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f"
+    assert sha224_hex(std.bytes.of_str("abc").view_of()) == "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7"
+    assert sha224_hex(std.bytes.of_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq").view_of()) == "75388b16512776cc5dba5da1fd890150b0c6455cb4f58b1952522525"
+    assert sha224_hex(std.bytes.of_str("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu").view_of()) == "c97ca9a559850ce97a04a96def6d99a9e0e0e2ab14e6b8df265fc0b3"
+}
+
+test "sha224 streaming update matches one shot and million-a vector" {
+    let h = Sha224.new()
+    h.update(std.bytes.of_str("ab").view_of())
+    h.update(std.bytes.of_str("cd").view_of())
+    let rest = std.bytes.of_str("bcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+    h.update(rest.view_of())
+    let d = h.finish()
+    assert std.enc.hex_str(d) == "75388b16512776cc5dba5da1fd890150b0c6455cb4f58b1952522525"
+
+    let big = Sha224.new()
+    let chunk = std.bytes.Bytes.with_capacity(1000u64)
+    for _ in 0..1000u64 {
+        chunk.clear()
+        for _ in 0..1000u64 {
+            chunk.push_byte(0x61u8)
+        }
+        big.update(chunk.view_of())
+    }
+    let dm = big.finish()
+    assert std.enc.hex_str(dm) == "20794655980c91d8bbb4c1ea97618a4bf03f42581948b2ee4ee7ad67"
+
+    let mut_out: [u8; 28] = [0u8; 28]
+    sha224_into(std.bytes.of_str("abc").view_of(), mut mut_out)
+    assert std.enc.hex_str(mut_out) == "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7"
+}
+
+test "evp_bytestokey_md5 matches openssl legacy vector" {
+    let salt: [u8; 8] = [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8]
+    let r = evp_bytes_to_key_md5(std.bytes.of_str("password").view_of(), salt, 16u64, 16u64)
+    assert std.enc.hex_str(r.key.view_of()) == "e7b0971e52ca5cc8d0539fb3412f6316"
+    assert std.enc.hex_str(r.iv.view_of()) == "f7ba2e6ee293d9f3457b99436b51ce02"
+
+    let r32 = evp_bytes_to_key_md5(std.bytes.of_str("password").view_of(), salt, 32u64, 16u64)
+    assert r32.key.len() == 32u64 && r32.iv.len() == 16u64
+    assert std.enc.hex_str(r32.key.view_of()[0..16]) == "e7b0971e52ca5cc8d0539fb3412f6316"
+    assert std.enc.hex_str(r32.key.view_of()[16..32]) == "f7ba2e6ee293d9f3457b99436b51ce02"
+
+    // A second iteration extends past the first digest block.
+    let long = evp_bytes_to_key_md5(std.bytes.of_str("p").view_of(), salt, 48u64, 0u64)
+    assert long.key.len() == 48u64 && long.iv.len() == 0u64
+    let empty = evp_bytes_to_key_md5([], [], 0u64, 0u64)
+    assert empty.key.is_empty() && empty.iv.is_empty()
+}
+
+test "hkdf_sha1 matches RFC 5869 test case 4" {
+    let ikm: [u8; 11] = [0x0bu8; 11]
+    let salt: [u8; 13] = [0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8, 0x09u8, 0x0au8, 0x0bu8, 0x0cu8]
+    let info: [u8; 10] = [0xf0u8, 0xf1u8, 0xf2u8, 0xf3u8, 0xf4u8, 0xf5u8, 0xf6u8, 0xf7u8, 0xf8u8, 0xf9u8]
+    let prk = hkdf_sha1_extract(salt, ikm)
+    assert std.enc.hex_str(prk) == "9b6c18c432a7bf8f0e71c8eb88f4b30baa2ba243"
+    let okm = hkdf_sha1(salt, ikm, info, 42u64)?
+    assert std.enc.hex_str(okm.view_of()) == "085a01ea1b10f36933068b56efa5ad81a4f14b822f5b091568a9cdd4f155fda2c22e422478d305f3f896"
+    // Empty salt behaves as 20 zero bytes.
+    let empty_salt_okm = hkdf_sha1([], ikm, info, 20u64)?
+    assert empty_salt_okm.len() == 20u64
+    let too_long = try {
+        let _ = hkdf_sha1(salt, ikm, info, 5101u64)?
+        false
+    } catch {
+        CryptoExtError.OutputTooLong => true,
+    }
+    assert too_long
+}
+
+test "crypto_ext wrappers delegate to std crypto and blake3" {
+    let prk = std.crypto.hkdf_sha256_extract(std.bytes.of_str("salt").view_of(), std.bytes.of_str("ikm").view_of())
+    let direct = std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str("info").view_of(), 42u64)?
+    let wrapped = hkdf_sha256_derive(std.bytes.of_str("salt").view_of(), std.bytes.of_str("ikm").view_of(), std.bytes.of_str("info").view_of(), 42u64)?
+    assert direct == wrapped
+    let key: [u8; 32] = [0x42u8; 32]
+    assert blake3_keyed_32(key, std.bytes.of_str("abc").view_of()) == std.hash.blake3_keyed(key, std.bytes.of_str("abc").view_of())
+    assert blake3_derive_32("bcore test", std.bytes.of_str("material").view_of()) == std.hash.blake3_derive_key("bcore test", std.bytes.of_str("material").view_of())
+}

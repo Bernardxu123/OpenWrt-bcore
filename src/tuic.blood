@@ -1,0 +1,1182 @@
+namespace bcore
+
+pub const TUIC_VERSION: u8 = 0x05u8
+pub const TUIC_CMD_AUTHENTICATE: u8 = 0x00u8
+pub const TUIC_CMD_CONNECT: u8 = 0x01u8
+pub const TUIC_CMD_PACKET: u8 = 0x02u8
+pub const TUIC_CMD_DISSOCIATE: u8 = 0x03u8
+pub const TUIC_CMD_HEARTBEAT: u8 = 0x04u8
+
+pub const TUIC_ATYP_NONE: u8 = 0xffu8
+pub const TUIC_ATYP_DOMAIN: u8 = 0x00u8
+pub const TUIC_ATYP_IPV4: u8 = 0x01u8
+pub const TUIC_ATYP_IPV6: u8 = 0x02u8
+
+pub const TUIC_TOKEN_LEN: u64 = 32u64
+/// Maximum UDP payload bytes carried by one TUIC Packet fragment. Keeping
+/// this at 900 leaves room for the longest Address (domain, 259 bytes), the
+/// 10-byte Packet header and QUIC DATAGRAM/short-packet overhead inside the
+/// 1252-byte QUIC_MAX_UDP_PAYLOAD budget.
+pub const TUIC_MAX_FRAG_PAYLOAD: u64 = 900u64
+pub const TUIC_MAX_FRAGMENTS: u64 = 255u64
+pub const TUIC_MAX_UDP_REASM: u64 = 64u64
+pub const TUIC_MAX_UDP_RX_QUEUE: u64 = 256u64
+pub const TUIC_UDP_REASM_TIMEOUT_NS: u64 = 30_000_000_000u64
+pub const TUIC_DEFAULT_HEARTBEAT_MS: u32 = 10_000u32
+
+@derive(Copy, Eq)
+pub enum TuicPhase {
+    Connecting
+    Authenticating
+    Ready
+    Closed
+}
+
+@derive(Copy, Eq)
+pub enum TuicUdpMode {
+    Native
+    Quic
+}
+
+pub fn parse_tuic_udp_mode(s: str) -> TuicUdpMode {
+    let low = std.text.ascii_lower_str(s)
+    if low == "quic" {
+        .Quic
+    } else {
+        .Native
+    }
+}
+
+/// Normalize TUIC congestion-controller names (`cubic` / `new_reno` / `bbr`).
+/// NOTE: this package's QUIC core has no congestion controller implementation;
+/// the normalized name is recorded on TuicClient for configuration fidelity
+/// only and does not alter sending behavior (no fake CC).
+pub fn parse_tuic_congestion(s: str) -> str {
+    let low = std.text.ascii_lower_str(s)
+    if low == "bbr" {
+        "bbr"
+    } else if low == "new_reno" {
+        "new_reno"
+    } else {
+        "cubic"
+    }
+}
+
+pub struct TuicAddress {
+    pub kind: u8
+    pub host: str
+    pub port: u16
+    pub encoded_len: u64
+}
+
+pub fn tuic_address_none() -> TuicAddress {
+    TuicAddress { kind: TUIC_ATYP_NONE, host: "", port: 0u16, encoded_len: 1u64 }
+}
+
+pub fn tuic_address_from_host_port(host: str, port: u16) -> TuicAddress fails { Hy2Error } {
+    let h = strip_brackets(host)
+    if h.is_empty() {
+        fail .BadVarInt
+    }
+    let v4: Option<std.sys.Ipv4Addr> = try {
+        .Some(std.sys.Ipv4Addr.parse(h)?)
+    } catch {
+        std.Malformed { at: _ } => .None,
+    }
+    if v4 is .Some(ip4) {
+        return TuicAddress { kind: TUIC_ATYP_IPV4, host: ip4.text(), port: port, encoded_len: 7u64 }
+    }
+    let v6: Option<std.sys.Ipv6Addr> = try {
+        .Some(std.sys.Ipv6Addr.parse(h)?)
+    } catch {
+        std.Malformed { at: _ } => .None,
+    }
+    if v6 is .Some(ip6) {
+        return TuicAddress { kind: TUIC_ATYP_IPV6, host: ip6.text(), port: port, encoded_len: 19u64 }
+    }
+    let dbytes: [u8] = h
+    if dbytes.len == 0u64 || dbytes.len > 255u64 {
+        fail .BadVarInt
+    }
+    TuicAddress { kind: TUIC_ATYP_DOMAIN, host: h.clone(), port: port, encoded_len: 4u64 + dbytes.len }
+}
+
+priv fn strip_brackets(host: str) -> str {
+    let bs: [u8] = host
+    if bs.len >= 2u64 && bs[0] == '[' && bs[bs.len - 1u64] == ']' {
+        return try { std.text.from_utf8_slice(bs[1u64..bs.len - 1u64])? } catch { std.Malformed { at: _ } => host.clone() }
+    }
+    host.clone()
+}
+
+pub fn encode_tuic_address_host_port(host: str, port: u16, mut out: std.bytes.Bytes) fails { Hy2Error } {
+    let addr = tuic_address_from_host_port(host, port)?
+    encode_tuic_address_value(addr, mut out)?
+}
+
+pub fn encode_tuic_address_value(addr: TuicAddress, mut out: std.bytes.Bytes) fails { Hy2Error } {
+    if addr.kind == TUIC_ATYP_NONE {
+        out.push_byte(TUIC_ATYP_NONE)
+        return
+    }
+    if addr.kind == TUIC_ATYP_IPV4 {
+        let ip4 = try { std.sys.Ipv4Addr.parse(addr.host)? } catch { std.Malformed { at: _ } => fail .BadVarInt }
+        out.push_byte(TUIC_ATYP_IPV4)
+        out.push_bytes(ip4.octets())
+        out.push_u16_be(addr.port)
+        return
+    }
+    if addr.kind == TUIC_ATYP_IPV6 {
+        let ip6 = try { std.sys.Ipv6Addr.parse(strip_brackets(addr.host))? } catch { std.Malformed { at: _ } => fail .BadVarInt }
+        out.push_byte(TUIC_ATYP_IPV6)
+        out.push_bytes(ip6.octets())
+        out.push_u16_be(addr.port)
+        return
+    }
+    if addr.kind == TUIC_ATYP_DOMAIN {
+        let db: [u8] = addr.host
+        if db.len == 0u64 || db.len > 255u64 {
+            fail .BadVarInt
+        }
+        out.push_byte(TUIC_ATYP_DOMAIN)
+        out.push_byte(db.len.to_u8())
+        out.push_bytes(db)
+        out.push_u16_be(addr.port)
+        return
+    }
+    fail .BadVarInt
+}
+
+pub fn decode_tuic_address(buf: [u8], off: u64) -> (TuicAddress, u64) fails { Hy2Error } {
+    if off >= buf.len {
+        fail .Truncated
+    }
+    let kind = buf[off]
+    if kind == TUIC_ATYP_NONE {
+        return (TuicAddress { kind: TUIC_ATYP_NONE, host: "", port: 0u16, encoded_len: 1u64 }, 1u64)
+    }
+    if kind == TUIC_ATYP_IPV4 {
+        if off + 7u64 > buf.len {
+            fail .Truncated
+        }
+        let oct: [u8; 4] = [buf[off + 1u64], buf[off + 2u64], buf[off + 3u64], buf[off + 4u64]]
+        let ip4 = std.sys.Ipv4Addr.from_octets(oct)
+        let port = std.bytes.load_u16_be(buf, off + 5u64)
+        return (TuicAddress { kind: TUIC_ATYP_IPV4, host: ip4.text(), port: port, encoded_len: 7u64 }, 7u64)
+    }
+    if kind == TUIC_ATYP_IPV6 {
+        if off + 19u64 > buf.len {
+            fail .Truncated
+        }
+        let oct: [u8; 16] = [0u8; 16]
+        for i in 0..16 {
+            oct[i] = buf[off + 1u64 + i]
+        }
+        let ip6 = std.sys.Ipv6Addr.from_octets(oct)
+        let port = std.bytes.load_u16_be(buf, off + 17u64)
+        return (TuicAddress { kind: TUIC_ATYP_IPV6, host: ip6.text(), port: port, encoded_len: 19u64 }, 19u64)
+    }
+    if kind == TUIC_ATYP_DOMAIN {
+        if off + 2u64 > buf.len {
+            fail .Truncated
+        }
+        let n = buf[off + 1u64].to_u64()
+        if n == 0u64 {
+            fail .BadVarInt
+        }
+        let end = off + 2u64 + n
+        if end + 2u64 > buf.len {
+            fail .Truncated
+        }
+        let name = try {
+            std.text.from_utf8_slice(buf[off + 2u64..end])?
+        } catch {
+            std.Malformed { at: _ } => fail .BadVarInt,
+        }
+        let port = std.bytes.load_u16_be(buf, end)
+        let total = 1u64 + 1u64 + n + 2u64
+        return (TuicAddress { kind: TUIC_ATYP_DOMAIN, host: move name, port: port, encoded_len: total }, total)
+    }
+    fail .BadVarInt
+}
+
+pub fn encode_tuic_authenticate(uuid: [u8; 16], token: [u8; 32], mut out: std.bytes.Bytes) {
+    out.push_byte(TUIC_VERSION)
+    out.push_byte(TUIC_CMD_AUTHENTICATE)
+    out.push_bytes(uuid)
+    out.push_bytes(token)
+}
+
+pub fn encode_tuic_connect_host_port(host: str, port: u16, mut out: std.bytes.Bytes) fails { Hy2Error } {
+    out.push_byte(TUIC_VERSION)
+    out.push_byte(TUIC_CMD_CONNECT)
+    encode_tuic_address_host_port(host, port, mut out)?
+}
+
+pub fn encode_tuic_connect(target: str, mut out: std.bytes.Bytes) fails { Hy2Error } {
+    let (host, port) = tuic_parse_target(target)?
+    encode_tuic_connect_host_port(host, port, mut out)?
+}
+
+pub fn encode_tuic_dissociate(assoc_id: u16, mut out: std.bytes.Bytes) {
+    out.push_byte(TUIC_VERSION)
+    out.push_byte(TUIC_CMD_DISSOCIATE)
+    out.push_u16_be(assoc_id)
+}
+
+pub fn encode_tuic_heartbeat(mut out: std.bytes.Bytes) {
+    out.push_byte(TUIC_VERSION)
+    out.push_byte(TUIC_CMD_HEARTBEAT)
+}
+
+pub fn encode_tuic_packet_with_addr_bytes(assoc_id: u16, pkt_id: u16, frag_total: u8, frag_id: u8, addr_bytes: [u8], payload: [u8], mut out: std.bytes.Bytes) fails { Hy2Error } {
+    if frag_total == 0u8 || frag_id >= frag_total {
+        fail .BadVarInt
+    }
+    if payload.len > 65535u64 {
+        fail .PayloadTooLarge
+    }
+    if frag_id == 0u8 && (addr_bytes.len == 0u64 || addr_bytes[0] == TUIC_ATYP_NONE) {
+        fail .BadVarInt
+    }
+    out.push_byte(TUIC_VERSION)
+    out.push_byte(TUIC_CMD_PACKET)
+    out.push_u16_be(assoc_id)
+    out.push_u16_be(pkt_id)
+    out.push_byte(frag_total)
+    out.push_byte(frag_id)
+    out.push_u16_be(payload.len.to_u16())
+    out.push_bytes(addr_bytes)
+    out.push_bytes(payload)
+}
+
+pub fn encode_tuic_packet(assoc_id: u16, pkt_id: u16, frag_total: u8, frag_id: u8, addr: TuicAddress, payload: [u8], mut out: std.bytes.Bytes) fails { Hy2Error } {
+    if frag_total == 0u8 || frag_id >= frag_total {
+        fail .BadVarInt
+    }
+    if frag_id == 0u8 && addr.kind == TUIC_ATYP_NONE {
+        fail .BadVarInt
+    }
+    let ab = std.bytes.Bytes.with_capacity(addr.encoded_len + 4u64)
+    encode_tuic_address_value(addr, mut ab)?
+    encode_tuic_packet_with_addr_bytes(assoc_id, pkt_id, frag_total, frag_id, ab.view_of(), payload, mut out)?
+}
+
+pub fn encode_tuic_packet_fragments(assoc_id: u16, pkt_id: u16, addr: TuicAddress, payload: [u8], max_frag: u64, mut out_frames: Vec<Vec<u8>>) fails { Hy2Error } {
+    if max_frag == 0u64 || max_frag > 65535u64 {
+        fail .BadVarInt
+    }
+    let plen = payload.len
+    let total_u64 = if plen == 0u64 { 1u64 } else { (plen + max_frag - 1u64) / max_frag }
+    if total_u64 > TUIC_MAX_FRAGMENTS {
+        fail .PayloadTooLarge
+    }
+    let total = total_u64.to_u8()
+    let addr_b = std.bytes.Bytes.with_capacity(addr.encoded_len + 4u64)
+    encode_tuic_address_value(addr, mut addr_b)?
+    let none_b: [u8] = [TUIC_ATYP_NONE]
+    loop (fid: u64 = 0u64) {
+        if fid >= total_u64 { break }
+        let start = fid * max_frag
+        let end = if start + max_frag > plen { plen } else { start + max_frag }
+        let frame = std.bytes.Bytes.with_capacity(16u64 + addr_b.len() + (end - start))
+        if fid == 0u64 {
+            encode_tuic_packet_with_addr_bytes(assoc_id, pkt_id, total, fid.to_u8(), addr_b.view_of(), payload[start..end], mut frame)?
+        } else {
+            encode_tuic_packet_with_addr_bytes(assoc_id, pkt_id, total, fid.to_u8(), none_b, payload[start..end], mut frame)?
+        }
+        out_frames.push(frame.into_vec())
+        continue(fid + 1u64)
+    }
+}
+
+pub struct TuicCommand {
+    pub version: u8
+    pub cmd: u8
+    pub uuid: [u8; 16]
+    pub token: [u8; 32]
+    pub addr_kind: u8
+    pub addr_host: str
+    pub addr_port: u16
+    pub addr_len: u64
+    pub assoc_id: u16
+    pub pkt_id: u16
+    pub frag_total: u8
+    pub frag_id: u8
+    pub size: u16
+    pub payload_off: u64
+    pub payload_len: u64
+    pub consumed: u64
+}
+
+pub fn decode_tuic_command(buf: [u8]) -> TuicCommand fails { Hy2Error } {
+    if buf.len < 2u64 {
+        fail .Truncated
+    }
+    if buf[0] != TUIC_VERSION {
+        fail .BadVarInt
+    }
+    let cmd = buf[1]
+    let base = TuicCommand {
+        version: buf[0],
+        cmd: cmd,
+        uuid: [0u8; 16],
+        token: [0u8; 32],
+        addr_kind: TUIC_ATYP_NONE,
+        addr_host: "",
+        addr_port: 0u16,
+        addr_len: 0u64,
+        assoc_id: 0u16,
+        pkt_id: 0u16,
+        frag_total: 0u8,
+        frag_id: 0u8,
+        size: 0u16,
+        payload_off: 0u64,
+        payload_len: 0u64,
+        consumed: 2u64,
+    }
+    if cmd == TUIC_CMD_AUTHENTICATE {
+        if buf.len < 50u64 {
+            fail .Truncated
+        }
+        for i in 0..16 {
+            base.uuid[i] = buf[2u64 + i]
+        }
+        for i in 0..32 {
+            base.token[i] = buf[18u64 + i]
+        }
+        base.consumed = 50u64
+        base.addr_len = 0u64
+        base.payload_off = 50u64
+        base.payload_len = 0u64
+        return base
+    }
+    if cmd == TUIC_CMD_CONNECT {
+        let (addr, alen) = decode_tuic_address(buf, 2u64)?
+        if addr.kind == TUIC_ATYP_NONE {
+            fail .BadVarInt
+        }
+        base.addr_kind = addr.kind
+        base.addr_host = addr.host.clone()
+        base.addr_port = addr.port
+        base.addr_len = alen
+        base.consumed = 2u64 + alen
+        base.payload_off = 2u64 + alen
+        base.payload_len = 0u64
+        return base
+    }
+    if cmd == TUIC_CMD_PACKET {
+        if buf.len < 10u64 {
+            fail .Truncated
+        }
+        base.assoc_id = std.bytes.load_u16_be(buf, 2u64)
+        base.pkt_id = std.bytes.load_u16_be(buf, 4u64)
+        base.frag_total = buf[6]
+        base.frag_id = buf[7]
+        base.size = std.bytes.load_u16_be(buf, 8u64)
+        if base.frag_total == 0u8 || base.frag_id >= base.frag_total {
+            fail .BadVarInt
+        }
+        let (addr, alen) = decode_tuic_address(buf, 10u64)?
+        if base.frag_id == 0u8 && addr.kind == TUIC_ATYP_NONE {
+            fail .BadVarInt
+        }
+        let pay_off = 10u64 + alen
+        let pay_len = base.size.to_u64()
+        if pay_off + pay_len > buf.len {
+            fail .Truncated
+        }
+        base.addr_kind = addr.kind
+        base.addr_host = addr.host.clone()
+        base.addr_port = addr.port
+        base.addr_len = alen
+        base.payload_off = pay_off
+        base.payload_len = pay_len
+        base.consumed = pay_off + pay_len
+        return base
+    }
+    if cmd == TUIC_CMD_DISSOCIATE {
+        if buf.len < 4u64 {
+            fail .Truncated
+        }
+        base.assoc_id = std.bytes.load_u16_be(buf, 2u64)
+        base.consumed = 4u64
+        base.payload_off = 4u64
+        base.payload_len = 0u64
+        return base
+    }
+    if cmd == TUIC_CMD_HEARTBEAT {
+        base.consumed = 2u64
+        base.payload_off = 2u64
+        base.payload_len = 0u64
+        return base
+    }
+    fail .BadVarInt
+}
+
+pub fn tuic_parse_target(target: str) -> (str, u16) fails { Hy2Error } {
+    let parsed = parse_host_port(target, 0u16)
+    let .Some(ta) = parsed else { fail .BadVarInt }
+    if ta.port == 0u16 {
+        fail .BadVarInt
+    }
+    let host = match ta.host {
+        .Domain { name } => name.clone(),
+        .V4 { addr } => addr.text(),
+        .V6 { addr } => addr.text(),
+    }
+    (move host, ta.port)
+}
+
+priv fn encode_tuic_address_target(target: TargetAddr, mut out: std.bytes.Bytes) fails { Hy2Error } {
+    match target.host {
+        .Domain { name } => {
+            let db: [u8] = name
+            if db.len == 0u64 || db.len > 255u64 {
+                fail .BadVarInt
+            }
+            out.push_byte(TUIC_ATYP_DOMAIN)
+            out.push_byte(db.len.to_u8())
+            out.push_bytes(db)
+            out.push_u16_be(target.port)
+        },
+        .V4 { addr } => {
+            out.push_byte(TUIC_ATYP_IPV4)
+            out.push_bytes(addr.octets())
+            out.push_u16_be(target.port)
+        },
+        .V6 { addr } => {
+            out.push_byte(TUIC_ATYP_IPV6)
+            out.push_bytes(addr.octets())
+            out.push_u16_be(target.port)
+        },
+    }
+}
+
+/// Convert 32 bytes of RFC 8446 Section 7.5 exporter output into the TUIC v5
+/// token array. Per TUIC v5 SPEC.md the exporter label is the raw 16-byte
+/// client UUID and the context is the raw password UTF-8 bytes
+/// (TUIC_TOKEN_LEN = 32).
+priv fn tuic_token_from_bytes(v: Vec<u8>) -> [u8; 32] fails { Tls13Error } {
+    if v.len() != TUIC_TOKEN_LEN {
+        fail .Protocol { msg: "tuic exporter length mismatch" }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = v[i]
+    }
+    out
+}
+
+pub struct TuicReasm {
+    pub frag_total: u8
+    pub got_count: u8
+    pub mask: [u8; 32]
+    pub parts: Vec<Vec<u8>>
+    pub bytes_total: u64
+    pub created_ns: u64
+}
+
+pub fn TuicReasm.new(frag_total: u8, now_ns: u64) -> TuicReasm {
+    let parts: Vec<Vec<u8>> = []
+    for _ in 0..frag_total.to_u64() {
+        parts.push([])
+    }
+    TuicReasm {
+        frag_total: frag_total,
+        got_count: 0u8,
+        mask: [0u8; 32],
+        parts: move parts,
+        bytes_total: 0u64,
+        created_ns: now_ns,
+    }
+}
+
+pub struct TuicUniRx {
+    pub data: std.bytes.Bytes
+    pub fin: bool
+}
+
+pub fn TuicUniRx.new() -> TuicUniRx {
+    TuicUniRx {
+        data: std.bytes.Bytes.with_capacity(128u64),
+        fin: false,
+    }
+}
+
+pub struct TuicClient {
+    pub phase: TuicPhase
+    pub peer_addr: std.sys.SocketAddr
+    pub qc: QuicClient
+    pub uuid: [u8; 16]
+    pub password: str
+    pub target: str
+    pub target_enc: Vec<u8>
+    pub want_udp: bool
+    pub udp_mode: TuicUdpMode
+    /// Recorded only (no-op): the shared QUIC core has no congestion
+    /// controller implementation yet. Normalized to cubic/new_reno/bbr by
+    /// `parse_tuic_congestion`.
+    pub congestion: str
+    /// Recorded only (no-op): TLS 1.3 client has no 0-RTT early-data support,
+    /// so TUIC always performs the 1-RTT QUIC/TLS handshake.
+    pub reduce_rtt: bool
+    pub heartbeat_interval_ms: u32
+    pub token: [u8; 32]
+    pub assoc_id: u16
+    pub next_pkt_id: u16
+    pub next_uni_sid: u64
+    pub auth_sent: bool
+    pub connect_sent: bool
+    pub heartbeat_last_ns: u64
+    pub heartbeats_sent: u32
+    pub udp_rx: Vec<Vec<u8>>
+    pub udp_reasm: Map<u64, TuicReasm>
+    pub uni_rx: Map<u64, TuicUniRx>
+    pub peer_closed: bool
+    pub rx_proto_err: u32
+    pub rx_heartbeat_cnt: u32
+    pub rx_drop_frag: u32
+    pub failed_msg: str
+}
+
+pub fn TuicClient.drop_tls(mut c: TuicClient) {
+    c.qc.drop_tls()
+    c.phase = .Closed
+    for i in 0..32 {
+        c.token[i] = 0u8
+    }
+}
+
+pub fn tuic_close(mut c: TuicClient) {
+    c.drop_tls()
+}
+
+pub fn tuic_box_new(move c: TuicClient) -> u64 fails { Hy2Error } {
+    match std.hot.try_box_new(move c) {
+        .Ok(h) => h,
+        .Err(orig) => {
+            orig.drop_tls()
+            fail .PayloadTooLarge
+        },
+    }
+}
+
+pub fn tuic_box_take(h: u64) -> Option<TuicClient> {
+    if h == 0u64 {
+        return .None
+    }
+    std.hot.try_box_take(h)
+}
+
+pub fn tuic_box_put(h: u64, move c: TuicClient) {
+    if std.hot.try_box_put(h, move c) is .Some(old) {
+        old.drop_tls()
+    }
+}
+
+pub fn tuic_box_drop(h: u64) {
+    if h == 0u64 {
+        return
+    }
+    if std.hot.try_box_into_inner<TuicClient>(h) is .Some(c) {
+        c.drop_tls()
+    }
+}
+
+pub fn tuic_client_start(params: TlsClientParams, roots_handle: u64, seed: [u8; 32], now: std.time.Timestamp, now_ns: u64, peer_addr: std.sys.SocketAddr, uuid: [u8; 16], password: str, target: str, want_udp: bool, udp_mode: TuicUdpMode, congestion: str, reduce_rtt: bool, heartbeat_interval_ms: u32) -> (TuicClient, Vec<Vec<u8>>) fails { Tls13Error } {
+    let parsed = parse_host_port(target, 0u16)
+    let .Some(ta) = parsed else {
+        fail .Protocol { msg: "tuic invalid target" }
+    }
+    if ta.port == 0u16 {
+        fail .Protocol { msg: "tuic invalid target port" }
+    }
+    let tb = std.bytes.Bytes.with_capacity(64)
+    encode_tuic_address_target(ta, mut tb) catch {
+        Hy2Error.Truncated {} => fail .Protocol { msg: "tuic address encode" },
+        Hy2Error.BadVarInt {} => fail .Protocol { msg: "tuic address encode" },
+        Hy2Error.PayloadTooLarge {} => fail .Protocol { msg: "tuic address encode" },
+    }
+    let alpn_use: Vec<str> = if params.alpn.is_empty() {
+        let v: Vec<str> = []
+        v.push("h3")
+        move v
+    } else {
+        params.alpn.clone()
+    }
+    let p2 = TlsClientParams {
+        sni: params.sni.clone(),
+        fp: params.fp,
+        alpn: move alpn_use,
+        skip_cert_verify: params.skip_cert_verify,
+        ca_file: params.ca_file.clone(),
+        reality_enabled: params.reality_enabled,
+        reality_pub: params.reality_pub,
+        reality_short_id: params.reality_short_id,
+        unix_ts_s: params.unix_ts_s,
+    }
+    let start_res: Result<(QuicClient, Vec<Vec<u8>>), Tls13Error> = try {
+        .Ok(quic_core_start(p2, roots_handle, seed, now, now_ns, peer_addr)?)
+    } catch {
+        err => .Err(err),
+    }
+    let (qc, dgrams) = match start_res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+    let raw_aid = ((seed[20].to_u16() << 8) | seed[21].to_u16())
+    let assoc_id = if raw_aid == 0u16 { 1u16 } else { raw_aid }
+    let c = TuicClient {
+        phase: .Connecting,
+        peer_addr: peer_addr,
+        qc: move qc,
+        uuid: uuid,
+        password: password.clone(),
+        target: target.clone(),
+        target_enc: tb.into_vec(),
+        want_udp: want_udp,
+        udp_mode: udp_mode,
+        congestion: parse_tuic_congestion(congestion),
+        reduce_rtt: reduce_rtt,
+        heartbeat_interval_ms: heartbeat_interval_ms,
+        token: [0u8; 32],
+        assoc_id: assoc_id,
+        next_pkt_id: 0u16,
+        next_uni_sid: 2u64,
+        auth_sent: false,
+        connect_sent: false,
+        heartbeat_last_ns: now_ns,
+        heartbeats_sent: 0u32,
+        udp_rx: [],
+        udp_reasm: Map.new(),
+        uni_rx: Map.new(),
+        peer_closed: false,
+        rx_proto_err: 0u32,
+        rx_heartbeat_cnt: 0u32,
+        rx_drop_frag: 0u32,
+        failed_msg: "",
+    }
+    (move c, move dgrams)
+}
+
+priv fn tuic_map_hy2_to_tls(e: Hy2Error) -> Tls13Error {
+    match e {
+        Hy2Error.Truncated {} => .Protocol { msg: "tuic transport truncated" },
+        Hy2Error.BadVarInt {} => .Protocol { msg: "tuic transport bad varint" },
+        Hy2Error.PayloadTooLarge {} => .Protocol { msg: "tuic transport payload too large" },
+    }
+}
+
+priv fn tuic_send_initial_commands(mut c: TuicClient, rand_bytes: [u8], now_ns: u64, mut out: Vec<Vec<u8>>) fails { Tls13Error } {
+    let tls_opt = tls13_box_take(c.qc.tls_handle)
+    let .Some(tls_c) = tls_opt else {
+        fail .Protocol { msg: "tuic missing tls client for exporter" }
+    }
+    let tok_res: Result<[u8; 32], Tls13Error> = try {
+        let pb = std.bytes.of_str(c.password)
+        let ev = tls_c.export_keying_material_bytes(c.uuid, pb.view_of(), TUIC_TOKEN_LEN)?
+        .Ok(tuic_token_from_bytes(ev)?)
+    } catch {
+        err => .Err(err),
+    }
+    tls13_box_abort(c.qc.tls_handle, move tls_c)
+    c.qc.tls_handle = 0u64
+    let token = match tok_res {
+        .Ok(t) => t,
+        .Err(e) => fail e,
+    }
+    c.token = token
+    c.auth_sent = true
+    c.phase = .Authenticating
+    let auth_b = std.bytes.Bytes.with_capacity(64u64)
+    encode_tuic_authenticate(c.uuid, token, mut auth_b)
+    let auth_sid = c.next_uni_sid
+    c.next_uni_sid += 4u64
+    let auth_res: Result<(), Hy2Error> = try {
+        quic_core_send_stream_at(mut c.qc, auth_sid, auth_b.view_of(), true, rand_bytes, now_ns, mut out)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    match auth_res {
+        .Ok(_) => (),
+        .Err(e) => {
+            c.failed_msg = "tuic authenticate send failed"
+            c.phase = .Closed
+            c.qc.phase = .Closed
+            fail tuic_map_hy2_to_tls(e)
+        },
+    }
+    if !c.want_udp {
+        let conn_b = std.bytes.Bytes.with_capacity(64u64 + c.target_enc.len())
+        conn_b.push_byte(TUIC_VERSION)
+        conn_b.push_byte(TUIC_CMD_CONNECT)
+        conn_b.push_bytes(c.target_enc.view_of())
+        let conn_res: Result<(), Hy2Error> = try {
+            quic_core_send_stream_at(mut c.qc, 0u64, conn_b.view_of(), false, rand_bytes, now_ns, mut out)?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        match conn_res {
+            .Ok(_) => { c.connect_sent = true },
+            .Err(e) => {
+                c.failed_msg = "tuic connect send failed"
+                c.phase = .Closed
+                c.qc.phase = .Closed
+                fail tuic_map_hy2_to_tls(e)
+            },
+        }
+    }
+    c.qc.phase = .Ready
+    c.phase = .Ready
+    c.heartbeat_last_ns = now_ns
+}
+
+pub fn tuic_send_tcp(mut c: TuicClient, data: [u8], rand_bytes: [u8], now_ns: u64) -> Vec<Vec<u8>> fails { Hy2Error } {
+    let out: Vec<Vec<u8>> = []
+    if c.phase != .Ready || c.qc.phase == .Closed || !c.connect_sent || data.len == 0u64 {
+        return out
+    }
+    quic_core_send_stream_at(mut c.qc, 0u64, data, false, rand_bytes, now_ns, mut out)?
+    out
+}
+
+pub fn tuic_send_udp(mut c: TuicClient, payload: [u8], rand_bytes: [u8], now_ns: u64) -> Vec<Vec<u8>> fails { Hy2Error } {
+    let out: Vec<Vec<u8>> = []
+    if c.phase != .Ready || c.qc.phase == .Closed {
+        return out
+    }
+    let plen = payload.len
+    let total_u64 = if plen == 0u64 { 1u64 } else { (plen + TUIC_MAX_FRAG_PAYLOAD - 1u64) / TUIC_MAX_FRAG_PAYLOAD }
+    if total_u64 > TUIC_MAX_FRAGMENTS {
+        fail .PayloadTooLarge
+    }
+    let total = total_u64.to_u8()
+    let pkt_id = c.next_pkt_id
+    c.next_pkt_id = pkt_id.wrapping_add(1u16)
+    let assoc_id = c.assoc_id
+    let none_b: [u8] = [TUIC_ATYP_NONE]
+    loop (fid: u64 = 0u64) {
+        if fid >= total_u64 { break }
+        let start = fid * TUIC_MAX_FRAG_PAYLOAD
+        let end = if start + TUIC_MAX_FRAG_PAYLOAD > plen { plen } else { start + TUIC_MAX_FRAG_PAYLOAD }
+        let frame = std.bytes.Bytes.with_capacity(16u64 + c.target_enc.len() + (end - start))
+        if fid == 0u64 {
+            encode_tuic_packet_with_addr_bytes(assoc_id, pkt_id, total, fid.to_u8(), c.target_enc.view_of(), payload[start..end], mut frame)?
+        } else {
+            encode_tuic_packet_with_addr_bytes(assoc_id, pkt_id, total, fid.to_u8(), none_b, payload[start..end], mut frame)?
+        }
+        if c.udp_mode == .Native {
+            let ds = quic_core_send_datagram(mut c.qc, frame.view_of(), rand_bytes)?
+            for d in move ds { out.push(move d) }
+        } else {
+            let sid = c.next_uni_sid
+            c.next_uni_sid += 4u64
+            quic_core_send_stream_at(mut c.qc, sid, frame.view_of(), true, rand_bytes, now_ns, mut out)?
+        }
+        continue(fid + 1u64)
+    }
+    out
+}
+
+pub fn tuic_take_udp(mut c: TuicClient) -> Option<Vec<u8>> {
+    if c.udp_rx.is_empty() {
+        return .None
+    }
+    let old = std.mem.replace(mut c.udp_rx, [])
+    let first = old[0].clone()
+    let rest: Vec<Vec<u8>> = []
+    for i in 1..old.len() {
+        rest.push(old[i].clone())
+    }
+    c.udp_rx = move rest
+    .Some(first)
+}
+
+priv fn tuic_push_udp_rx(mut c: TuicClient, payload: Vec<u8>) {
+    if c.udp_rx.len() >= TUIC_MAX_UDP_RX_QUEUE {
+        let old = std.mem.replace(mut c.udp_rx, [])
+        let rest: Vec<Vec<u8>> = []
+        for i in 1..old.len() {
+            rest.push(old[i].clone())
+        }
+        c.udp_rx = move rest
+    }
+    c.udp_rx.push(payload.clone())
+}
+
+priv fn tuic_ingest_packet_cmd(mut c: TuicClient, buf: [u8], cmd: TuicCommand, now_ns: u64) fails { Hy2Error } {
+    let pay_off = cmd.payload_off
+    let pay_len = cmd.payload_len
+    if pay_off + pay_len > buf.len {
+        fail .Truncated
+    }
+    let payload = buf[pay_off..pay_off + pay_len]
+    if cmd.frag_total == 1u8 && cmd.frag_id == 0u8 {
+        tuic_push_udp_rx(mut c, payload.to_vec())
+        return
+    }
+    let key = (cmd.assoc_id.to_u64() << 16) | cmd.pkt_id.to_u64()
+    let old_opt = c.udp_reasm.remove(key)
+    let r = match old_opt {
+        .Some(prev) => {
+            if prev.frag_total != cmd.frag_total {
+                c.rx_drop_frag += 1u32
+                TuicReasm.new(cmd.frag_total, now_ns)
+            } else {
+                prev
+            }
+        },
+        .None => {
+            if c.udp_reasm.len() >= TUIC_MAX_UDP_REASM {
+                let ks = c.udp_reasm.keys_view()
+                if ks.len() > 0u64 {
+                    let k0 = ks[0]
+                    let _ = c.udp_reasm.remove(k0)
+                }
+            }
+            TuicReasm.new(cmd.frag_total, now_ns)
+        },
+    }
+    let fid = cmd.frag_id.to_u64()
+    let byte_i = fid >> 3u64
+    let bit: u8 = (1u8 << (fid & 7u64).to_u8())
+    if (r.mask[byte_i] & bit) != 0u8 {
+        c.udp_reasm.insert(key, move r)
+        return
+    }
+    if r.bytes_total + pay_len > 262_144u64 {
+        c.rx_drop_frag += 1u32
+        fail .PayloadTooLarge
+    }
+    r.mask[byte_i] = r.mask[byte_i] | bit
+    r.got_count += 1u8
+    r.bytes_total += pay_len
+    let _old_part = Vec.replace(mut r.parts, fid, payload.to_vec()) ?? []
+    if r.got_count == r.frag_total {
+        let full = std.bytes.Bytes.with_capacity(r.bytes_total)
+        for i in 0..r.frag_total.to_u64() {
+            full.push_bytes(r.parts[i].view_of())
+        }
+        tuic_push_udp_rx(mut c, full.into_vec())
+    } else {
+        c.udp_reasm.insert(key, move r)
+    }
+}
+
+priv fn tuic_handle_dissociate(mut c: TuicClient, assoc_id: u16) {
+    let keys = c.udp_reasm.keys_view().to_vec()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let hit = c.udp_reasm.get_view(k) is .Some(r) && ((k >> 16u64).to_u16() == assoc_id)
+        if hit {
+            let _ = c.udp_reasm.remove(k)
+        }
+    }
+}
+
+priv fn tuic_cleanup_reasm(mut c: TuicClient, now_ns: u64) {
+    let keys = c.udp_reasm.keys_view().to_vec()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let expired = c.udp_reasm.get_view(k) is .Some(r) && (now_ns > r.created_ns + TUIC_UDP_REASM_TIMEOUT_NS)
+        if expired {
+            let _ = c.udp_reasm.remove(k)
+        }
+    }
+}
+
+priv fn tuic_dispatch_command(mut c: TuicClient, buf: [u8], cmd: TuicCommand, now_ns: u64) {
+    if cmd.cmd == TUIC_CMD_PACKET {
+        let res: Result<(), Hy2Error> = try {
+            tuic_ingest_packet_cmd(mut c, buf, cmd, now_ns)?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        match res {
+            .Ok(_) => (),
+            .Err(e) => {
+                c.rx_proto_err += 1u32
+                match e {
+                    Hy2Error.PayloadTooLarge {} => { c.rx_drop_frag += 1u32 },
+                    _ => (),
+                }
+            },
+        }
+    } else if cmd.cmd == TUIC_CMD_HEARTBEAT {
+        c.rx_heartbeat_cnt += 1u32
+    } else if cmd.cmd == TUIC_CMD_DISSOCIATE {
+        tuic_handle_dissociate(mut c, cmd.assoc_id)
+    } else {
+        c.rx_proto_err += 1u32
+    }
+}
+
+priv fn tuic_process_uni_streams(mut c: TuicClient, now_ns: u64) {
+    let keys = c.uni_rx.keys_view().to_vec()
+    for ki in 0..keys.len() {
+        let sid = keys[ki]
+        let ub_opt = c.uni_rx.remove(sid)
+        let .Some(ub) = ub_opt else { continue }
+        let done = false
+        if ub.data.is_empty() && ub.fin {
+            done = true
+        }
+        loop {
+            if done { break }
+            let bv = ub.data.view_of()
+            if bv.len == 0u64 {
+                if ub.fin { done = true }
+                break
+            }
+            let dec_res: Result<TuicCommand, Hy2Error> = try {
+                .Ok(decode_tuic_command(bv)?)
+            } catch {
+                err => .Err(err),
+            }
+            let cmd = match dec_res {
+                .Ok(cm) => cm,
+                .Err(e) => {
+                    match e {
+                        Hy2Error.Truncated {} => {
+                            if ub.fin {
+                                c.rx_proto_err += 1u32
+                                ub.data.clear()
+                                done = true
+                            }
+                        },
+                        _ => {
+                            c.rx_proto_err += 1u32
+                            ub.data.clear()
+                            done = true
+                        },
+                    }
+                    break
+                },
+            }
+            if cmd.cmd == TUIC_CMD_PACKET || cmd.cmd == TUIC_CMD_HEARTBEAT || cmd.cmd == TUIC_CMD_DISSOCIATE {
+                tuic_dispatch_command(mut c, bv, cmd, now_ns)
+                ub.data.consume(cmd.consumed)
+                if ub.data.is_empty() && ub.fin {
+                    done = true
+                    break
+                }
+            } else {
+                c.rx_proto_err += 1u32
+                ub.data.clear()
+                done = true
+                break
+            }
+        }
+        if done {
+            quic_core_forget_stream(mut c.qc, sid)
+        } else {
+            c.uni_rx.insert(sid, move ub)
+        }
+    }
+}
+
+priv fn tuic_process_rx(mut c: TuicClient, now_ns: u64, mut out_app: std.bytes.Bytes) {
+    let sids = quic_core_stream_ids(c.qc)
+    for i in 0..sids.len() {
+        let sid = sids[i]
+        if sid == 0u64 {
+            let data = quic_core_take_stream_data(mut c.qc, 0u64)
+            if !data.is_empty() {
+                out_app.push_bytes(data.view_of())
+            }
+            if quic_core_stream_fin(c.qc, 0u64) {
+                c.peer_closed = true
+            }
+            if quic_core_stream_reset(c.qc, 0u64) is .Some(err_code) {
+                c.peer_closed = true
+                if c.failed_msg.is_empty() {
+                    c.failed_msg = "tuic tcp stream reset: $err_code"
+                }
+                quic_core_reset_stream_cleanup(mut c.qc, 0u64)
+            }
+        } else if (sid & 0x3u64) == 0x3u64 {
+            if quic_core_stream_reset(c.qc, sid) is .Some(err_code) {
+                if c.failed_msg.is_empty() {
+                    c.failed_msg = "tuic server uni stream reset: $err_code"
+                    c.rx_proto_err += 1u32
+                }
+                let _ = c.uni_rx.remove(sid)
+                quic_core_reset_stream_cleanup(mut c.qc, sid)
+            } else {
+                let more = quic_core_take_stream_data(mut c.qc, sid)
+                let fin = quic_core_stream_fin(c.qc, sid)
+                let ub_opt = c.uni_rx.remove(sid)
+                let ub = match ub_opt {
+                    .Some(u) => u,
+                    .None => TuicUniRx.new(),
+                }
+                if !more.is_empty() {
+                    ub.data.push_bytes(more.view_of())
+                }
+                if fin {
+                    ub.fin = true
+                }
+                c.uni_rx.insert(sid, move ub)
+            }
+        } else {
+            if quic_core_stream_reset(c.qc, sid) is .Some(_) {
+                // ignore resets on non-TUIC streams (e.g. server-initiated bidi)
+            } else {
+                quic_core_forget_stream(mut c.qc, sid)
+            }
+        }
+    }
+    tuic_process_uni_streams(mut c, now_ns)
+    let dgrams = std.mem.replace(mut c.qc.rx_datagrams, [])
+    for i in 0..dgrams.len() {
+        let buf = dgrams[i].view_of()
+        let pos = 0u64
+        loop {
+            if pos >= buf.len {
+                break
+            }
+            let dec_res: Result<TuicCommand, Hy2Error> = try {
+                .Ok(decode_tuic_command(buf[pos..buf.len])?)
+            } catch {
+                err => .Err(err),
+            }
+            let cmd = match dec_res {
+                .Ok(cm) => cm,
+                .Err(e) => {
+                    c.rx_proto_err += 1u32
+                    break
+                },
+            }
+            let next = pos + cmd.consumed
+            if next <= pos || next > buf.len {
+                c.rx_proto_err += 1u32
+                break
+            }
+            tuic_dispatch_command(mut c, buf[pos..buf.len], cmd, now_ns)
+            pos = next
+        }
+    }
+}
+
+pub fn tuic_on_datagram_at(mut c: TuicClient, wire: [u8], rand_bytes: [u8], now_ns: u64, mut out_app: std.bytes.Bytes) -> Vec<Vec<u8>> fails { Tls13Error } {
+    if c.phase == .Closed || c.qc.phase == .Closed {
+        return []
+    }
+    if wire.len > c.qc.max_rx_wire {
+        c.qc.max_rx_wire = wire.len
+    }
+    let res_opt: Result<QuicIngestResult, Tls13Error> = try {
+        .Ok(quic_core_ingest(mut c.qc, wire, rand_bytes, now_ns)?)
+    } catch {
+        err => .Err(err),
+    }
+    let res = match res_opt {
+        .Ok(r) => r,
+        .Err(e) => {
+            if c.qc.phase == .Closed {
+                c.phase = .Closed
+            }
+            fail e
+        },
+    }
+    let got_ap = res.got_ap_pn
+    let remind = res.remind_ack
+    let out: Vec<Vec<u8>> = move res.dgrams
+    if c.qc.phase == .Closed {
+        c.phase = .Closed
+        return out
+    }
+    if c.qc.phase == .H3Auth && !c.auth_sent {
+        tuic_send_initial_commands(mut c, rand_bytes, now_ns, mut out)?
+    }
+    if c.qc.phase == .Ready {
+        tuic_process_rx(mut c, now_ns, mut out_app)
+    }
+    quic_core_finish(mut c.qc, rand_bytes, now_ns, got_ap, remind, mut out)?
+    out
+}
+
+pub fn tuic_flush_ack(mut c: TuicClient, rand_bytes: [u8]) -> Vec<Vec<u8>> {
+    if c.phase == .Closed || c.qc.phase == .Closed {
+        return []
+    }
+    quic_flush_ack(mut c.qc, rand_bytes)
+}
+
+pub fn tuic_poll_retransmit(mut c: TuicClient, now_ns: u64, rand_bytes: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if c.phase == .Closed || c.qc.phase == .Closed {
+        return out
+    }
+    let resend = quic_poll_retransmit(mut c.qc, now_ns, rand_bytes)
+    for d in move resend {
+        out.push(move d)
+    }
+    if c.qc.phase == .Closed {
+        c.phase = .Closed
+        return out
+    }
+    if c.phase == .Ready {
+        let fin_res: Result<(), Tls13Error> = try {
+            quic_core_finish(mut c.qc, rand_bytes, now_ns, false, false, mut out)?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        match fin_res {
+            .Ok(_) => (),
+            .Err(e) => {
+                c.phase = .Closed
+                match e {
+                    Tls13Error.Protocol { msg } => { c.failed_msg = msg.clone() },
+                    Tls13Error.Alert { code: _ } => { c.failed_msg = "tuic alert" },
+                    Tls13Error.BadServerName {} => { c.failed_msg = "tuic tls error" },
+                    Tls13Error.TrustStoreFailed { msg } => { c.failed_msg = msg.clone() },
+                    Tls13Error.UnsupportedVersion {} => { c.failed_msg = "tuic tls version" },
+                    Tls13Error.UnsupportedSuite {} => { c.failed_msg = "tuic tls suite" },
+                    Tls13Error.UnsupportedHrr {} => { c.failed_msg = "tuic tls hrr" },
+                    Tls13Error.BadKeyShare {} => { c.failed_msg = "tuic tls key share" },
+                    Tls13Error.BadCert { fault: _, depth: _ } => { c.failed_msg = "tuic tls cert" },
+                    Tls13Error.BadCertVerify {} => { c.failed_msg = "tuic tls cert verify" },
+                    Tls13Error.BadFinished {} => { c.failed_msg = "tuic tls finished" },
+                    Tls13Error.RecordOverflow {} => { c.failed_msg = "tuic tls record" },
+                    Tls13Error.PeerClosed {} => { c.failed_msg = "tuic tls peer closed" },
+                    Tls13Error.Io { msg } => { c.failed_msg = msg.clone() },
+                }
+            },
+        }
+    }
+    if c.phase == .Ready && c.qc.phase == .Ready {
+        let iv_ms = if c.heartbeat_interval_ms == 0u32 { TUIC_DEFAULT_HEARTBEAT_MS } else { c.heartbeat_interval_ms }
+        let iv_ns = iv_ms.to_u64() * 1_000_000u64
+        if now_ns >= c.heartbeat_last_ns + iv_ns {
+            let hb = std.bytes.Bytes.with_capacity(4u64)
+            encode_tuic_heartbeat(mut hb)
+            let hb_res: Result<Vec<Vec<u8>>, Hy2Error> = try {
+                .Ok(quic_core_send_datagram(mut c.qc, hb.view_of(), rand_bytes)?)
+            } catch {
+                err => .Err(err),
+            }
+            match hb_res {
+                .Ok(ds) => {
+                    for d in move ds {
+                        out.push(move d)
+                    }
+                    c.heartbeat_last_ns = now_ns
+                    c.heartbeats_sent += 1u32
+                },
+                .Err(e) => {
+                    c.failed_msg = "tuic heartbeat send failed"
+                    c.phase = .Closed
+                    c.qc.phase = .Closed
+                },
+            }
+        }
+    }
+    tuic_cleanup_reasm(mut c, now_ns)
+    out
+}

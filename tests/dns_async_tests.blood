@@ -1,0 +1,961 @@
+namespace bcore
+
+// ---------------------------------------------------------------------------
+// Test helpers (deterministic, no external network)
+// ---------------------------------------------------------------------------
+
+priv fn dna_a_response(query: [u8], ip: std.sys.Ipv4Addr) -> Vec<u8> fails { DnsError } {
+    let q = parse_dns_question(query)?
+    encode_dns_a_response(query, q, ip, 60u32)
+}
+
+priv fn dna_with_rcode(resp: Vec<u8>, rcode: u8) -> Vec<u8> {
+    let out = resp.clone()
+    out[3] = (out[3] & 0xf0u8) | (rcode & 0x0fu8)
+    out
+}
+
+priv fn dna_http_resp(status: u16, ct: str, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(256u64 + body.len)
+    b.push_str("HTTP/1.1 ")
+    b.push_u64(status.to_u64())
+    b.push_str(" X\r\n")
+    if !ct.is_empty() {
+        b.push_str("Content-Type: ")
+        b.push_str(ct)
+        b.push_str("\r\n")
+    }
+    b.push_str("Content-Length: ")
+    b.push_u64(body.len)
+    b.push_str("\r\n\r\n")
+    b.push_bytes(body)
+    b.into_vec()
+}
+
+priv fn dna_http_chunked(resp_status: u16, ct: str, body: [u8], chunk_len: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(256u64 + body.len + 32u64)
+    b.push_str("HTTP/1.1 ")
+    b.push_u64(resp_status.to_u64())
+    b.push_str(" X\r\n")
+    b.push_str("Content-Type: ")
+    b.push_str(ct)
+    b.push_str("\r\nTransfer-Encoding: chunked\r\n\r\n")
+    let off = 0u64
+    loop {
+        if off >= body.len {
+            break
+        }
+        let rem = body.len - off
+        let n = if rem > chunk_len { chunk_len } else { rem }
+        let hs = std.enc.hex_str([n.to_u8()])
+        b.push_str(hs)
+        b.push_str("\r\n")
+        b.push_bytes(body[off..off + n])
+        b.push_str("\r\n")
+        off += n
+    }
+    b.push_str("0\r\n\r\n")
+    b.into_vec()
+}
+
+priv fn dna_http_headers_only(cl: u64, ct: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(160u64)
+    b.push_str("HTTP/1.1 200 OK\r\nContent-Type: ")
+    b.push_str(ct)
+    b.push_str("\r\nContent-Length: ")
+    b.push_u64(cl)
+    b.push_str("\r\n\r\n")
+    b.into_vec()
+}
+
+priv fn dna_bootstrap_answer(domain: str, ip: std.sys.Ipv4Addr) -> Vec<u8> fails { DnsError } {
+    let q = encode_dns_a_query(ASYNC_DNS_BOOTSTRAP_QID, domain)
+    let question = parse_dns_question(q.view_of())?
+    encode_dns_a_response(q.view_of(), question, ip, 60u32)
+}
+
+priv fn dna_find(req: [u8], needle: str) -> bool {
+    std.bytes.find(req, 0u64, req.len, needle) < req.len
+}
+
+// ---------------------------------------------------------------------------
+// Pure helper tests
+// ---------------------------------------------------------------------------
+
+test "async dns upstream parsing and bootstrap filtering" {
+    let .Some(dot) = async_dns_parse_upstream("tls://dns.google") else { assert false }
+    assert dot.scheme == .Dot && dot.host == "dns.google" && dot.port == 853u16 && dot.path.is_empty()
+    let .Some(dot2) = async_dns_parse_upstream("tls://dns.google:8853#tag") else { assert false }
+    assert dot2.port == 8853u16 && dot2.host == "dns.google"
+    let .Some(dot6) = async_dns_parse_upstream("tls://[2001:4860:4860::8888]:853") else { assert false }
+    assert dot6.host == "2001:4860:4860::8888" && dot6.port == 853u16
+
+    let .Some(doh) = async_dns_parse_upstream("https://dns.google/dns-query") else { assert false }
+    assert doh.scheme == .Doh && doh.host == "dns.google" && doh.port == 443u16 && doh.path == "/dns-query"
+    let .Some(doh2) = async_dns_parse_upstream("https://dns.google:8443/q?x=1#tag") else { assert false }
+    assert doh2.port == 8443u16 && doh2.path == "/q?x=1"
+    let .Some(doh3) = async_dns_parse_upstream("https://dns.google") else { assert false }
+    assert doh3.path == "/"
+
+    let .Some(u1) = async_dns_parse_upstream("8.8.8.8") else { assert false }
+    assert u1.scheme == .Udp && u1.host == "8.8.8.8" && u1.port == 53u16
+    let .Some(u2) = async_dns_parse_upstream("8.8.8.8:5353") else { assert false }
+    assert u2.port == 5353u16
+    let .Some(u3) = async_dns_parse_upstream("udp://1.1.1.1:53") else { assert false }
+    assert u3.scheme == .Udp && u3.host == "1.1.1.1" && u3.port == 53u16
+
+    assert async_dns_parse_upstream("") is .None
+    assert async_dns_parse_upstream("quic://dns.example") is .None
+    assert async_dns_parse_upstream("http://dns.example/dns-query") is .None
+    assert async_dns_parse_upstream("tls://:853") is .None
+    assert async_dns_parse_upstream("tls://dns.example:0") is .None
+    assert async_dns_parse_upstream("tls://dns.example:70000") is .None
+    assert async_dns_parse_upstream("https://") is .None
+    assert async_dns_parse_upstream("https://[::1") is .None
+
+    let .Some(b1) = async_dns_parse_bootstrap_addr("9.9.9.9") else { assert false }
+    assert b1.port() == 53u16 && b1.text() == "9.9.9.9:53"
+    let .Some(b2) = async_dns_parse_bootstrap_addr("9.9.9.9:5353#tag") else { assert false }
+    assert b2.port() == 5353u16
+    let .Some(b3) = async_dns_parse_bootstrap_addr("udp://1.1.1.1") else { assert false }
+    assert b3.text() == "1.1.1.1:53"
+    assert async_dns_parse_bootstrap_addr("tls://1.1.1.1") is .None
+    assert async_dns_parse_bootstrap_addr("https://8.8.8.8/dns-query") is .None
+    assert async_dns_parse_bootstrap_addr("dns.example.com") is .None
+    assert async_dns_parse_bootstrap_addr("dns.example.com:53") is .None
+    assert async_dns_parse_bootstrap_addr("") is .None
+
+    let defaults = ["tls://1.1.1.1", "9.9.9.9", "https://8.8.8.8/dns-query", "223.5.5.5:5353", "dns.example.com:53", "udp://1.0.0.1"]
+    let servers = async_dns_bootstrap_servers(defaults)
+    assert servers.len() == 3u64
+    assert servers[0].text() == "9.9.9.9:53"
+    assert servers[1].text() == "223.5.5.5:5353"
+    assert servers[2].text() == "1.0.0.1:53"
+}
+
+test "async dns quota admission and graceful rejection" {
+    assert async_dns_admit(0u64)
+    assert async_dns_admit(63u64)
+    assert !async_dns_admit(64u64)
+    assert !async_dns_admit(1000u64)
+    assert async_dns_admit_slot(63u64) is .Some(64u64)
+    assert async_dns_admit_slot(64u64) is .None
+    assert async_dns_release_slot(64u64) == 63u64
+    assert async_dns_release_slot(0u64) == 0u64
+
+    provide { std.sys.Host } {
+        let q = encode_dns_a_query(0x1201u16, "quota.example")
+        // Full table rejects immediately with no handle / no socket.
+        let rejected = async_dns_try_start(MAX_ASYNC_DNS_CONNS, q.view_of(), ["tls://dns.example"], [], "", true, 0u64, 100u64, 500u64)
+        assert rejected is .None
+
+        // Reclaimed slot admits again; invalid config terminates cleanly.
+        let active = 0u64
+        loop {
+            if active >= MAX_ASYNC_DNS_CONNS { break }
+            let .Some(next) = async_dns_admit_slot(active) else { assert false }
+            assert next == active + 1u64
+            active = next
+        }
+        assert async_dns_admit_slot(active) is .None
+        active = async_dns_release_slot(active)
+        let .Some(slot) = async_dns_admit_slot(active) else { assert false }
+        assert slot == active + 1u64
+
+        let admitted = async_dns_try_start(active, q.view_of(), [], [], "", true, 0u64, 100u64, 500u64)
+        let .Some(d0) = admitted else { assert false }
+        let d = d0
+        assert d.phase == .Failed && d.error == .NoUpstreams
+        assert d.is_terminal() && d.is_released() && d.fd < 0
+        active = async_dns_release_slot(slot)
+        assert active == MAX_ASYNC_DNS_CONNS - 1u64
+    }
+}
+
+test "async dns request encoding for dot doh and udp" {
+    let q = encode_dns_a_query(0x1234u16, "dns.example")
+    let qv = q.view_of()
+
+    let .Some(dot) = async_dns_parse_upstream("tls://dns.example") else { assert false }
+    let dot_req = async_dns_build_request(dot, qv)
+    let expect_frame = encode_dot_frame(qv)
+    assert dot_req.len() == expect_frame.len()
+    assert dot_req[0] == ((qv.len >> 8) & 0xffu64).to_u8()
+    assert dot_req[1] == (qv.len & 0xffu64).to_u8()
+    assert dot_req.view_of()[2..dot_req.len()] == qv
+
+    let .Some(doh) = async_dns_parse_upstream("https://dns.example/dns-query") else { assert false }
+    let doh_req = async_dns_build_request(doh, qv)
+    let dr = doh_req.view_of()
+    assert dna_find(dr, "POST /dns-query HTTP/1.1\r\n")
+    assert dna_find(dr, "Host: dns.example\r\n")
+    assert dna_find(dr, "Accept: application/dns-message\r\n")
+    assert dna_find(dr, "Content-Type: application/dns-message\r\n")
+    assert dna_find(dr, "Content-Length: ")
+    assert dr[doh_req.len() - qv.len..doh_req.len()] == qv
+
+    let .Some(doh_port) = async_dns_parse_upstream("https://dns.example:8443/dns-query") else { assert false }
+    let dh2 = async_dns_build_request(doh_port, qv)
+    assert dna_find(dh2.view_of(), "Host: dns.example:8443\r\n")
+
+    let .Some(udp) = async_dns_parse_upstream("udp://9.9.9.9:53") else { assert false }
+    let ureq = async_dns_build_request(udp, qv)
+    assert ureq.view_of() == qv
+}
+
+test "async dns dot parser fragmentation sticky frames and errors" {
+    let q = encode_dns_a_query(0x2345u16, "dot.example")
+    let qv = q.view_of()
+    let ip = std.sys.Ipv4Addr.parse("203.0.113.9")?
+    let resp = dna_a_response(qv, ip)?
+    let frame = encode_dot_frame(resp.view_of())
+
+    // Byte-by-byte fragmentation across length prefix and DNS wire.
+    let p = AsyncDnsResponseParser.new(.Dot, ASYNC_DNS_MAX_RESPONSE_BYTES)
+    let done = false
+    for i in 0..frame.len() {
+        p.feed(frame.view_of()[i..i + 1u64])
+        let r = p.parse(qv)
+        if i + 1u64 < frame.len() {
+            assert r is .NeedMore
+        } else {
+            match r {
+                .Response { wire } => {
+                    assert wire == resp
+                    assert p.consumed == frame.len()
+                    done = true
+                },
+                _ => assert false,
+            }
+        }
+    }
+    assert done
+
+    // Two complete frames in one read: first consumed, second remains buffered.
+    let q2 = encode_dns_a_query(0x2346u16, "two.example")
+    let r2 = dna_a_response(q2.view_of(), ip)?
+    let f2 = encode_dot_frame(r2.view_of())
+    let p2 = AsyncDnsResponseParser.new(.Dot, ASYNC_DNS_MAX_RESPONSE_BYTES)
+    p2.feed(frame.view_of())
+    p2.feed(f2.view_of())
+    match p2.parse(qv) {
+        .Response { wire } => {
+            assert wire == resp
+            assert p2.consumed == frame.len()
+            assert p2.buf.len() == f2.len()
+        },
+        _ => assert false,
+    }
+    match p2.parse(q2.view_of()) {
+        .Response { wire } => {
+            assert wire == r2
+            assert p2.consumed == f2.len()
+        },
+        _ => assert false,
+    }
+
+    // Errors: zero length, oversized frame, wrong id, short DNS message.
+    let pzero = AsyncDnsResponseParser.new(.Dot, ASYNC_DNS_MAX_RESPONSE_BYTES)
+    pzero.feed([0u8, 0u8])
+    assert pzero.parse(qv) is .Error { kind: .BadDotFrame }
+
+    let pbig = AsyncDnsResponseParser.new(.Dot, 16u64)
+    pbig.feed([0u8, 40u8])
+    assert pbig.parse(qv) is .Error { kind: .BodyTooLarge }
+
+    let pshort = AsyncDnsResponseParser.new(.Dot, ASYNC_DNS_MAX_RESPONSE_BYTES)
+    let short_frame = encode_dot_frame([1u8, 2u8, 3u8, 4u8, 5u8])
+    pshort.feed(short_frame.view_of())
+    assert pshort.parse(qv) is .Error { kind: .BadResponse }
+
+    let qbad = encode_dns_a_query(0x9999u16, "dot.example")
+    let bad_resp = dna_a_response(qbad.view_of(), ip)?
+    let badid = encode_dot_frame(bad_resp.view_of())
+    let pbad = AsyncDnsResponseParser.new(.Dot, ASYNC_DNS_MAX_RESPONSE_BYTES)
+    pbad.feed(badid.view_of())
+    assert pbad.parse(qv) is .Error { kind: .BadId }
+
+    let ptrunc = AsyncDnsResponseParser.new(.Dot, ASYNC_DNS_MAX_RESPONSE_BYTES)
+    ptrunc.feed(frame.view_of()[0..frame.len() - 1u64])
+    assert ptrunc.parse(qv) is .NeedMore
+
+    // Retry rcodes trigger failover, NXDOMAIN is a valid terminal answer.
+    let sf = dna_with_rcode(resp, 2u8)
+    let fsf = encode_dot_frame(sf.view_of())
+    let psf = AsyncDnsResponseParser.new(.Dot, ASYNC_DNS_MAX_RESPONSE_BYTES)
+    psf.feed(fsf.view_of())
+    assert psf.parse(qv) is .Retry { rcode: 2u8 }
+
+    let rf = dna_with_rcode(resp, 5u8)
+    let frf = encode_dot_frame(rf.view_of())
+    let prf = AsyncDnsResponseParser.new(.Dot, ASYNC_DNS_MAX_RESPONSE_BYTES)
+    prf.feed(frf.view_of())
+    assert prf.parse(qv) is .Retry { rcode: 5u8 }
+
+    let nx = dna_with_rcode(resp, 3u8)
+    let fnx = encode_dot_frame(nx.view_of())
+    let pnx = AsyncDnsResponseParser.new(.Dot, ASYNC_DNS_MAX_RESPONSE_BYTES)
+    pnx.feed(fnx.view_of())
+    match pnx.parse(qv) {
+        .Response { wire } => assert dns_response_rcode(wire.view_of()) == 3u8,
+        _ => assert false,
+    }
+}
+
+test "async dns doh parser content length chunked partial sticky and errors" {
+    let q = encode_dns_a_query(0x3456u16, "doh.example")
+    let qv = q.view_of()
+    let ip = std.sys.Ipv4Addr.parse("203.0.113.10")?
+    let body = dna_a_response(qv, ip)?
+    let http = dna_http_resp(200u16, "application/dns-message", body.view_of())
+
+    // Byte-by-byte partial read.
+    let p = AsyncDnsResponseParser.new(.Doh, ASYNC_DNS_MAX_RESPONSE_BYTES)
+    let done = false
+    for i in 0..http.len() {
+        p.feed(http.view_of()[i..i + 1u64])
+        let r = p.parse(qv)
+        if i + 1u64 < http.len() {
+            assert r is .NeedMore
+        } else {
+            match r {
+                .Response { wire } => {
+                    assert wire == body
+                    assert p.consumed == http.len()
+                    done = true
+                },
+                _ => assert false,
+            }
+        }
+    }
+    assert done
+
+    // Sticky trailing bytes: consumed exact response, remainder preserved.
+    let psticky = AsyncDnsResponseParser.new(.Doh, ASYNC_DNS_MAX_RESPONSE_BYTES)
+    psticky.feed(http.view_of())
+    psticky.feed(std.bytes.of_str("TRAILING").view_of())
+    match psticky.parse(qv) {
+        .Response { wire } => {
+            assert wire == body
+            assert psticky.consumed == http.len()
+            assert psticky.buf.len() == 8u64
+        },
+        _ => assert false,
+    }
+
+    // Chunked body split across partial reads.
+    let chunked = dna_http_chunked(200u16, "application/dns-message", body.view_of(), 7u64)
+    let pc = AsyncDnsResponseParser.new(.Doh, ASYNC_DNS_MAX_RESPONSE_BYTES)
+    let pos = 0u64
+    while pos < chunked.len() {
+        let take = if chunked.len() - pos > 5u64 { 5u64 } else { chunked.len() - pos }
+        pc.feed(chunked.view_of()[pos..pos + take])
+        pos += take
+        let r = pc.parse(qv)
+        if pos < chunked.len() {
+            assert r is .NeedMore
+        } else {
+            match r {
+                .Response { wire } => {
+                    assert wire == body
+                    assert pc.consumed == chunked.len()
+                },
+                _ => assert false,
+            }
+        }
+    }
+
+    // Bad status, bad/missing content type.
+    let bad_status = dna_http_resp(500u16, "application/dns-message", body.view_of())
+    let ps = AsyncDnsResponseParser.new(.Doh, ASYNC_DNS_MAX_RESPONSE_BYTES)
+    ps.feed(bad_status.view_of())
+    assert ps.parse(qv) is .Error { kind: .BadStatus }
+
+    let bad_ct = dna_http_resp(200u16, "text/plain", body.view_of())
+    let pct = AsyncDnsResponseParser.new(.Doh, ASYNC_DNS_MAX_RESPONSE_BYTES)
+    pct.feed(bad_ct.view_of())
+    assert pct.parse(qv) is .Error { kind: .BadContentType }
+
+    let no_ct = dna_http_resp(200u16, "", body.view_of())
+    let pnc = AsyncDnsResponseParser.new(.Doh, ASYNC_DNS_MAX_RESPONSE_BYTES)
+    pnc.feed(no_ct.view_of())
+    assert pnc.parse(qv) is .Error { kind: .BadContentType }
+
+    // Oversized content-length header rejected before body arrives.
+    let big_hdr = dna_http_headers_only(70000u64, "application/dns-message")
+    let pbig = AsyncDnsResponseParser.new(.Doh, ASYNC_DNS_MAX_RESPONSE_BYTES)
+    pbig.feed(big_hdr.view_of())
+    assert pbig.parse(qv) is .Error { kind: .BodyTooLarge }
+
+    // Oversized chunked body against small max_bytes.
+    let psmall = AsyncDnsResponseParser.new(.Doh, 16u64)
+    psmall.feed(chunked.view_of())
+    assert psmall.parse(qv) is .Error { kind: .BodyTooLarge }
+
+    // Retry rcode over DoH.
+    let sf = dna_with_rcode(body, 5u8)
+    let sf_http = dna_http_resp(200u16, "application/dns-message", sf.view_of())
+    let psf = AsyncDnsResponseParser.new(.Doh, ASYNC_DNS_MAX_RESPONSE_BYTES)
+    psf.feed(sf_http.view_of())
+    assert psf.parse(qv) is .Retry { rcode: 5u8 }
+
+    // Bad chunk framing maps to HttpError.
+    let malformed = std.bytes.Bytes.with_capacity(128u64)
+    malformed.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\n")
+    let pm = AsyncDnsResponseParser.new(.Doh, ASYNC_DNS_MAX_RESPONSE_BYTES)
+    pm.feed(malformed.view_of())
+    assert pm.parse(qv) is .Error { kind: .HttpError }
+
+    // UDP datagram semantics: new feed replaces previous datagram.
+    let pu = AsyncDnsResponseParser.new(.Udp, ASYNC_DNS_MAX_RESPONSE_BYTES)
+    pu.feed(body.view_of())
+    match pu.parse(qv) {
+        .Response { wire } => assert wire == body,
+        _ => assert false,
+    }
+    let qbad = encode_dns_a_query(0x9999u16, "doh.example")
+    let wrong = dna_a_response(qbad.view_of(), ip)?
+    pu.feed(wrong.view_of())
+    assert pu.parse(qv) is .Error { kind: .BadId }
+}
+
+// ---------------------------------------------------------------------------
+// Simulated state machine tests (injected decrypted bytes / mock TLS events)
+// ---------------------------------------------------------------------------
+
+test "async dns simulated dot roundtrip fragmented byte by byte" {
+    provide { std.sys.Host } {
+        let q = encode_dns_a_query(0x2222u16, "dot.sim.example")
+        let qv = q.view_of()
+        let ip = std.sys.Ipv4Addr.parse("203.0.113.9")?
+        let resp = dna_a_response(qv, ip)?
+        let frame = encode_dot_frame(resp.view_of())
+
+        let d0 = async_dns_test_start(qv, ["tls://203.0.113.10#tag"], [], 1000u64, 1000u64, 5000u64)
+        let d = d0
+        assert d.phase == .Connecting && d.upstream_index == 0u64
+        assert d.fd < 0 && d.want_write() && !d.want_read()
+        assert d.next_deadline_ns() is .Some(2000u64)
+        assert !d.is_terminal() && d.is_released()
+
+        assert d.on_event(false, false, 1999u64) is .InProgress
+        assert d.test_connect_ready(1000u64) is .InProgress
+        assert d.phase == .TlsHandshake && d.want_read() && !d.want_write()
+        assert d.test_tls_established(1000u64) is .InProgress
+        assert d.phase == .Receiving && d.want_read() && !d.want_write()
+        let req = async_dns_test_request(d)
+        let expect_req = encode_dot_frame(qv)
+        assert req == expect_req
+
+        let done = false
+        for i in 0..frame.len() {
+            let fstep = d.test_feed(frame.view_of()[i..i + 1u64], 1000u64)
+            if i + 1u64 < frame.len() {
+                assert fstep is .InProgress
+                assert d.phase == .Receiving && d.response.is_empty()
+            } else {
+                assert fstep is .Done
+                assert d.phase == .Done
+                assert d.response == resp
+                assert d.is_terminal() && d.is_released() && d.fd < 0
+                assert d.next_deadline_ns() is .None
+                done = true
+            }
+        }
+        assert done
+        assert d.take_response() == resp
+        assert d.take_response().is_empty()
+        assert d.on_event(true, true, 9999u64) is .Done
+    }
+}
+
+test "async dns simulated doh roundtrip chunked failover and rejection" {
+    provide { std.sys.Host } {
+        let q = encode_dns_a_query(0x3333u16, "doh.sim.example")
+        let qv = q.view_of()
+        let ip = std.sys.Ipv4Addr.parse("203.0.113.11")?
+        let body = dna_a_response(qv, ip)?
+
+        // DoH hostname requires bootstrap via plain-IP default server.
+        let d0 = async_dns_test_start(qv, ["https://dns.example/dns-query"], ["tls://9.9.9.9", "9.9.9.9", "https://8.8.8.8/dns-query", "dns.example.com"], 0u64, 1000u64, 5000u64)
+        let d = d0
+        assert d.phase == .Bootstrapping
+        let .Some(ba) = d.bootstrap_addr else { assert false }
+        assert ba.text() == "9.9.9.9:53"
+        let ba_reply = dna_bootstrap_answer("dns.example", ip)?
+        assert d.test_bootstrap_reply(ba_reply.view_of(), 10u64) is .InProgress
+        assert d.phase == .Connecting
+        let .Some(rip) = d.resolved_ip else { assert false }
+        assert rip.bits() == ip.bits()
+        assert d.bootstrap_addr is .None
+        assert d.test_connect_ready(20u64) is .InProgress
+        assert d.phase == .TlsHandshake
+        assert d.test_tls_established(30u64) is .InProgress
+        assert d.phase == .Receiving
+        let doh_req = async_dns_test_request(d)
+        let dr = doh_req.view_of()
+        assert dna_find(dr, "POST /dns-query HTTP/1.1\r\n")
+        assert dna_find(dr, "Host: dns.example\r\n")
+        let http = dna_http_resp(200u16, "application/dns-message", body.view_of())
+        assert d.test_feed(http.view_of()[0..17u64], 40u64) is .InProgress
+        assert d.response.is_empty()
+        assert d.test_feed(http.view_of()[17u64..http.len()], 50u64) is .Done
+        assert d.response == body && d.phase == .Done && d.is_released()
+
+        // Chunked DoH response split across partial reads.
+        let d2 = async_dns_test_start(qv, ["https://203.0.113.10/dns-query"], [], 0u64, 1000u64, 5000u64)
+        assert d2.phase == .Connecting
+        assert d2.test_connect_ready(0u64) is .InProgress
+        assert d2.test_tls_established(0u64) is .InProgress
+        let chunked = dna_http_chunked(200u16, "application/dns-message", body.view_of(), 7u64)
+        let pos = 0u64
+        while pos < chunked.len() {
+            let take = if chunked.len() - pos > 5u64 { 5u64 } else { chunked.len() - pos }
+            let st = d2.test_feed(chunked.view_of()[pos..pos + take], 100u64)
+            pos += take
+            if pos < chunked.len() {
+                assert st is .InProgress
+            } else {
+                assert st is .Done
+            }
+        }
+        assert d2.response == body && d2.phase == .Done
+
+        // Bad content-type on first upstream advances to second healthy one.
+        let d3 = async_dns_test_start(qv, ["https://203.0.113.10/a", "https://203.0.113.20/b"], [], 0u64, 1000u64, 5000u64)
+        assert d3.phase == .Connecting
+        assert d3.test_connect_ready(0u64) is .InProgress
+        assert d3.test_tls_established(0u64) is .InProgress
+        let bad_ct_http = dna_http_resp(200u16, "text/plain", body.view_of())
+        assert d3.test_feed(bad_ct_http.view_of(), 10u64) is .InProgress
+        assert d3.upstream_index == 1u64 && d3.phase == .Connecting
+        assert d3.error == .BadResponse && d3.response.is_empty()
+        assert d3.test_connect_ready(20u64) is .InProgress
+        assert d3.test_tls_established(30u64) is .InProgress
+        let good_http = dna_http_resp(200u16, "application/dns-message", body.view_of())
+        assert d3.test_feed(good_http.view_of(), 40u64) is .Done
+        assert d3.response == body && d3.upstream_index == 1u64 && d3.error == .None
+
+        // Bad status is a failure, not a response.
+        let d4 = async_dns_test_start(qv, ["https://203.0.113.10/a"], [], 0u64, 1000u64, 5000u64)
+        assert d4.test_connect_ready(0u64) is .InProgress
+        assert d4.test_tls_established(0u64) is .InProgress
+        let bad_status_http = dna_http_resp(404u16, "application/dns-message", body.view_of())
+        assert d4.test_feed(bad_status_http.view_of(), 5u64) is .Failed
+        assert d4.phase == .Failed && d4.error == .BadResponse && d4.response.is_empty()
+        assert d4.is_released()
+
+        // Oversized body header is rejected with ResponseTooLarge.
+        let d5 = async_dns_test_start(qv, ["https://203.0.113.10/a"], [], 0u64, 1000u64, 5000u64)
+        assert d5.test_connect_ready(0u64) is .InProgress
+        assert d5.test_tls_established(0u64) is .InProgress
+        let big_hdr = dna_http_headers_only(70000u64, "application/dns-message")
+        assert d5.test_feed(big_hdr.view_of(), 5u64) is .Failed
+        assert d5.phase == .Failed && d5.error == .ResponseTooLarge && d5.response.is_empty()
+        assert d5.is_released()
+    }
+}
+
+test "async dns timeout exact deadlines handshake and response stalls" {
+    provide { std.sys.Host } {
+        let q = encode_dns_a_query(0x4444u16, "timeout.sim.example")
+        let qv = q.view_of()
+        let ip = std.sys.Ipv4Addr.parse("203.0.113.12")?
+        let body = dna_a_response(qv, ip)?
+
+        // Mid-response stall fails at exact per-upstream deadline.
+        let d0 = async_dns_test_start(qv, ["tls://203.0.113.10"], [], 1000u64, 100u64, 1000u64)
+        let d = d0
+        assert d.test_connect_ready(1010u64) is .InProgress
+        assert d.test_tls_established(1020u64) is .InProgress
+        assert d.phase == .Receiving
+        assert d.on_event(false, false, 1099u64) is .InProgress
+        assert d.on_timeout(1100u64) is .Failed
+        assert d.phase == .Failed && d.error == .Timeout && d.response.is_empty()
+        assert d.is_terminal() && d.is_released() && d.next_deadline_ns() is .None
+
+        // Mid-handshake stall advances to second healthy upstream and resets deadline.
+        let d1 = async_dns_test_start(qv, ["tls://203.0.113.10", "tls://203.0.113.20"], [], 0u64, 100u64, 1000u64)
+        assert d1.test_connect_ready(10u64) is .InProgress
+        assert d1.phase == .TlsHandshake
+        assert d1.on_event(false, false, 99u64) is .InProgress
+        assert d1.on_timeout(100u64) is .InProgress
+        assert d1.upstream_index == 1u64 && d1.phase == .Connecting
+        assert d1.next_deadline_ns() is .Some(200u64)
+        assert d1.test_connect_ready(150u64) is .InProgress
+        assert d1.test_tls_established(150u64) is .InProgress
+        let frame = encode_dot_frame(body.view_of())
+        assert d1.test_feed(frame.view_of(), 160u64) is .Done
+        assert d1.response == body && d1.upstream_index == 1u64 && d1.error == .None
+
+        // Blackhole at TCP connect stage: no events, exact timeout advances.
+        let d2 = async_dns_test_start(qv, ["tls://203.0.113.10", "tls://203.0.113.20"], [], 0u64, 100u64, 1000u64)
+        assert d2.phase == .Connecting
+        assert d2.on_event(false, false, 100u64) is .InProgress
+        assert d2.upstream_index == 1u64 && d2.phase == .Connecting
+        assert d2.next_deadline_ns() is .Some(200u64)
+        assert d2.test_connect_ready(120u64) is .InProgress
+        assert d2.test_tls_established(120u64) is .InProgress
+        assert d2.test_feed(frame.view_of(), 130u64) is .Done
+        assert d2.response == body
+
+        // Overall timeout caps failover before next per-upstream deadline.
+        let d3 = async_dns_test_start(qv, ["tls://203.0.113.10", "tls://203.0.113.20"], [], 0u64, 100u64, 150u64)
+        assert d3.test_connect_ready(10u64) is .InProgress
+        assert d3.test_tls_established(10u64) is .InProgress
+        assert d3.on_timeout(100u64) is .InProgress
+        assert d3.upstream_index == 1u64 && d3.phase == .Connecting
+        assert d3.next_deadline_ns() is .Some(150u64)
+        assert d3.on_event(false, false, 149u64) is .InProgress
+        assert d3.on_timeout(150u64) is .Failed
+        assert d3.phase == .Failed && d3.error == .OverallTimeout
+        assert d3.is_released() && d3.response.is_empty()
+    }
+}
+
+test "async dns servfail refused failover mixed and non-retryable" {
+    provide { std.sys.Host } {
+        let q = encode_dns_a_query(0x5555u16, "retry.sim.example")
+        let qv = q.view_of()
+        let ip = std.sys.Ipv4Addr.parse("203.0.113.13")?
+        let good = dna_a_response(qv, ip)?
+
+        // Plain UDP upstream returning SERVFAIL -> DoT returning REFUSED -> DoT healthy.
+        let d0 = async_dns_test_start(qv, ["198.51.100.53", "tls://203.0.113.10", "tls://203.0.113.20"], [], 0u64, 1000u64, 5000u64)
+        let d = d0
+        assert d.phase == .Receiving && d.upstream_index == 0u64
+        let sf = dna_with_rcode(good, 2u8)
+        assert d.test_feed(sf.view_of(), 5u64) is .InProgress
+        assert d.upstream_index == 1u64 && d.phase == .Connecting
+        assert d.error == .RetryRcode && d.response.is_empty()
+        assert d.test_connect_ready(10u64) is .InProgress
+        assert d.test_tls_established(10u64) is .InProgress
+        let rf = dna_with_rcode(good, 5u8)
+        let rf_frame = encode_dot_frame(rf.view_of())
+        assert d.test_feed(rf_frame.view_of(), 20u64) is .InProgress
+        assert d.upstream_index == 2u64 && d.phase == .Connecting
+        assert d.error == .RetryRcode && d.response.is_empty()
+        assert d.test_connect_ready(30u64) is .InProgress
+        assert d.test_tls_established(30u64) is .InProgress
+        let good_frame = encode_dot_frame(good.view_of())
+        assert d.test_feed(good_frame.view_of(), 40u64) is .Done
+        assert d.response == good && d.upstream_index == 2u64 && d.error == .None
+
+        // SERVFAIL on last upstream is a failure, never a cached/success response.
+        let d1 = async_dns_test_start(qv, ["tls://203.0.113.10"], [], 0u64, 1000u64, 5000u64)
+        assert d1.test_connect_ready(0u64) is .InProgress
+        assert d1.test_tls_established(0u64) is .InProgress
+        let sf_frame = encode_dot_frame(sf.view_of())
+        assert d1.test_feed(sf_frame.view_of(), 5u64) is .Failed
+        assert d1.phase == .Failed && d1.error == .RetryRcode && d1.response.is_empty()
+        assert d1.is_released()
+
+        // NXDOMAIN is not retryable: accepted as a terminal response.
+        let d2 = async_dns_test_start(qv, ["tls://203.0.113.10"], [], 0u64, 1000u64, 5000u64)
+        assert d2.test_connect_ready(0u64) is .InProgress
+        assert d2.test_tls_established(0u64) is .InProgress
+        let nx = dna_with_rcode(good, 3u8)
+        let nx_frame = encode_dot_frame(nx.view_of())
+        assert d2.test_feed(nx_frame.view_of(), 5u64) is .Done
+        assert d2.phase == .Done && d2.response == nx
+    }
+}
+
+test "async dns bootstrap recursion guard and retry within attempt" {
+    provide { std.sys.Host } {
+        let q = encode_dns_a_query(0x6666u16, "boot.sim.example")
+        let qv = q.view_of()
+        let ip = std.sys.Ipv4Addr.parse("203.0.113.14")?
+        let body = dna_a_response(qv, ip)?
+
+        // Only tls/https/domain entries: no bootstrap target, immediate fail.
+        let d0 = async_dns_test_start(qv, ["tls://dns.example"], ["tls://9.9.9.9", "https://8.8.8.8/dns-query", "dns.example.com", "dns.example.com:53"], 0u64, 1000u64, 5000u64)
+        let d = d0
+        assert d.phase == .Failed && d.error == .ResolveFailed
+        assert d.bootstrap_addr is .None && d.resolved_ip is .None
+        assert d.is_released() && d.response.is_empty()
+
+        // Invalid reply from first bootstrap server retries second candidate.
+        let d1 = async_dns_test_start(qv, ["tls://dns.example"], ["9.9.9.9", "223.5.5.5"], 0u64, 1000u64, 5000u64)
+        assert d1.phase == .Bootstrapping
+        let .Some(b0) = d1.bootstrap_addr else { assert false }
+        assert b0.text() == "9.9.9.9:53"
+        let wrong_q = encode_dns_a_query(0x7777u16, "dns.example")
+        let wrong_ans = dna_a_response(wrong_q.view_of(), ip)?
+        assert d1.test_bootstrap_reply(wrong_ans.view_of(), 10u64) is .InProgress
+        assert d1.phase == .Bootstrapping && d1.upstream_index == 0u64
+        let .Some(b1) = d1.bootstrap_addr else { assert false }
+        assert b1.text() == "223.5.5.5:53"
+        let good_ans = dna_bootstrap_answer("dns.example", ip)?
+        assert d1.test_bootstrap_reply(good_ans.view_of(), 20u64) is .InProgress
+        assert d1.phase == .Connecting && d1.bootstrap_addr is .None
+        let .Some(rip) = d1.resolved_ip else { assert false }
+        assert rip.bits() == ip.bits()
+        assert d1.test_connect_ready(30u64) is .InProgress
+        assert d1.test_tls_established(30u64) is .InProgress
+        let frame = encode_dot_frame(body.view_of())
+        assert d1.test_feed(frame.view_of(), 40u64) is .Done
+        assert d1.response == body
+
+        // Bootstrap failure on first upstream fails over to next plain upstream.
+        let d2 = async_dns_test_start(qv, ["tls://dns.example", "udp://198.51.100.53"], ["9.9.9.9"], 0u64, 1000u64, 5000u64)
+        assert d2.phase == .Bootstrapping
+        assert d2.test_bootstrap_reply(wrong_ans.view_of(), 10u64) is .InProgress
+        assert d2.upstream_index == 1u64 && d2.phase == .Receiving
+        assert d2.bootstrap_addr is .None
+        assert d2.test_feed(body.view_of(), 20u64) is .Done
+        assert d2.response == body && d2.upstream_index == 1u64
+    }
+}
+
+test "async dns failover error stages and resource release" {
+    provide { std.sys.Host } {
+        let q = encode_dns_a_query(0x7777u16, "release.sim.example")
+        let qv = q.view_of()
+        let ip = std.sys.Ipv4Addr.parse("203.0.113.15")?
+        let body = dna_a_response(qv, ip)?
+        let frame = encode_dot_frame(body.view_of())
+
+        // Attach a real TLS box to a simulated attempt; failover must drop it.
+        let now_ts = std.time.parse_rfc3339("2026-12-30T00:00:00Z")?
+        let seed: [u8; 32] = [0x33u8; 32]
+        let roots_a = tls.TrustStore.from_pem([])?
+        let tx_a = std.bytes.Bytes.with_capacity(1024u64)
+        let params_a = default_tls_params("dns.test", .Chrome, ["dot"], true, "")
+        let tc_a = tls13_client_start(params_a, move roots_a, seed, now_ts, mut tx_a)?
+        let th_a = tls13_box_new(move tc_a)?
+        let d0 = async_dns_test_start(qv, ["tls://203.0.113.10", "tls://203.0.113.20"], [], 0u64, 1000u64, 5000u64)
+        let d = d0
+        d.test_attach_tls(th_a)
+        assert !d.is_released()
+        assert d.test_fail_current(.ConnectFailed, 10u64) is .InProgress
+        assert d.upstream_index == 1u64 && d.phase == .Connecting
+        assert d.is_released() && d.error == .ConnectFailed
+        let tls_alive = match tls13_box_take(th_a) {
+            .Some(c) => { c.wipe(); true },
+            .None => false,
+        }
+        assert !tls_alive
+        assert d.test_connect_ready(20u64) is .InProgress
+        assert d.test_tls_established(20u64) is .InProgress
+        assert d.test_feed(frame.view_of(), 30u64) is .Done
+        assert d.response == body && d.is_released()
+
+        // Attach real trust store box; close() releases it and marks Cancelled.
+        let roots_b = tls.TrustStore.from_pem([])?
+        let rh = match std.hot.try_box_new<tls.TrustStore>(move roots_b) {
+            .Ok(h) => h,
+            .Err(orig) => { let _ = orig; 0u64 },
+        }
+        assert rh != 0u64
+        let d1 = async_dns_test_start(qv, ["tls://203.0.113.10"], [], 0u64, 1000u64, 5000u64)
+        d1.test_attach_roots(rh)
+        assert !d1.is_released()
+        d1.close()
+        assert d1.phase == .Failed && d1.error == .Cancelled
+        assert d1.is_terminal() && d1.is_released()
+        let roots_alive = match std.hot.try_box_take<tls.TrustStore>(rh) {
+            .Some(ts) => { let _ = ts; true },
+            .None => false,
+        }
+        assert !roots_alive
+
+        // Failures at each transport stage fail over cleanly across 5 upstreams.
+        let d2 = async_dns_test_start(qv, ["tls://203.0.113.1", "tls://203.0.113.2", "tls://203.0.113.3", "tls://203.0.113.4", "tls://203.0.113.5"], [], 0u64, 1000u64, 10000u64)
+        assert d2.test_fail_current(.ConnectFailed, 5u64) is .InProgress
+        assert d2.upstream_index == 1u64 && d2.phase == .Connecting
+        assert d2.test_connect_ready(10u64) is .InProgress
+        assert d2.test_fail_current(.TlsFailed, 15u64) is .InProgress
+        assert d2.upstream_index == 2u64 && d2.phase == .Connecting
+        assert d2.test_connect_ready(20u64) is .InProgress
+        assert d2.test_tls_established(20u64) is .InProgress
+        assert d2.test_fail_current(.SendFailed, 25u64) is .InProgress
+        assert d2.upstream_index == 3u64 && d2.phase == .Connecting
+        assert d2.test_connect_ready(30u64) is .InProgress
+        assert d2.test_tls_established(30u64) is .InProgress
+        let partial = frame.view_of()[0..3u64]
+        assert d2.test_feed(partial, 35u64) is .InProgress
+        assert d2.test_fail_current(.RecvFailed, 40u64) is .InProgress
+        assert d2.upstream_index == 4u64 && d2.phase == .Connecting
+        assert d2.test_connect_ready(50u64) is .InProgress
+        assert d2.test_tls_established(50u64) is .InProgress
+        assert d2.test_feed(frame.view_of(), 60u64) is .Done
+        assert d2.response == body && d2.upstream_index == 4u64 && d2.error == .None
+        assert d2.is_released()
+    }
+}
+
+test "async dns production loopback udp timeout failover and guards" {
+    provide { std.sys.Host } {
+        let q = encode_dns_a_query(0x8888u16, "prod.sim.example")
+        let qv = q.view_of()
+        let t0 = 1_000_000_000u64
+        let up_ns = 50_000_000u64
+        let all_ns = 500_000_000u64
+
+        // Real nonblocking UDP socket to loopback: timeout closes fd and bumps gen.
+        let d0 = async_dns_start(qv, ["udp://127.0.0.1:53535"], [], "", true, t0, up_ns, all_ns)
+        let d = d0
+        assert d.phase == .Receiving && d.fd >= 0 && d.fd_gen >= 1u64
+        assert d.want_read() && !d.want_write()
+        assert !d.is_terminal() && !d.is_released()
+        match d.next_deadline_ns() {
+            .Some(v) => assert v == t0 + up_ns,
+            .None => assert false,
+        }
+        let gen0 = d.fd_gen
+        assert d.on_event(false, false, t0 + up_ns - 1u64) is .InProgress
+        assert d.on_timeout(t0 + up_ns) is .Failed
+        assert d.phase == .Failed && d.error == .Timeout
+        assert d.fd < 0 && d.fd_gen > gen0 && d.is_released()
+        assert d.next_deadline_ns() is .None && d.response.is_empty()
+
+        // Real fd failover changes fd_gen even if OS reuses descriptor number.
+        let d1 = async_dns_start(qv, ["udp://127.0.0.1:53535", "udp://127.0.0.1:53536"], [], "", true, t0, up_ns, all_ns)
+        assert d1.phase == .Receiving && d1.fd >= 0
+        let gen1 = d1.fd_gen
+        assert d1.on_timeout(t0 + up_ns) is .InProgress
+        assert d1.upstream_index == 1u64 && d1.phase == .Receiving && d1.fd >= 0
+        assert d1.fd_gen > gen1
+        match d1.next_deadline_ns() {
+            .Some(v) => assert v == t0 + up_ns * 2u64,
+            .None => assert false,
+        }
+        let gen2 = d1.fd_gen
+        d1.close()
+        assert d1.phase == .Failed && d1.error == .Cancelled
+        assert d1.fd < 0 && d1.fd_gen > gen2 && d1.is_released()
+
+        // Production bootstrap guard: only tls/https/domain defaults -> no socket opened.
+        let d2 = async_dns_start(qv, ["tls://dns.example"], ["tls://9.9.9.9", "https://8.8.8.8/dns-query", "dns.example.com"], "", true, t0, up_ns, all_ns)
+        assert d2.phase == .Failed && d2.error == .ResolveFailed
+        assert d2.fd < 0 && d2.fd_gen == 0u64 && d2.is_released()
+
+        // Config errors terminate without touching the network.
+        let bad_q = [1u8, 2u8]
+        let d3 = async_dns_start(bad_q, ["udp://127.0.0.1:53535"], [], "", true, t0, up_ns, all_ns)
+        assert d3.phase == .Failed && d3.error == .BadQuery && d3.fd < 0 && d3.is_released()
+        let d4 = async_dns_start(qv, [], [], "", true, t0, up_ns, all_ns)
+        assert d4.phase == .Failed && d4.error == .NoUpstreams && d4.is_released()
+        let d5 = async_dns_start(qv, ["quic://bad", "http://bad/x"], [], "", true, t0, up_ns, all_ns)
+        assert d5.phase == .Failed && d5.error == .BadUpstream && d5.is_released()
+    }
+}
+
+
+
+
+
+
+priv fn dna_make_tls_box() -> u64 fails { tls.Error, Tls13Error, std.Malformed } {
+    let now_ts = std.time.parse_rfc3339("2026-12-30T00:00:00Z")?
+    let seed: [u8; 32] = [0x44u8; 32]
+    let roots = tls.TrustStore.from_pem([])?
+    let tx = std.bytes.Bytes.with_capacity(1024u64)
+    let params = default_tls_params("dns.test", .Chrome, ["dot"], true, "")
+    let tc = tls13_client_start(params, move roots, seed, now_ts, mut tx)?
+    tls13_box_new(move tc)?
+}
+
+priv fn dna_make_roots_box() -> u64 fails { tls.Error } {
+    let roots = tls.TrustStore.from_pem([])?
+    match std.hot.try_box_new<tls.TrustStore>(move roots) {
+        .Ok(h) => h,
+        .Err(orig) => { let _ = orig; 0u64 },
+    }
+}
+
+priv fn dna_tls_box_alive(h: u64) -> bool {
+    match tls13_box_take(h) {
+        .Some(c) => { c.wipe(); true },
+        .None => false,
+    }
+}
+
+priv fn dna_roots_box_alive(h: u64) -> bool {
+    match std.hot.try_box_take<tls.TrustStore>(h) {
+        .Some(ts) => { let _ = ts; true },
+        .None => false,
+    }
+}
+
+test "async dns resource release on success and timeout paths" {
+    provide { std.sys.Host } {
+        let q = encode_dns_a_query(0x9991u16, "boxes.sim.example")
+        let qv = q.view_of()
+        let ip = std.sys.Ipv4Addr.parse("203.0.113.16")?
+        let body = dna_a_response(qv, ip)?
+        let frame = encode_dot_frame(body.view_of())
+
+        // Normal completion releases both TLS box and trust-store box.
+        let th0 = dna_make_tls_box()?
+        let rh0 = dna_make_roots_box()?
+        let d0 = async_dns_test_start(qv, ["tls://203.0.113.10"], [], 0u64, 1000u64, 5000u64)
+        d0.test_attach_tls(th0)
+        d0.test_attach_roots(rh0)
+        assert !d0.is_released()
+        assert d0.test_connect_ready(10u64) is .InProgress
+        assert d0.test_tls_established(10u64) is .InProgress
+        assert d0.test_feed(frame.view_of(), 20u64) is .Done
+        assert d0.phase == .Done && d0.response == body && d0.is_released()
+        assert !dna_tls_box_alive(th0)
+        assert !dna_roots_box_alive(rh0)
+
+        // Timeout path releases both boxes too.
+        let th1 = dna_make_tls_box()?
+        let rh1 = dna_make_roots_box()?
+        let d1 = async_dns_test_start(qv, ["tls://203.0.113.10"], [], 0u64, 100u64, 1000u64)
+        d1.test_attach_tls(th1)
+        d1.test_attach_roots(rh1)
+        assert d1.test_connect_ready(10u64) is .InProgress
+        assert d1.on_timeout(100u64) is .Failed
+        assert d1.phase == .Failed && d1.error == .Timeout && d1.is_released()
+        assert !dna_tls_box_alive(th1)
+        assert !dna_roots_box_alive(rh1)
+
+        // Explicit fail_current on the last upstream releases both boxes.
+        let th2 = dna_make_tls_box()?
+        let rh2 = dna_make_roots_box()?
+        let d2 = async_dns_test_start(qv, ["tls://203.0.113.10"], [], 0u64, 1000u64, 5000u64)
+        d2.test_attach_tls(th2)
+        d2.test_attach_roots(rh2)
+        assert d2.test_fail_current(.RecvFailed, 10u64) is .Failed
+        assert d2.phase == .Failed && d2.error == .RecvFailed && d2.is_released()
+        assert !dna_tls_box_alive(th2)
+        assert !dna_roots_box_alive(rh2)
+    }
+}
+
+test "async dns production loopback udp normal response closes fd" {
+    provide { std.sys.Host } {
+        let q = encode_dns_a_query(0x8889u16, "loopback.sim.example")
+        let qv = q.view_of()
+        let ip = std.sys.Ipv4Addr.parse("203.0.113.17")?
+        let resp = dna_a_response(qv, ip)?
+
+        let srv_fd = std.sys.Net.socket(.V4, .Datagram)?
+        defer std.sys.Net.close_quiet(move srv_fd)
+        std.sys.Net.bind(srv_fd, std.sys.SocketAddr.localhost(0u16))?
+        let port = std.sys.Net.local_port(srv_fd)?
+        assert port != 0u16
+        let upstream = "udp://127.0.0.1:${port}"
+
+        let d0 = async_dns_start(qv, [upstream], [], "", true, 1_000_000_000u64, 50_000_000u64, 500_000_000u64)
+        let d = d0
+        assert d.phase == .Receiving && d.fd >= 0 && d.fd_gen >= 1u64
+        let gen0 = d.fd_gen
+
+        let got = std.bytes.Bytes.with_capacity(2048u64)
+        let info = std.sys.Net.recv_from(srv_fd, mut got, 2048u64)?
+        assert info.len == qv.len
+        assert got.view_of() == qv
+        let sent = std.sys.Net.send_to(srv_fd, info.addr, resp.view_of())?
+        assert sent == resp.len()
+
+        assert d.on_event(true, false, 1_000_001_000u64) is .Done
+        assert d.phase == .Done && d.fd < 0 && d.fd_gen > gen0 && d.is_released()
+        assert d.response == resp
+        assert d.take_response() == resp
+        assert d.response.is_empty()
+    }
+}

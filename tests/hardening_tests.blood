@@ -197,8 +197,8 @@ test "api supports patch configs, providers, traffic, delay, and connection kill
         proxy_leaves: [ProxyLeafInfo { name: "n1", kind: "vless" }],
         health: move h,
         rules: [],
-        providers: [ProviderSummary { name: "p1", kind: "File", proxies: ["n1"] }],
-        rule_providers: [RuleProvSummary { name: "rp1", behavior: "domain", format: "mrs" }],
+        providers: [ProviderSummary { name: "p1", kind: "File", proxies: ["n1"], url: "", proxy: "", interval_s: 0u32, status: "local", last_error: "", last_refresh_ns: 0u64, next_refresh_ns: 0u64, last_bytes: 0u64, refresh_count: 0u64 }],
+        rule_providers: [RuleProvSummary { name: "rp1", behavior: "domain", format: "mrs", url: "", proxy: "", interval_s: 0u32, status: "local", last_error: "", last_refresh_ns: 0u64, next_refresh_ns: 0u64, last_bytes: 0u64, refresh_count: 0u64 }],
         active_conns: 2u64,
         total_conns: 5u64,
         total_up: 100u64,
@@ -207,6 +207,7 @@ test "api supports patch configs, providers, traffic, delay, and connection kill
         kill_ids: [],
         kill_all: false,
         probe_requests: [],
+            provider_refresh_requests: [],
     }
     let patch = handle_api_request(mut st, "PATCH", "/configs", "Bearer k", "", "{\"mode\":\"global\"}", 0u64)
     assert patch.status == 204u16 && st.mode == "global"
@@ -760,7 +761,7 @@ test "node health median smoothing, alive keeps probe delay, and history output"
         proxy_leaves: [ProxyLeafInfo { name: "n1", kind: "vless" }],
         health: move hm,
         rules: [],
-        providers: [ProviderSummary { name: "p1", kind: "File", proxies: ["n1"] }],
+        providers: [ProviderSummary { name: "p1", kind: "File", proxies: ["n1"], url: "", proxy: "", interval_s: 0u32, status: "local", last_error: "", last_refresh_ns: 0u64, next_refresh_ns: 0u64, last_bytes: 0u64, refresh_count: 0u64 }],
         rule_providers: [],
         active_conns: 0u64,
         total_conns: 0u64,
@@ -770,6 +771,7 @@ test "node health median smoothing, alive keeps probe delay, and history output"
         kill_ids: [],
         kill_all: false,
         probe_requests: [],
+            provider_refresh_requests: [],
     }
     let dl = handle_api_request(mut st, "GET", "/proxies/n1/delay", "Bearer k", "", "", 0u64)
     assert dl.status == 200u16 && dl.body == "{\"delay\":205}"

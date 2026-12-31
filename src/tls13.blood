@@ -81,6 +81,8 @@ pub struct Tls13Client {
     pub c_hs_traffic: [u8; 48]
     pub s_ap_traffic: [u8; 48]
     pub c_ap_traffic: [u8; 48]
+    pub exporter_master: [u8; 48]
+    pub exporter_len: u64
     pub hs_secrets_ready: bool
     pub ap_secrets_ready: bool
     pub hs_len: u64
@@ -202,6 +204,8 @@ pub fn Tls13Client.wipe(move c: Tls13Client) {
     zeroize_arr48(mut c.s_hs_traffic)
     zeroize_arr48(mut c.c_ap_traffic)
     zeroize_arr48(mut c.s_ap_traffic)
+    zeroize_arr48(mut c.exporter_master)
+    c.exporter_len = 0u64
     c.ks.wipe()
     match move c.rx_conn {
         .Some(h) => h.wipe(),
@@ -323,6 +327,8 @@ priv fn tls13_start_internal(params: TlsClientParams, move roots: tls.TrustStore
         c_hs_traffic: [0u8; 48],
         s_ap_traffic: [0u8; 48],
         c_ap_traffic: [0u8; 48],
+        exporter_master: [0u8; 48],
+        exporter_len: 0u64,
         hs_secrets_ready: false,
         ap_secrets_ready: false,
         hs_len: 32u64,
@@ -634,6 +640,11 @@ priv fn finish_handshake_ex(mut c: Tls13Client, body: [u8], full_msg: [u8], raw_
     let s_ap: [u8; 48] = [0u8; 48]
     c.ks.derive("c ap traffic", th_after[0..hlen], mut c_ap[0..hlen])
     c.ks.derive("s ap traffic", th_after[0..hlen], mut s_ap[0..hlen])
+    let exp: [u8; 48] = [0u8; 48]
+    c.ks.derive("exp master", th_after[0..hlen], mut exp[0..hlen])
+    for i in 0..hlen { c.exporter_master[i] = exp[i] }
+    c.exporter_len = hlen
+    zeroize_arr48(mut exp)
     for i in 0..hlen {
         c.c_ap_traffic[i] = c_ap[i]
         c.s_ap_traffic[i] = s_ap[i]
@@ -1140,4 +1151,93 @@ pub fn tls13_probe_https(host: str, port: u16, path: str, fp: TlsFp, ca_file: st
         .Ok(_) => (),
     }
     try { resp.into_str()? } catch { std.Malformed { at: _ } => fail .Protocol { msg: "non-utf8 response" } }
+}
+
+/// HKDF-Expand-Label with raw (arbitrary binary) label bytes, as needed by
+/// TUIC v5 (label = raw 16-byte client UUID).
+priv fn tls13_hkdf_expand_label_raw(hash: tls.HashAlg, secret: [u8], label: [u8], context: [u8], len: u64) -> Vec<u8> fails { Tls13Error } {
+    if label.len > 249u64 || context.len > 255u64 || len > 65535u64 {
+        fail .Protocol { msg: "invalid exporter hkdf label" }
+    }
+    let full = std.bytes.Bytes.with_capacity(6u64 + label.len)
+    full.push_str("tls13 ")
+    full.push_bytes(label)
+    let fv = full.view_of()
+    let info = std.bytes.Bytes.with_capacity(4u64 + fv.len + context.len)
+    info.push_u16_be(len.to_u16())
+    info.push_byte(fv.len.to_u8())
+    info.push_bytes(fv)
+    info.push_byte(context.len.to_u8())
+    info.push_bytes(context)
+    match hash {
+        .Sha256 => try {
+            std.crypto.hkdf_sha256_expand(secret, info.view_of(), len)?
+        } catch {
+            std.crypto.HkdfError.OutputTooLong => fail .Protocol { msg: "exporter hkdf expand failed" },
+        },
+        .Sha384 => try {
+            std.crypto.hkdf_sha384_expand(secret, info.view_of(), len)?
+        } catch {
+            std.crypto.HkdfError.OutputTooLong => fail .Protocol { msg: "exporter hkdf expand failed" },
+        },
+        .Sha512 => try {
+            std.crypto.hkdf_sha512_expand(secret, info.view_of(), len)?
+        } catch {
+            std.crypto.HkdfError.OutputTooLong => fail .Protocol { msg: "exporter hkdf expand failed" },
+        },
+    }
+}
+
+/// RFC 8446 Section 7.5 TLS 1.3 exporter with raw binary label and context.
+/// TUIC v5 requires label = the raw 16-byte UUID and context = raw password.
+pub fn Tls13Client.export_keying_material_bytes(c: Tls13Client, label: [u8], context: [u8], len: u64) -> Vec<u8> fails { Tls13Error } {
+    if c.phase != .Established || c.exporter_len == 0u64 {
+        fail .Protocol { msg: "exporter not ready" }
+    }
+    if label.len > 249u64 {
+        fail .Protocol { msg: "invalid exporter label" }
+    }
+    let hlen = c.exporter_len
+    if hlen > 48u64 || len > 255u64 * hlen {
+        fail .Protocol { msg: "exporter length out of range" }
+    }
+    let empty_b: [u8] = []
+    let eh: [u8; 48] = [0u8; 48]
+    let chash: [u8; 48] = [0u8; 48]
+    match c.suite.hash() {
+        .Sha256 => {
+            let d = std.crypto.sha256(empty_b)
+            for i in 0..32u64 { eh[i] = d[i] }
+            if context.is_empty() {
+                for i in 0..32u64 { chash[i] = d[i] }
+            } else {
+                let dc = std.crypto.sha256(context)
+                for i in 0..32u64 { chash[i] = dc[i] }
+            }
+        },
+        .Sha384 => {
+            let d = std.crypto.sha384(empty_b)
+            for i in 0..48u64 { eh[i] = d[i] }
+            if context.is_empty() {
+                for i in 0..48u64 { chash[i] = d[i] }
+            } else {
+                let dc = std.crypto.sha384(context)
+                for i in 0..48u64 { chash[i] = dc[i] }
+            }
+        },
+        .Sha512 => fail .Protocol { msg: "unsupported exporter hash" },
+    }
+    let derived = tls13_hkdf_expand_label_raw(c.suite.hash(), c.exporter_master[0..hlen], label, eh[0..hlen], hlen)?
+    tls13_hkdf_expand_label_raw(c.suite.hash(), derived.view_of(), "exporter", chash[0..hlen], len)?
+}
+
+/// RFC 8446 Section 7.5 TLS 1.3 exporter (string label convenience wrapper).
+/// `label` is the application label without the "tls13 " prefix; `context`
+/// is the optional application context (empty for no context).
+pub fn Tls13Client.export_keying_material(c: Tls13Client, label: str, context: [u8], len: u64) -> Vec<u8> fails { Tls13Error } {
+    if label.is_empty() {
+        fail .Protocol { msg: "invalid exporter label" }
+    }
+    let lb: [u8] = label
+    c.export_keying_material_bytes(lb, context, len)?
 }

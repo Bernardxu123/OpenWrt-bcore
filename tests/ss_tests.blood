@@ -1,0 +1,761 @@
+namespace bcore
+
+// Test vectors were computed independently with Python 3 using
+// cryptography 50.0.2 (AES-GCM, ChaCha20-Poly1305, AES-ECB), hashlib/hmac
+// (EVP_BytesToKey MD5, HKDF-SHA1) and blake3 1.0.12 (derive_key context
+// "shadowsocks 2022 session subkey"). See WAVE1 Worker B contract.
+
+priv fn ss_rand64() -> Vec<u8> {
+    let v: Vec<u8> = []
+    for i in 0..64u64 {
+        v.push(i.to_u8())
+    }
+    v
+}
+
+priv fn ss_pattern(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let i = 0u64
+    while i < n {
+        v.push((i % 251u64).to_u8())
+        i += 1u64
+    }
+    v
+}
+
+priv fn ss_join(a: [u8], b: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(a.len + b.len)
+    out.push_bytes(a)
+    out.push_bytes(b)
+    out.into_vec()
+}
+
+priv fn ss_clone(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..src.len {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn ss_test_le_nonce(ctr: u64) -> [u8; 12] {
+    let n: [u8; 12] = [0u8; 12]
+    let v = ctr
+    let i = 0u64
+    while i < 8u64 {
+        n[i] = (v & 0xffu64).to_u8()
+        v = v >> 8u64
+        i += 1u64
+    }
+    n
+}
+
+priv fn ss_addr4_80() -> Vec<u8> {
+    std.enc.hex_decode_vec("01010203040050") ?? []
+}
+
+test "ss cipher parsing and parameter table" {
+    assert parse_ss_cipher("aes-128-gcm") == Option.Some(.AeadAes128Gcm)
+    assert parse_ss_cipher("AES-256-GCM") == Option.Some(.AeadAes256Gcm)
+    assert parse_ss_cipher("ChaCha20-IETF-Poly1305") == Option.Some(.AeadChaCha20IetfPoly1305)
+    assert parse_ss_cipher("2022-blake3-aes-128-gcm") == Option.Some(.Ss2022Aes128Gcm)
+    assert parse_ss_cipher("2022-BLAKE3-AES-256-GCM") == Option.Some(.Ss2022Aes256Gcm)
+    assert parse_ss_cipher("aes-128-ctr") == Option.None
+    assert parse_ss_cipher("2022-blake3-chacha20-poly1305") == Option.None
+
+    assert ss_key_len(.AeadAes128Gcm) == 16u64
+    assert ss_key_len(.AeadAes256Gcm) == 32u64
+    assert ss_key_len(.AeadChaCha20IetfPoly1305) == 32u64
+    assert ss_key_len(.Ss2022Aes128Gcm) == 16u64
+    assert ss_key_len(.Ss2022Aes256Gcm) == 32u64
+
+    assert ss_salt_len(.AeadAes128Gcm) == 16u64
+    assert ss_salt_len(.AeadAes256Gcm) == 32u64
+    assert ss_salt_len(.AeadChaCha20IetfPoly1305) == 32u64
+    assert ss_salt_len(.Ss2022Aes128Gcm) == 16u64
+    assert ss_salt_len(.Ss2022Aes256Gcm) == 32u64
+
+    assert ss_tag_len(.AeadAes128Gcm) == 16u64
+    assert ss_tag_len(.Ss2022Aes256Gcm) == 16u64
+
+    assert !is_ss2022(.AeadAes128Gcm)
+    assert !is_ss2022(.AeadAes256Gcm)
+    assert !is_ss2022(.AeadChaCha20IetfPoly1305)
+    assert is_ss2022(.Ss2022Aes128Gcm)
+    assert is_ss2022(.Ss2022Aes256Gcm)
+}
+
+test "ss invalid cipher/key/rand inputs" {
+    provide { std.sys.Clock.Live } {
+    let rnd = ss_rand64()
+    let bad_b64 = try {
+        let _ = SsTcpClient.new(.Ss2022Aes128Gcm, "not-base64!!", rnd.view_of())?
+        false
+    } catch {
+        SsError.BadKey => true,
+        _ => false,
+    }
+    assert bad_b64
+
+    let bad_len = try {
+        let _ = SsTcpClient.new(.Ss2022Aes128Gcm, "AAAA", rnd.view_of())?
+        false
+    } catch {
+        SsError.BadKey => true,
+        _ => false,
+    }
+    assert bad_len
+
+    let bad_len_256 = try {
+        let _ = SsUdpClient.new(.Ss2022Aes256Gcm, "AAECAwQFBgcICQoLDA0ODw==", rnd.view_of())?
+        false
+    } catch {
+        SsError.BadKey => true,
+        _ => false,
+    }
+    assert bad_len_256
+
+    let empty_classic = try {
+        let _ = SsTcpClient.new(.AeadAes128Gcm, "", rnd.view_of())?
+        false
+    } catch {
+        SsError.BadPassword => true,
+        _ => false,
+    }
+    assert empty_classic
+
+    // new itself consumes no randomness; first encode requires salt length.
+    let c_short = SsTcpClient.new(.AeadAes128Gcm, "pw", [])?
+    let short_rand = try {
+        let _ = c_short.encode(std.bytes.of_str("x").view_of(), rnd.view_of()[0..8])?
+        false
+    } catch {
+        SsError.Truncated => true,
+        _ => false,
+    }
+    assert short_rand
+
+    let bad_addr_2022 = try {
+        let c = SsTcpClient.new(.Ss2022Aes128Gcm, "AAECAwQFBgcICQoLDA0ODw==", rnd.view_of())?
+        let _ = c.encode(std.bytes.of_str("not-an-address").view_of(), rnd.view_of())?
+        false
+    } catch {
+        SsError.BadHeader => true,
+        _ => false,
+    }
+    assert bad_addr_2022
+
+    // Unpadded base64 (standard no-pad) PSK is accepted too.
+    let np = SsTcpClient.new(.Ss2022Aes128Gcm, "AAECAwQFBgcICQoLDA0ODw", rnd.view_of())?
+    assert is_ss2022(.Ss2022Aes128Gcm)
+    }
+}
+
+priv fn ss_check_classic(proto: SsProto, req_hex: str, resp_wire: [u8], udp_enc_hex: str, udp_dec_wire: [u8]) needs { std.sys.Clock } fails { SsError } {
+    let pw = "ss-classic-pass"
+    let rnd = ss_rand64()
+    let rndv = rnd.view_of()
+    let c = SsTcpClient.new(proto, pw, rndv)?
+    let e1 = c.encode(std.bytes.of_str("hello").view_of(), rndv)?
+    let e2 = c.encode(std.bytes.of_str("world!").view_of(), rndv)?
+    let stream = ss_join(e1.view_of(), e2.view_of())
+    assert std.enc.hex_str(stream.view_of()) == req_hex
+
+    let expected_resp = std.bytes.of_str("response-payload-123").view_of()
+    let dc = SsTcpClient.new(proto, pw, rndv)?
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    dc.decode(resp_wire, mut out)?
+    assert std.bytes.eq(out.view_of(), expected_resp)
+
+    // Byte-by-byte partial feed (sticky/piecewise decode buffer).
+    let dc2 = SsTcpClient.new(proto, pw, rndv)?
+    let out2 = std.bytes.Bytes.with_capacity(64u64)
+    let wi = 0u64
+    while wi < resp_wire.len {
+        dc2.decode(resp_wire[wi..wi + 1u64], mut out2)?
+        wi += 1u64
+    }
+    assert std.bytes.eq(out2.view_of(), expected_resp)
+
+    // Tampered tag is rejected.
+    let tampered = ss_clone(resp_wire)
+    tampered[tampered.len() - 1u64] = tampered[tampered.len() - 1u64] ^ 0x01u8
+    let tamper_bad = try {
+        let dc3 = SsTcpClient.new(proto, pw, rndv)?
+        let o3 = std.bytes.Bytes.new()
+        dc3.decode(tampered.view_of(), mut o3)?
+        false
+    } catch {
+        SsError.BadTag => true,
+        _ => false,
+    }
+    assert tamper_bad
+
+    // Wrong password is rejected via AEAD tag failure.
+    let wrong_pw = try {
+        let dc4 = SsTcpClient.new(proto, "wrong-password", rndv)?
+        let o4 = std.bytes.Bytes.new()
+        dc4.decode(resp_wire, mut o4)?
+        false
+    } catch {
+        SsError.BadTag => true,
+        _ => false,
+    }
+    assert wrong_pw
+
+    // Truncated final chunk yields only already-completed earlier chunks and
+    // no error until the remaining byte arrives.
+    let dc5 = SsTcpClient.new(proto, pw, rndv)?
+    let out5 = std.bytes.Bytes.new()
+    dc5.decode(resp_wire[0..resp_wire.len - 1u64], mut out5)?
+    assert std.bytes.eq(out5.view_of(), std.bytes.of_str("response-").view_of())
+    dc5.decode(resp_wire[resp_wire.len - 1u64..resp_wire.len], mut out5)?
+    assert std.bytes.eq(out5.view_of(), expected_resp)
+
+    // UDP encrypt vector.
+    let uc = SsUdpClient.new(proto, pw, rndv)?
+    let pkt = uc.encrypt(std.bytes.of_str("ping").view_of(), rndv)?
+    assert std.enc.hex_str(pkt.view_of()) == udp_enc_hex
+
+    // UDP decrypt vector.
+    let ud = SsUdpClient.new(proto, pw, rndv)?
+    let uout = std.bytes.Bytes.new()
+    ud.decrypt(udp_dec_wire, mut uout)?
+    assert std.bytes.eq(uout.view_of(), std.bytes.of_str("pong").view_of())
+
+    // UDP truncated packet.
+    let udp_trunc = try {
+        let ud2 = SsUdpClient.new(proto, pw, rndv)?
+        let uo2 = std.bytes.Bytes.new()
+        ud2.decrypt(udp_dec_wire[0..4u64], mut uo2)?
+        false
+    } catch {
+        SsError.Truncated => true,
+        _ => false,
+    }
+    assert udp_trunc
+
+    // UDP tampered tag.
+    let utampered = ss_clone(udp_dec_wire)
+    utampered[utampered.len() - 1u64] = utampered[utampered.len() - 1u64] ^ 0x01u8
+    let udp_bad = try {
+        let ud3 = SsUdpClient.new(proto, pw, rndv)?
+        let uo3 = std.bytes.Bytes.new()
+        ud3.decrypt(utampered.view_of(), mut uo3)?
+        false
+    } catch {
+        SsError.BadTag => true,
+        _ => false,
+    }
+    assert udp_bad
+}
+
+test "classic aead vectors aes-128-gcm" {
+    provide { std.sys.Clock.Live } {
+        let resp = std.enc.hex_decode_vec("404142434445464748494a4b4c4d4e4f39935988024e11f6d6ecfe61e913488a66f2e701dfe2d1734eeec5d38b415029ef12e51d45172e10ed7fd20e7dc5aa6ba680f97396945cdfc7d16fc87b4c412482707b455770876e4e03e35ed1b3c6a9a57e6a1e91edca36")?
+        let udp_dec = std.enc.hex_decode_vec("505152535455565758595a5b5c5d5e5fbb7eeb0ce3e93b4b0071649a8435e50ea311e4fe")?
+        ss_check_classic(.AeadAes128Gcm, "000102030405060708090a0b0c0d0e0f38c7270e41ac7651c5c404efa69fd86beec3c439cc836d561683edf5bc14408340b408c91814bf4c6d2b50f213ca954bfee7001a57af3a60902b464c78ec78d043cf42ebe1089934aeaea8e152a6b6", resp.view_of(), "000102030405060708090a0b0c0d0e0f48abcb30ebcb33c371d9ef11e0512016166b1277", udp_dec.view_of())?
+    }
+}
+
+test "classic aead vectors aes-256-gcm" {
+    provide { std.sys.Clock.Live } {
+        let resp = std.enc.hex_decode_vec("404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5ff3b00b15b219e36dab06dac702b0b46835795cd39d719bea1f6500b485cf30e941b01f5942656f8ed5e68977e54c82139793f83fb47988cfd3798b4f1111bcba8c6b2663d3126ee5f05f3eb43005675e1511e525ea068e79")?
+        let udp_dec = std.enc.hex_decode_vec("505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f22929015421650b05fa834607ef5f05382ad765d")?
+        ss_check_classic(.AeadAes256Gcm, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1feea6b4689bb592191dbd6c5a57f3a76fd1709ea4f56db84cfd84cb5304310b822ae674dd0919d7c967c5a2b5bbce8e9f8806283cc5cce4f556e512ca8696a8e92fa6ba88d44d696a365572d9cb02b1", resp.view_of(), "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f9eca3b11d54ce92d772be553e98264c987861142", udp_dec.view_of())?
+    }
+}
+
+test "classic aead vectors chacha20-ietf-poly1305" {
+    provide { std.sys.Clock.Live } {
+        let resp = std.enc.hex_decode_vec("404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5fd2630f21206c9484cdfa82eaf448f60ad2c977f4ffe3ee7727265cc51293ffb2a6daae663fffbf87e48f8de06fc68b60a1205fcae92a7ab1c849a69e9f5d6e8cba5dfb7fd9cc20e9f26ee6529b0c58b72a0e6299ce68dcca")?
+        let udp_dec = std.enc.hex_decode_vec("505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f4a8ce7e9c297150412b87e05cc8fdae399bab3fe")?
+        ss_check_classic(.AeadChaCha20IetfPoly1305, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f85c23fdb0a3582167280ee40e884b1155bbd0ccf91d5d4ad17e08abf0deb3d617533f178582c73256255fe59a5a34a22a8e79a22da004c0a5cc12c7e031966dffcb9ad9967ec44dabfcb97fa887016", resp.view_of(), "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1ff5aeefb559b789f5d534e1df924e514882be4301", udp_dec.view_of())?
+    }
+}
+
+test "classic large payload chunking > 16KB and UDP address strip" {
+    provide { std.sys.Clock.Live } {
+        let rnd = ss_rand64()
+        let payload = ss_pattern(40000u64)
+        let c = SsTcpClient.new(.AeadAes128Gcm, "ss-classic-pass", rnd.view_of())?
+        let wire = c.encode(payload.view_of(), rnd.view_of())?
+        // 3 chunks (16383 + 16383 + 7234): salt 16 + 40000 + 3*(2+16+16)
+        assert wire.len() == 16u64 + 40000u64 + 102u64
+        let d = SsTcpClient.new(.AeadAes128Gcm, "ss-classic-pass", rnd.view_of())?
+        let out = std.bytes.Bytes.with_capacity(41000u64)
+        d.decode(wire.view_of(), mut out)?
+        assert std.bytes.eq(out.view_of(), payload.view_of())
+
+        // Classic UDP with explicit target address: decrypt strips address.
+        let addr = ss_addr4_80()
+        let uc = SsUdpClient.new(.AeadAes128Gcm, "ss-classic-pass", rnd.view_of())?
+        let pkt = uc.encrypt_with_target(addr.view_of(), std.bytes.of_str("ping").view_of(), rnd.view_of())?
+        let ud = SsUdpClient.new(.AeadAes128Gcm, "ss-classic-pass", rnd.view_of())?
+        let uout = std.bytes.Bytes.new()
+        ud.decrypt(pkt.view_of(), mut uout)?
+        assert std.bytes.eq(uout.view_of(), std.bytes.of_str("ping").view_of())
+    }
+}
+
+priv fn ss_check_2022_tcp(proto: SsProto, psk_b64: str, wrong_psk_b64: str, req_hex: str, pad_hex: str, resp_wire: [u8], bad_req_wire: [u8], bad_ts_wire: [u8]) needs { std.sys.Clock } fails { SsError } {
+    let rnd = ss_rand64()
+    let rndv = rnd.view_of()
+    let addr = ss_addr4_80()
+    let req_payload = ss_join(addr.view_of(), std.bytes.of_str("hello").view_of())
+
+    let c = SsTcpClient.new(proto, psk_b64, rndv)?
+    c.set_timestamp(1700000000u64)
+    let e1 = c.encode(req_payload.view_of(), rndv)?
+    let e2 = c.encode(std.bytes.of_str("world!").view_of(), rndv)?
+    let stream = ss_join(e1.view_of(), e2.view_of())
+    assert std.enc.hex_str(stream.view_of()) == req_hex
+
+    // Address-only first frame gets non-zero deterministic padding.
+    let cp = SsTcpClient.new(proto, psk_b64, rndv)?
+    cp.set_timestamp(1700000000u64)
+    let ep = cp.encode(addr.view_of(), rndv)?
+    assert std.enc.hex_str(ep.view_of()) == pad_hex
+
+    let expected = ss_join(std.bytes.of_str("hello").view_of(), std.bytes.of_str("world!").view_of())
+
+    // Full sticky response decode (header + two payload chunks in one call).
+    let dc = SsTcpClient.new(proto, psk_b64, rndv)?
+    dc.set_timestamp(1700000000u64)
+    let _ = dc.encode(req_payload.view_of(), rndv)?
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    dc.decode(resp_wire, mut out)?
+    assert std.bytes.eq(out.view_of(), expected.view_of())
+
+    // Byte-by-byte partial feed of response stream.
+    let dc2 = SsTcpClient.new(proto, psk_b64, rndv)?
+    dc2.set_timestamp(1700000000u64)
+    let _ = dc2.encode(req_payload.view_of(), rndv)?
+    let out2 = std.bytes.Bytes.with_capacity(32u64)
+    let wi = 0u64
+    while wi < resp_wire.len {
+        dc2.decode(resp_wire[wi..wi + 1u64], mut out2)?
+        wi += 1u64
+    }
+    assert std.bytes.eq(out2.view_of(), expected.view_of())
+
+    // Wrong request salt in response header.
+    let dc3 = SsTcpClient.new(proto, psk_b64, rndv)?
+    dc3.set_timestamp(1700000000u64)
+    let _ = dc3.encode(req_payload.view_of(), rndv)?
+    let bad_salt = try {
+        let o3 = std.bytes.Bytes.new()
+        dc3.decode(bad_req_wire, mut o3)?
+        false
+    } catch {
+        SsError.BadSalt => true,
+        _ => false,
+    }
+    assert bad_salt
+
+    // Stale timestamp in response header.
+    let dc4 = SsTcpClient.new(proto, psk_b64, rndv)?
+    dc4.set_timestamp(1700000000u64)
+    let _ = dc4.encode(req_payload.view_of(), rndv)?
+    let bad_ts = try {
+        let o4 = std.bytes.Bytes.new()
+        dc4.decode(bad_ts_wire, mut o4)?
+        false
+    } catch {
+        SsError.BadTimestamp => true,
+        _ => false,
+    }
+    assert bad_ts
+
+    // Tampered ciphertext tag.
+    let tampered = ss_clone(resp_wire)
+    tampered[tampered.len() - 1u64] = tampered[tampered.len() - 1u64] ^ 0x01u8
+    let dc5 = SsTcpClient.new(proto, psk_b64, rndv)?
+    dc5.set_timestamp(1700000000u64)
+    let _ = dc5.encode(req_payload.view_of(), rndv)?
+    let bad_tag = try {
+        let o5 = std.bytes.Bytes.new()
+        dc5.decode(tampered.view_of(), mut o5)?
+        false
+    } catch {
+        SsError.BadTag => true,
+        _ => false,
+    }
+    assert bad_tag
+
+    // Wrong PSK (same key length) fails authentication.
+    let dc6 = SsTcpClient.new(proto, wrong_psk_b64, rndv)?
+    dc6.set_timestamp(1700000000u64)
+    let _ = dc6.encode(req_payload.view_of(), rndv)?
+    let wrong_key = try {
+        let o6 = std.bytes.Bytes.new()
+        dc6.decode(resp_wire, mut o6)?
+        false
+    } catch {
+        SsError.BadTag => true,
+        _ => false,
+    }
+    assert wrong_key
+
+    // Truncated final chunk waits for the remaining byte without error and
+    // already emitted the first complete payload chunk.
+    let dc7 = SsTcpClient.new(proto, psk_b64, rndv)?
+    dc7.set_timestamp(1700000000u64)
+    let _ = dc7.encode(req_payload.view_of(), rndv)?
+    let o7 = std.bytes.Bytes.new()
+    dc7.decode(resp_wire[0..resp_wire.len - 1u64], mut o7)?
+    assert std.bytes.eq(o7.view_of(), std.bytes.of_str("hello").view_of())
+    dc7.decode(resp_wire[resp_wire.len - 1u64..resp_wire.len], mut o7)?
+    assert std.bytes.eq(o7.view_of(), expected.view_of())
+}
+
+test "ss2022 tcp vectors aes-128-gcm" {
+    provide { std.sys.Clock.Live } {
+        let psk = "AAECAwQFBgcICQoLDA0ODw=="
+        let wrong = "AQIDBAUGBwgJCgsMDQ4PEA=="
+        let resp = std.enc.hex_decode_vec("404142434445464748494a4b4c4d4e4fb2ccc846e965a2bc8775985da611ffac72d16ed35d9ee9508c175fe3158716877a03100c6fa0a2ffb47812e5ec3a7fe2ffabf4674e44ea1577d416e5838fea41a9b0b3377c0f90638ea19ec33387ec03a7bf40e646973cda97dabba409186275e55bf112c71b9925")?
+        let bad_req = std.enc.hex_decode_vec("404142434445464748494a4b4c4d4e4fb2ccc846e965a2bc878a66a05aea05558a269826a96d1ba17c175f2718a8ded19ca451052cd9e35b62c305e5ec3a7fe2ffabf4674e44ea1577d416e5838fea41")?
+        let bad_ts = std.enc.hex_decode_vec("404142434445464748494a4b4c4d4e4fb2ccc846e965a2bd6675985da611ffac72d16ed35d9ee9508c175f5347abcdb6aed8ca862092c43f144496e5ec3a7fe2ffabf4674e44ea1577d416e5838fea41")?
+        ss_check_2022_tcp(.Ss2022Aes128Gcm, psk, wrong, "000102030405060708090a0b0c0d0e0f35862b4f511b18084f6b4024f70de3332586b3874f7638d356e53a45f263391d3733b618600f4ada9b6af808f41e7691b278c0793c575c9a6120656ac21105d65ca88c8c538f4c0aa99cb598a1a10fcbde404d06fcb9c4bb90efb4aaacc4b50685", "000102030405060708090a0b0c0d0e0f35862b4f511b18084f6b44f36e878c03987a069940133b20cf3e3845f263391d3733b61928784889a18fcc839c4029e919fdfcf65c", resp.view_of(), bad_req.view_of(), bad_ts.view_of())?
+    }
+}
+
+test "ss2022 tcp vectors aes-256-gcm" {
+    provide { std.sys.Clock.Live } {
+        let psk = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+        let wrong = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA="
+        let resp = std.enc.hex_decode_vec("404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f6874e6d351c385cfdec5657e74cdd8d6e213ca4c516d9791abe084c67b686072adf59e1ba989c7d388a0333422fb1ff74a7371c73795e935e83ffa865a9090459229c1c3d5dd4e538fa05f5a1b565078a7667bd824961855a803b5573885b592b9f407ef2229157bceb803e3ab4bd3d9e208996264b4d77e")?
+        let bad_req = std.enc.hex_decode_vec("404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f6874e6d351c385cfde3a9b838836222f1ae43cb9a59e65605b0f6a2b97838a9b451278fe4d6a253268a0336207a1e4a9f37fc44f91df81f841f8e1865a9090459229c1c3d5dd4e538fa05f5a1b565078")?
+        let bad_ts = std.enc.hex_decode_vec("404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f6874e6d351c385ce3fc5657e74cdd8d6e213ca4c516d9791abe084c67b686072adf59e1ba989c7d388a0338b69d8e84c7c8f42f7b8064c47c0b13e865a9090459229c1c3d5dd4e538fa05f5a1b565078")?
+        ss_check_2022_tcp(.Ss2022Aes256Gcm, psk, wrong, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f8ad2318b967481973d90b1fc5c5c8a71632ecda49510a414f786ace1fa7cc37e7221d841f89d228531b82632f214606f51ef384fafbd87193a74a9ca23dd899ea38158f1e3d248d1a3bb19a17278fd3690d2e4e89a4fce0bc6400ce32007809157", "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f8ad2318b967481973d90b560fd49d6a4fa75adda8070116d9de70ce1fa7cc37e7221d840b0f593253df9027fd1a6d03548b04b5b62", resp.view_of(), bad_req.view_of(), bad_ts.view_of())?
+    }
+}
+
+priv fn ss_check_2022_udp(proto: SsProto, psk_b64: str, c0_hex: str, c1_hex: str, s0_wire: [u8], s1_wire: [u8], other_sid_wire: [u8], bad_type_wire: [u8], bad_csid_wire: [u8], bad_ts_wire: [u8], eq_sid_wire: [u8]) needs { std.sys.Clock } fails { SsError } {
+    let rnd = ss_rand64()
+    let rndv = rnd.view_of()
+    let addr = ss_addr4_80()
+    let ping_payload = ss_join(addr.view_of(), std.bytes.of_str("ping").view_of())
+    let pong_payload = ss_join(addr.view_of(), std.bytes.of_str("pong").view_of())
+
+    let c = SsUdpClient.new(proto, psk_b64, rndv)?
+    c.set_timestamp(1700000000u64)
+    let p0 = c.encrypt(ping_payload.view_of(), rndv)?
+    assert std.enc.hex_str(p0.view_of()) == c0_hex
+    let p1 = c.encrypt(pong_payload.view_of(), rndv)?
+    assert std.enc.hex_str(p1.view_of()) == c1_hex
+
+    // Explicit target variant yields identical packet id 0.
+    let c2 = SsUdpClient.new(proto, psk_b64, rndv)?
+    c2.set_timestamp(1700000000u64)
+    let p0b = c2.encrypt_with_target(addr.view_of(), std.bytes.of_str("ping").view_of(), rndv)?
+    assert std.enc.hex_str(p0b.view_of()) == c0_hex
+
+    // QA repro: accept s0, accept a valid different-SID session packet,
+    // then replaying s0 must fail per-session (table keyed by server SID).
+    let d = SsUdpClient.new(proto, psk_b64, rndv)?
+    d.set_timestamp(1700000000u64)
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    d.decrypt(s0_wire, mut out)?
+    assert std.bytes.eq(out.view_of(), std.bytes.of_str("pong-from-server").view_of())
+    d.decrypt(other_sid_wire, mut out)?
+    assert std.bytes.eq(out.view_of(), std.bytes.of_str("pong-from-serverx").view_of())
+    let replay = try {
+        d.decrypt(s0_wire, mut out)?
+        false
+    } catch {
+        SsError.BadHeader => true,
+        _ => false,
+    }
+    assert replay
+    // Failed replay must not append anything.
+    assert std.bytes.eq(out.view_of(), std.bytes.of_str("pong-from-serverx").view_of())
+    // Original session still works for its next packet id.
+    d.decrypt(s1_wire, mut out)?
+    assert std.bytes.eq(out.view_of(), std.bytes.of_str("pong-from-serverxsecond-from-server").view_of())
+    // The other session's packet is also retained and replay-protected.
+    let replay_other = try {
+        d.decrypt(other_sid_wire, mut out)?
+        false
+    } catch {
+        SsError.BadHeader => true,
+        _ => false,
+    }
+    assert replay_other
+    assert std.bytes.eq(out.view_of(), std.bytes.of_str("pong-from-serverxsecond-from-server").view_of())
+
+    let bad_type = try {
+        let dd = SsUdpClient.new(proto, psk_b64, rndv)?
+        dd.set_timestamp(1700000000u64)
+        let o = std.bytes.Bytes.new()
+        dd.decrypt(bad_type_wire, mut o)?
+        false
+    } catch {
+        SsError.BadHeader => true,
+        _ => false,
+    }
+    assert bad_type
+
+    let bad_csid = try {
+        let dd = SsUdpClient.new(proto, psk_b64, rndv)?
+        dd.set_timestamp(1700000000u64)
+        let o = std.bytes.Bytes.new()
+        dd.decrypt(bad_csid_wire, mut o)?
+        false
+    } catch {
+        SsError.BadHeader => true,
+        _ => false,
+    }
+    assert bad_csid
+
+    let bad_ts = try {
+        let dd = SsUdpClient.new(proto, psk_b64, rndv)?
+        dd.set_timestamp(1700000000u64)
+        let o = std.bytes.Bytes.new()
+        dd.decrypt(bad_ts_wire, mut o)?
+        false
+    } catch {
+        SsError.BadTimestamp => true,
+        _ => false,
+    }
+    assert bad_ts
+
+    let eq_sid = try {
+        let dd = SsUdpClient.new(proto, psk_b64, rndv)?
+        dd.set_timestamp(1700000000u64)
+        let o = std.bytes.Bytes.new()
+        dd.decrypt(eq_sid_wire, mut o)?
+        false
+    } catch {
+        SsError.BadHeader => true,
+        _ => false,
+    }
+    assert eq_sid
+
+    let trunc = try {
+        let dd = SsUdpClient.new(proto, psk_b64, rndv)?
+        dd.set_timestamp(1700000000u64)
+        let o = std.bytes.Bytes.new()
+        dd.decrypt(s0_wire[0..31u64], mut o)?
+        false
+    } catch {
+        SsError.Truncated => true,
+        _ => false,
+    }
+    assert trunc
+
+    let tampered = ss_clone(s0_wire)
+    tampered[tampered.len() - 1u64] = tampered[tampered.len() - 1u64] ^ 0x01u8
+    let bad_tag = try {
+        let dd = SsUdpClient.new(proto, psk_b64, rndv)?
+        dd.set_timestamp(1700000000u64)
+        let o = std.bytes.Bytes.new()
+        dd.decrypt(tampered.view_of(), mut o)?
+        false
+    } catch {
+        SsError.BadTag => true,
+        _ => false,
+    }
+    assert bad_tag
+}
+
+test "ss2022 udp vectors aes-128-gcm" {
+    provide { std.sys.Clock.Live } {
+        let s0 = std.enc.hex_decode_vec("294ad0a08cfdfe3860bcaafa5932405b326a32e5c3a1c8da942162278b0340f77bbfead206baa4ccb8a231e12c506594f7ce189ebcd053d7e09c475065f7851c4a8dc7b534dcdd6291d0")?
+        let s1 = std.enc.hex_decode_vec("53540d926e0db97e8a44d0c49dcfcb8d0355314f4609899b8b4c2871bc1498a3b69313d8c78c5571c9784f707523425d549c3fb6de2da8ae2857263589692d30356a2820a271784280df5125")?
+        let other = std.enc.hex_decode_vec("2d75d77d265468ab46f5ad3d32b711541b451458dee631c048f4fabf59445b44f2be9eb822152ee47d5e97c7d798721697112c7d17739153b182c6")?
+        let bt = std.enc.hex_decode_vec("e8078728f05502149225caeb1d5260d1982b242ac6ab50a809286ee07097bb2f3dd1a4798dcd82867b6454751193afda075b686b1e79c0c149c0a8")?
+        let bc = std.enc.hex_decode_vec("3e901e444be4890875fc61cbd177f78656022e80524151a320c8ff2c1fdaff438138eb4f444afd142cd600af85fb752cc7e9910e55837cfa665332")?
+        let bts = std.enc.hex_decode_vec("db28949c3eadbd60670bfcef2d6079cfa4e04c4fb0bcda56ffe13fa9bd360a64864ccc35b51ec3d1f1494df1527db01a26d121ba8cb45f6a21ea7c")?
+        let eqs = std.enc.hex_decode_vec("9dc28337d6d3b4be380dd72d8e5cc1a5836ef18c3e8d19a6211e3c66eb9cbd24f30b5dfe8058ca39d1806bb25b105413a403e01261f1c96a721fa1")?
+        ss_check_2022_udp(.Ss2022Aes128Gcm, "AAECAwQFBgcICQoLDA0ODw==", "9dc28337d6d3b4be380dd72d8e5cc1a5826ef18c3e8d19a6211e3d65e99abb26f45b2d96ef3db2c3210dbb74b94876e55ff4f8f9bed6", "1019c78180555051d98aa1bf0d3dae532c0c93b9da354b1994fdc45a2ac8d4cd5677e3c659f3cdfb1ec1a494f3fefeb4c0cbbdb66202", s0.view_of(), s1.view_of(), other.view_of(), bt.view_of(), bc.view_of(), bts.view_of(), eqs.view_of())?
+    }
+}
+
+test "ss2022 udp vectors aes-256-gcm" {
+    provide { std.sys.Clock.Live } {
+        let s0 = std.enc.hex_decode_vec("95790f8c9379ff6c32c7f4ecf9c723c709bccd193638f3d5a56fdc9cea4f22ddd0ff2cdc9a3cfca3d5b71ba8b1176eb1a2ebd727c59d7d3116365ec9f0e4ee46025134181ca04b805fd0")?
+        let s1 = std.enc.hex_decode_vec("e7d369af5cc85d9a7b975e3c10aa440106fed8aa28857180a102f22bdc3a7a84ee516ab13fa18e3028c27cd1e4a8486d8d84d441975808b6519fba83f6dcc5641913326c024a7b7085a59370")?
+        let other = std.enc.hex_decode_vec("52bc932bd8a8a92937aa9b891f21a3eef2f2bd32b0173e0486c8f74e907a25c88a1b8b5288008a8be8f636a439c26dc61e6c4b19b35a490c3dbf7b")?
+        let bt = std.enc.hex_decode_vec("2f0143397ace06be8440d64391d85270b54c7a06ab1fbfd3203ebcf680a9a9bd91552fb7dca5a4116c12d3ff2f39b2ff34a864862e4195139d03f4")?
+        let bc = std.enc.hex_decode_vec("bd2f77852636a662a2f367e34170c55f4a57462ad6c5338a2c1ad824b5477407a6f9b41a377ab7707ded42e79be65db60fd54ff13676c041b2f62d")?
+        let bts = std.enc.hex_decode_vec("de7c7b459df4467f8ed826aec7b90d4032cd10e55487da789b8613c1105c6b10f872b8d70cab95e28fef1cf1580951173469e346ef3dd0c4c5712c")?
+        let eqs = std.enc.hex_decode_vec("15a77748ec643a1a2a351261464309a7cda0cf3d3a0de0a5d65acc474668dc83dadb50eda0997504972b51077110db9022efc9a5fc92e9fc469dec")?
+        ss_check_2022_udp(.Ss2022Aes256Gcm, "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", "15a77748ec643a1a2a351261464309a7cca0cf3d3a0de0a5d65acd44446eda81dd8b2085cffc141d951bef333a73b16d2b9c809add30", "df5b153afc0e6002192ab64dbdfa34c2813b5c5bdf1e09e94209ee765e1519497b4c88464f6524f42e06d74f84f5534233ca6c503f82", s0.view_of(), s1.view_of(), other.view_of(), bt.view_of(), bc.view_of(), bts.view_of(), eqs.view_of())?
+    }
+}
+
+test "ss rand_bytes minimum per consumer" {
+    provide { std.sys.Clock.Live } {
+        let rnd = ss_rand64()
+        let rv = rnd.view_of()
+        let addr = ss_addr4_80()
+        let req = ss_join(addr.view_of(), std.bytes.of_str("hi").view_of())
+        let reqv = req.view_of()
+
+        // Classic TCP: new accepts [], first encode needs salt length only,
+        // subsequent encode accepts [].
+        let c128 = SsTcpClient.new(.AeadAes128Gcm, "pw", [])?
+        let _ = c128.encode(std.bytes.of_str("a").view_of(), rv[0..16])?
+        let _ = c128.encode(std.bytes.of_str("b").view_of(), [])?
+        let c256 = SsTcpClient.new(.AeadAes256Gcm, "pw", rv[0..16])?
+        let _ = c256.encode(std.bytes.of_str("a").view_of(), rv[0..32])?
+        let _ = c256.encode(std.bytes.of_str("b").view_of(), [])?
+        let cch = SsTcpClient.new(.AeadChaCha20IetfPoly1305, "pw", [])?
+        let _ = cch.encode(std.bytes.of_str("a").view_of(), rv[0..32])?
+        let _ = cch.encode(std.bytes.of_str("b").view_of(), [])?
+
+        let short_tcp128 = try {
+            let c = SsTcpClient.new(.AeadAes128Gcm, "pw", rv[0..16])?
+            let _ = c.encode(std.bytes.of_str("a").view_of(), rv[0..15])?
+            false
+        } catch {
+            SsError.Truncated => true,
+            _ => false,
+        }
+        assert short_tcp128
+        let short_tcp256 = try {
+            let c = SsTcpClient.new(.AeadAes256Gcm, "pw", [])?
+            let _ = c.encode(std.bytes.of_str("a").view_of(), rv[0..31])?
+            false
+        } catch {
+            SsError.Truncated => true,
+            _ => false,
+        }
+        assert short_tcp256
+
+        // SS2022 TCP 128: new accepts [], first encode needs 16 bytes, later [].
+        let s128 = SsTcpClient.new(.Ss2022Aes128Gcm, "AAECAwQFBgcICQoLDA0ODw==", [])?
+        s128.set_timestamp(1700000000u64)
+        let _ = s128.encode(reqv, rv[0..16])?
+        let _ = s128.encode(std.bytes.of_str("tail").view_of(), [])?
+
+        // SS2022 128 padding path with exact 16-byte rand (no OOB indexing).
+        let s128p = SsTcpClient.new(.Ss2022Aes128Gcm, "AAECAwQFBgcICQoLDA0ODw==", rv[0..16])?
+        s128p.set_timestamp(1700000000u64)
+        let ep = s128p.encode(addr.view_of(), rv[0..16])?
+        // salt 16 + fixed(11+16) + var(addr 7 + padlen 2 + pad 1 + tag 16)
+        assert ep.len() == 69u64
+
+        // SS2022 256 padding path with exact 32-byte rand.
+        let s256p = SsTcpClient.new(.Ss2022Aes256Gcm, "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", rv[0..32])?
+        s256p.set_timestamp(1700000000u64)
+        let ep256 = s256p.encode(addr.view_of(), rv[0..32])?
+        assert ep256.len() == 32u64 + 27u64 + 26u64
+
+        let short_2022 = try {
+            let c = SsTcpClient.new(.Ss2022Aes128Gcm, "AAECAwQFBgcICQoLDA0ODw==", rv[0..16])?
+            c.set_timestamp(1700000000u64)
+            let _ = c.encode(reqv, rv[0..15])?
+            false
+        } catch {
+            SsError.Truncated => true,
+            _ => false,
+        }
+        assert short_2022
+
+        // Classic UDP: new accepts []; encrypt needs salt length (16 / 32).
+        let u128 = SsUdpClient.new(.AeadAes128Gcm, "pw", [])?
+        let u128p = u128.encrypt(std.bytes.of_str("hi").view_of(), rv[0..16])?
+        assert u128p.len() > 0u64
+        let u256 = SsUdpClient.new(.AeadAes256Gcm, "pw", [])?
+        let u256p = u256.encrypt(std.bytes.of_str("hi").view_of(), rv[0..32])?
+        assert u256p.len() > 0u64
+        let uch = SsUdpClient.new(.AeadChaCha20IetfPoly1305, "pw", rv[0..16])?
+        let uchp = uch.encrypt(std.bytes.of_str("hi").view_of(), rv[0..32])?
+        assert uchp.len() > 0u64
+
+        let short_udp128 = try {
+            let u = SsUdpClient.new(.AeadAes128Gcm, "pw", [])?
+            let _ = u.encrypt(std.bytes.of_str("hi").view_of(), rv[0..15])?
+            false
+        } catch {
+            SsError.Truncated => true,
+            _ => false,
+        }
+        assert short_udp128
+        let short_udp256 = try {
+            let u = SsUdpClient.new(.AeadAes256Gcm, "pw", [])?
+            let _ = u.encrypt(std.bytes.of_str("hi").view_of(), rv[0..31])?
+            false
+        } catch {
+            SsError.Truncated => true,
+            _ => false,
+        }
+        assert short_udp256
+
+        // SS2022 UDP: new consumes 8 bytes; encrypt accepts [] and still
+        // matches the known packet-id-0 vector.
+        let ping = ss_join(addr.view_of(), std.bytes.of_str("ping").view_of())
+        let uc = SsUdpClient.new(.Ss2022Aes128Gcm, "AAECAwQFBgcICQoLDA0ODw==", rv[0..8])?
+        uc.set_timestamp(1700000000u64)
+        let up0 = uc.encrypt(ping.view_of(), [])?
+        assert std.enc.hex_str(up0.view_of()) == "9dc28337d6d3b4be380dd72d8e5cc1a5826ef18c3e8d19a6211e3d65e99abb26f45b2d96ef3db2c3210dbb74b94876e55ff4f8f9bed6"
+        let up1 = uc.encrypt(ping.view_of(), [])?
+        assert up1.len() == up0.len() && !std.bytes.eq(up1.view_of(), up0.view_of())
+        let up2 = uc.encrypt_with_target(addr.view_of(), std.bytes.of_str("ping").view_of(), [])?
+        assert up2.len() == up0.len()
+
+        let uc256 = SsUdpClient.new(.Ss2022Aes256Gcm, "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", rv[0..8])?
+        uc256.set_timestamp(1700000000u64)
+        let up256 = uc256.encrypt(ping.view_of(), [])?
+        assert std.enc.hex_str(up256.view_of()) == "15a77748ec643a1a2a351261464309a7cca0cf3d3a0de0a5d65acd44446eda81dd8b2085cffc141d951bef333a73b16d2b9c809add30"
+
+        let short_sid = try {
+            let _ = SsUdpClient.new(.Ss2022Aes128Gcm, "AAECAwQFBgcICQoLDA0ODw==", rv[0..7])?
+            false
+        } catch {
+            SsError.Truncated => true,
+            _ => false,
+        }
+        assert short_sid
+    }
+}
+
+test "ss2022 large payload chunking > 16KB" {
+    provide { std.sys.Clock.Live } {
+        let proto = SsProto.Ss2022Aes128Gcm
+        let psk_b64 = "AAECAwQFBgcICQoLDA0ODw=="
+        let rnd = ss_rand64()
+        let rndv = rnd.view_of()
+        let addr = ss_addr4_80()
+        let big = ss_pattern(70000u64)
+        let combined = ss_join(addr.view_of(), big.view_of())
+
+        let c = SsTcpClient.new(proto, psk_b64, rndv)?
+        c.set_timestamp(1700000000u64)
+        let wire = c.encode(combined.view_of(), rndv)?
+        // salt 16 + fixed(11+16) + variable header(65535+16) + len(2+16) + rest(4474+16)
+        assert wire.len() == 16u64 + 27u64 + 65551u64 + 18u64 + 4490u64
+
+        // Build a matching server response with two chunks (65535 + 4465).
+        let pb: [u8] = psk_b64
+        let psk = std.enc.base64_decode_vec(pb, std.enc.Base64.Standard)?
+        let req_salt = rndv[0..16]
+        let resp_salt = std.enc.hex_decode_vec("404142434445464748494a4b4c4d4e4f")?
+        let mat = std.bytes.Bytes.with_capacity(32u64)
+        mat.push_bytes(psk.view_of())
+        mat.push_bytes(resp_salt.view_of())
+        let full = blake3_derive_32("shadowsocks 2022 session subkey", mat.view_of())
+        let hdr = std.bytes.Bytes.with_capacity(27u64)
+        hdr.push_byte(1u8)
+        hdr.push_u64_be(1700000000u64)
+        hdr.push_bytes(req_salt)
+        hdr.push_u16_be(65535u16)
+        let swire = std.bytes.Bytes.with_capacity(70100u64)
+        swire.push_bytes(resp_salt.view_of())
+        std.crypto.aes_gcm_seal(full[0..16], ss_test_le_nonce(0u64), [], hdr.view_of(), mut swire)?
+        std.crypto.aes_gcm_seal(full[0..16], ss_test_le_nonce(1u64), [], big.view_of()[0..65535u64], mut swire)?
+        let len2: [u8; 2] = [0x11u8, 0x71u8]
+        std.crypto.aes_gcm_seal(full[0..16], ss_test_le_nonce(2u64), [], len2, mut swire)?
+        std.crypto.aes_gcm_seal(full[0..16], ss_test_le_nonce(3u64), [], big.view_of()[65535u64..70000u64], mut swire)?
+
+        let dc = SsTcpClient.new(proto, psk_b64, rndv)?
+        dc.set_timestamp(1700000000u64)
+        let _ = dc.encode(ss_join(addr.view_of(), std.bytes.of_str("x").view_of()).view_of(), rndv)?
+        let out = std.bytes.Bytes.with_capacity(70000u64)
+        dc.decode(swire.view_of(), mut out)?
+        assert out.len() == 70000u64
+        assert std.bytes.eq(out.view_of(), big.view_of())
+    }
+}

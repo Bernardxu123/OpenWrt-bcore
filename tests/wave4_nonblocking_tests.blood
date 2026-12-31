@@ -1,0 +1,261 @@
+namespace bcore
+
+priv fn w4_dns_resp(query: [u8], ip_text: str) -> Vec<u8> fails { DnsError, std.Malformed } {
+    let q = parse_dns_question(query)?
+    let ip = std.sys.Ipv4Addr.parse(ip_text)?
+    encode_dns_a_response(query, q, ip, 60u32)
+}
+
+priv fn w4_http_response(body: str, content_type: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(body.len + 128u64)
+    b.push_str("HTTP/1.1 200 OK\r\nContent-Type: ")
+    b.push_str(content_type)
+    b.push_str("\r\nContent-Length: ")
+    b.push_u64(std.bytes.of_str(body).len())
+    b.push_str("\r\nConnection: close\r\n\r\n")
+    b.push_str(body)
+    b.into_vec()
+}
+
+test "wave4 hung DoT upstream does not block healthy concurrent query and times out/fails over" {
+    provide { std.sys.Host } {
+        let q = encode_dns_a_query(0x4101u16, "healthy.sim.example")
+        let qv = q.view_of()
+        let ip = std.sys.Ipv4Addr.parse("203.0.113.7")?
+        let good_resp = w4_dns_resp(qv, "203.0.113.7")?
+        let dot_frame = encode_dot_frame(good_resp.view_of())
+
+        // Hung first upstream (blackhole), healthy second encrypted upstream.
+        let hung0 = async_dns_test_start(qv, ["tls://203.0.113.10", "tls://203.0.113.20"], [], 1000u64, 500u64, 5000u64)
+        let hung = hung0
+        // Healthy concurrent DoT query.
+        let ok0 = async_dns_test_start(qv, ["tls://203.0.113.53"], [], 1000u64, 1000u64, 5000u64)
+        let okq = ok0
+        assert okq.test_connect_ready(1000u64) is .InProgress
+        assert okq.test_tls_established(1000u64) is .InProgress
+        // Healthy query completes immediately, while hung query is still connecting.
+        match okq.test_feed(dot_frame.view_of(), 1000u64) {
+            .Done => assert okq.response == good_resp,
+            _ => assert false,
+        }
+        assert hung.phase == .Connecting && hung.upstream_index == 0u64
+
+        // Blackhole: no I/O events. Only the deadline check advances/fails over.
+        assert hung.on_event(false, false, 1499u64) is .InProgress
+        assert hung.upstream_index == 0u64
+        assert hung.on_event(false, false, 1500u64) is .InProgress
+        assert hung.upstream_index == 1u64 && hung.phase == .Connecting
+        assert hung.test_connect_ready(1500u64) is .InProgress
+        assert hung.test_tls_established(1500u64) is .InProgress
+        let second_frame = encode_dot_frame(good_resp.view_of())
+        match hung.test_feed(second_frame.view_of(), 1600u64) {
+            .Done => {
+                assert hung.response == good_resp && hung.is_released()
+            },
+            _ => assert false,
+        }
+        // Real loopback plain DNS query completes while a hung DoH query stays pending untouched.
+        let srv_fd = std.sys.Net.socket(.V4, .Datagram)?
+        defer std.sys.Net.close_quiet(move srv_fd)
+        std.sys.Net.bind(srv_fd, std.sys.SocketAddr.localhost(0u16))?
+        let port = std.sys.Net.local_port(srv_fd)?
+        let q2 = encode_dns_a_query(0x4102u16, "loopback.wave4.example")
+        let q2v = q2.view_of()
+        let resp2 = w4_dns_resp(q2v, "203.0.113.8")?
+        let hung_doh = async_dns_test_start(q2v, ["https://203.0.113.99/dns-query"], [], 1_000_000_000u64, 5_000_000_000u64, 10_000_000_000u64)
+        let loop_d = async_dns_start(q2v, ["udp://127.0.0.1:${port}"], [], "", true, 1_000_000_000u64, 50_000_000u64, 500_000_000u64)
+        assert loop_d.phase == .Receiving && loop_d.fd >= 0
+        let got = std.bytes.Bytes.with_capacity(2048u64)
+        let info = std.sys.Net.recv_from(srv_fd, mut got, 2048u64)?
+        assert info.len == q2v.len
+        let _ = std.sys.Net.send_to(srv_fd, info.addr, resp2.view_of())?
+        assert loop_d.on_event(true, false, 1_000_001_000u64) is .Done
+        assert loop_d.response == resp2 && loop_d.is_released()
+        assert hung_doh.phase == .Connecting && hung_doh.response.is_empty()
+        // Hung DoH still requires its own deadline progression; healthy query was unaffected.
+        assert hung_doh.on_event(false, false, 5_500_000_000u64) is .InProgress
+        assert hung_doh.phase == .Connecting
+
+        // Quota policy: 64 concurrent encrypted DNS slots max.
+        assert async_dns_admit(63u64) && !async_dns_admit(64u64)
+        assert async_dns_admit_slot(63u64) is .Some(64u64)
+        assert async_dns_admit_slot(64u64) is .None
+        assert async_dns_release_slot(1u64) == 0u64
+    }
+}
+
+test "wave4 async dns bootstrap timeout advances to next default-nameserver" {
+    provide { std.sys.Host } {
+        let domain = "dns.bootstrap.example"
+        let q = encode_dns_a_query(0x4201u16, "bootstrap-target.example")
+        let qv = q.view_of()
+        let d0 = async_dns_test_start(qv, ["tls://dns.bootstrap.example"], ["9.9.9.9", "8.8.8.8"], 0u64, 1000u64, 5000u64)
+        let d = d0
+        assert d.phase == .Bootstrapping && d.bootstrap_idx == 0u64
+        let .Some(ba0) = d.bootstrap_addr else { assert false; return }
+        assert ba0.text() == "9.9.9.9:53"
+
+        // First bootstrap server silently drops; deadline must advance to second bootstrap server.
+        assert d.on_event(false, false, 1000u64) is .InProgress
+        assert d.phase == .Bootstrapping && d.bootstrap_idx == 1u64
+        let .Some(ba1) = d.bootstrap_addr else { assert false; return }
+        assert ba1.text() == "8.8.8.8:53"
+
+        // Second bootstrap answers A record -> Connect to resolved IPv4 with SNI preserved (hostname).
+        let bq = encode_dns_a_query(ASYNC_DNS_BOOTSTRAP_QID, domain)
+        let bresp = w4_dns_resp(bq.view_of(), "203.0.113.9")?
+        assert d.test_bootstrap_reply(bresp.view_of(), 1800u64) is .InProgress
+        assert d.phase == .Connecting
+        let .Some(rip) = d.resolved_ip else { assert false; return }
+        assert rip.text() == "203.0.113.9"
+        assert d.test_connect_ready(1900u64) is .InProgress
+        assert d.test_tls_established(1950u64) is .InProgress
+        let good = w4_dns_resp(qv, "203.0.113.7")?
+        let frame = encode_dot_frame(good.view_of())
+        assert d.test_feed(frame.view_of(), 1980u64) is .Done
+        assert d.response == good && d.is_released()
+    }
+}
+
+test "wave4 async provider feed and timeout do not block, hot-swap updates nodes and rules" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc } {
+            let dir = std.r#test.TempDir.with_prefix("bcore-w4-provider-")?
+            defer dir.close_quiet()
+            let cache_path = std.path.join(dir.path(), "nested/providers/p1.yaml")
+            let rule_path = std.path.join(dir.path(), "nested/rules/rp1.mrs")
+
+            let v1 = "proxies:\n  - name: old1\n    type: ss\n    server: old.example\n    port: 8388\n    cipher: aes-128-gcm\n    password: pw123456\n"
+            let v2 = "proxies:\n  - name: new1\n    type: ss\n    server: new.example\n    port: 8388\n    cipher: aes-128-gcm\n    password: pw123456\n  - name: new2\n    type: trojan\n    server: tr.example\n    port: 443\n    password: tpw\n"
+
+            // Commit v1 cache.
+            let commit1 = commit_provider_cache(cache_path, "proxy", "", std.bytes.of_str(v1).view_of())?
+            let _ = commit1
+
+            // Slow/hung provider state machine: no bytes supplied, timeout must fail it.
+            let cfg_hung = ProviderFetchConfig.defaults("http://hung.provider.test/nodes.yaml", std.path.join(dir.path(), "hung.yaml"), "proxy")
+            cfg_hung.timeout_ms = 1000u32
+            let no_addrs: Vec<std.sys.SocketAddr> = []
+            let seed: [u8; 32] = [0x11u8; 32]
+            let hung = prepare_provider_fetch(cfg_hung, no_addrs.clone(), 0u64, seed, 1_000_000u64, Option.None)?
+            match hung.on_event(false, false, 2_500_000_000u64) {
+                .Failed { error } => assert error == ProviderSyncError.Timeout,
+                _ => assert false,
+            }
+            assert hung.fd == -1 && hung.phase == .Failed
+
+            // Healthy provider fetch via deterministic response feed (no blocking network).
+            let cfg_ok = ProviderFetchConfig.defaults("http://ok.provider.test/nodes.yaml", cache_path.clone(), "proxy")
+            cfg_ok.timeout_ms = 5000u32
+            let f = prepare_provider_fetch(cfg_ok, no_addrs, 0u64, seed, 1_000_000u64, Option.None)?
+            let http_body = w4_http_response(v2, "application/x-yaml")
+            match f.feed_response_bytes(http_body.view_of(), 2_000_000u64) {
+                .Done { body, status: st, .. } => {
+                    assert st == 200u16
+                    assert body.len() == std.bytes.of_str(v2).len()
+                    // Commit + build new snapshot in-process (no restart).
+                    let spec = default_proxy_provider_config("p1")
+                    let old_snap = build_proxy_provider_snapshot("p1", spec, std.bytes.of_str(v1).view_of())?
+                    let new_snap = build_proxy_provider_snapshot("p1", spec, body.view_of())?
+                    let diff = diff_proxy_snapshots(old_snap, new_snap)
+                    assert diff.added.contains("new1") && diff.added.contains("new2")
+                    assert diff.removed.contains("old1")
+                    let old_map: Map<str, ProxyProviderSnapshot> = Map.new()
+                    old_map.insert("p1", move old_snap)
+                    let (new_map, diff2) = hot_swap_proxy_provider(old_map, move new_snap)
+                    let _ = diff2
+                    let swapped = new_map.get_view("p1")
+                    assert swapped is .Some(sv) && sv.nodes.len() == 2u64
+                    assert swapped is .Some(sv2) && sv2.node_names().contains("new1")
+                    // Commit cache after validation success.
+                    let committed = commit_provider_cache(cache_path, "proxy", "", body.view_of())?
+                    match committed {
+                        .ProxyYaml { nodes: ns, .. } => assert ns.len() == 2u64,
+                        _ => assert false,
+                    }
+                },
+                _ => assert false,
+            }
+
+            // Group membership repair/hot update: old provider node replaced, pin/selected preserved when valid.
+            let g1 = ProxyGroup.new("G1", .Select)
+            g1.members = ["static1", "old1"]
+            g1.selected = "old1"
+            let old_names: Vec<str> = ["old1"]
+            let new_names: Vec<str> = ["new1", "new2"]
+            let g1u = provider_merge_group_members(g1, old_names.clone(), new_names.clone(), "", "")
+            assert g1u.members.len() == 3u64
+            assert g1u.members[0] == "static1"
+            assert g1u.members.contains("new1") && g1u.members.contains("new2")
+            assert !g1u.members.contains("old1")
+            assert g1u.selected == "static1"
+            g1.selected = "static1"
+            g1.fixed = .Some("static1")
+            let g1v = provider_merge_group_members(g1, old_names.clone(), new_names.clone(), "", "")
+            assert g1v.selected == "static1" && g1v.fixed is .Some("static1")
+            g1.selected = "old1"
+            g1.fixed = .Some("old1")
+            let g1w = provider_merge_group_members(g1, old_names.clone(), new_names.clone(), "", "")
+            assert g1w.fixed is .None && g1w.selected == "static1"
+
+            // Filtered hot swap (Wave4 QA defect 1): group filter/exclude must be respected.
+            let g_ai = ProxyGroup.new("AI", .Select)
+            g_ai.members = ["static1", "old1"]
+            g_ai.selected = "old1"
+            let g_ai_u = provider_merge_group_members(g_ai, old_names.clone(), ["new-SG-01", "new-HK-01"], "SG", "HK")
+            assert g_ai_u.members.contains("static1")
+            assert g_ai_u.members.contains("new-SG-01")
+            assert !g_ai_u.members.contains("new-HK-01")
+            assert !g_ai_u.members.contains("old1")
+
+            // include-all group spec is associated with provider hot swap; new nodes added, old removed.
+            let g_all = ProxyGroup.new("ALL", .Select)
+            g_all.members = ["static1", "old1"]
+            g_all.selected = "old1"
+            let g_all_u = provider_merge_group_members(g_all, old_names.clone(), new_names.clone(), "", "")
+            assert g_all_u.members.contains("static1") && g_all_u.members.contains("new1") && g_all_u.members.contains("new2")
+            assert !g_all_u.members.contains("old1")
+
+            // Provider runtime collects filtered group + include-all specs for hot swap.
+            let cfg_grp = parse_config_yaml("proxy-providers:\n  p1:\n    type: http\n    url: http://p1.test/a.yaml\nproxy-groups:\n  - name: AI\n    type: select\n    use: [p1]\n    filter: SG\n    exclude-filter: HK\n  - name: ALL\n    type: select\n    include-all: true\n")?
+            let rts = prepare_providers(mut cfg_grp, ".", "", 0u64)
+            assert rts.len() == 1u64
+            assert rts[0].group_specs.len() == 2u64
+            // proxy: DIRECT must resolve to direct fetch (via=None), not mixed-port tunnel.
+            let cfg_direct = parse_config_yaml("proxy-providers:\n  p1:\n    type: http\n    url: http://p1.test/a.yaml\n    proxy: DIRECT\n")?
+            let rts2 = prepare_providers(mut cfg_direct, ".", "", 0u64)
+            assert rts2.len() == 1u64 && rts2[0].proxy == "DIRECT"
+
+            // Rule provider new .mrs hot-swap: new rules take effect, corrupt bytes rejected preserving cache.
+            let raw_mrs = std.sys.Fs.read("testdata/onedrive.mrs")?
+            let old_rule = build_rule_provider_snapshot("rp1", "domain", "mrs", raw_mrs.view_of())?
+            let old_rules: Map<str, RuleProviderSnapshot> = Map.new()
+            old_rules.insert("rp1", move old_rule)
+            let new_rule = build_rule_provider_snapshot("rp1", "domain", "mrs", raw_mrs.view_of())?
+            let (new_rules, _) = hot_swap_rule_provider(old_rules, move new_rule)
+            assert new_rules.contains("rp1")
+            let .Some(rsv) = new_rules.get_view("rp1") else { assert false; return }
+            let set = rsv.parse_set()?
+            assert set.matches_domain("onedrive.com")
+            assert set.matches_domain("sub.onedrive.com")
+            let committed_rule = commit_provider_cache(rule_path, "rule", "mrs", raw_mrs.view_of())?
+            match committed_rule {
+                .RuleMrs { entry_count: _, .. } => (),
+                _ => assert false,
+            }
+            let corrupt = raw_mrs.view_of()[0..raw_mrs.len() / 2u64]
+            let bad_commit = try {
+                let _ = commit_provider_cache(rule_path, "rule", "mrs", corrupt)?
+                false
+            } catch {
+                ProviderSyncError.BadConfig => true,
+                ProviderSyncError.InvalidMrs => true,
+                ProviderSyncError.Truncated => true,
+                _ => true,
+            }
+            assert bad_commit
+            let still_ok = std.sys.Fs.read(rule_path)?
+            assert still_ok.len() == raw_mrs.len()
+        }
+    }
+}

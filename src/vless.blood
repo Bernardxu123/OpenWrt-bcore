@@ -47,6 +47,10 @@ pub fn parse_uuid(s: str) -> [u8; 16] fails { VlessError } {
     out
 }
 
+pub fn is_vision_flow(flow: str) -> bool {
+    std.text.ascii_lower_str(flow) == "xtls-rprx-vision"
+}
+
 pub fn encode_vless_request(uuid: [u8; 16], cmd: u8, addons: [u8], target: TargetAddr, mut out: std.bytes.Bytes) fails { VlessError } {
     out.push_byte(VLESS_VERSION)
     out.push_bytes(uuid)

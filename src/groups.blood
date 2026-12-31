@@ -136,6 +136,7 @@ pub enum GroupKind {
     Select
     UrlTest
     Fallback
+    LoadBalance
 }
 
 pub struct ProxyGroup {
@@ -149,6 +150,7 @@ pub struct ProxyGroup {
     pub expected_status: u16
     pub max_failed_times: u32
     pub url: str
+    pub strategy: str
     pub members: Vec<str>
     pub selected: str
     pub fixed: Option<str>
@@ -166,6 +168,7 @@ pub fn ProxyGroup.new(name: str, kind: GroupKind) -> ProxyGroup {
         expected_status: 204u16,
         max_failed_times: 2u32,
         url: "https://www.gstatic.com/generate_204",
+        strategy: "round-robin",
         members: [],
         selected: "",
         fixed: .None,
@@ -196,6 +199,11 @@ pub fn ProxyGroup.select_manual(mut g: ProxyGroup, candidate: str) -> bool {
             true
         },
         .UrlTest => {
+            g.fixed = .Some(candidate.clone())
+            g.selected = candidate.clone()
+            true
+        },
+        .LoadBalance => {
             g.fixed = .Some(candidate.clone())
             g.selected = candidate.clone()
             true
@@ -285,6 +293,64 @@ pub fn ProxyGroup.pick(g: ProxyGroup, health: Map<str, NodeHealth>, now_ns: u64)
             }
             .Some(cand_name)
         },
+        .LoadBalance => ProxyGroup.pick_load_balance(g, health, now_ns, g.name),
+    }
+}
+
+priv fn fnv1a64(s: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    let bs: [u8] = s
+    for i in 0..bs.len {
+        h = (h ^ bs[i].to_u64()).wrapping_mul(0x100000001b3u64)
+    }
+    h
+}
+
+pub fn ProxyGroup.pick_load_balance_index(g: ProxyGroup, health: Map<str, NodeHealth>, now_ns: u64, key: str, rr_idx: u64) -> Option<str> {
+    if g.members.is_empty() {
+        return .None
+    }
+    if g.fixed is .Some(pin) {
+        if g.has_member(pin) {
+            return .Some(pin.clone())
+        }
+    }
+    let avail: Vec<str> = []
+    for i in 0..g.members.len() {
+        let m = g.members[i]
+        let ok = match health.get_view(m) {
+            .Some(h) => h.is_available(now_ns),
+            .None => true,
+        }
+        if ok {
+            avail.push(m.clone())
+        }
+    }
+    let use_avail = !avail.is_empty()
+    let n = if use_avail { avail.len() } else { g.members.len() }
+    if n == 0u64 {
+        return .None
+    }
+    let idx = if g.strategy == "consistent-hashing" {
+        fnv1a64(key) % n
+    } else {
+        rr_idx % n
+    }
+    if use_avail {
+        .Some(avail[idx].clone())
+    } else {
+        .Some(g.members[idx].clone())
+    }
+}
+
+pub fn ProxyGroup.pick_load_balance(g: ProxyGroup, health: Map<str, NodeHealth>, now_ns: u64, key: str) -> Option<str> {
+    g.pick_load_balance_index(health, now_ns, key, now_ns / 1_000_000_000u64)
+}
+
+pub fn ProxyGroup.pick_with_key(g: ProxyGroup, health: Map<str, NodeHealth>, now_ns: u64, key: str) -> Option<str> {
+    match g.kind {
+        .LoadBalance => g.pick_load_balance(health, now_ns, key),
+        _ => g.pick(health, now_ns),
     }
 }
 
@@ -306,7 +372,7 @@ pub fn record_node_fail(mut health: Map<str, NodeHealth>, name: str, max_failed:
     health.insert(name.clone(), move h)
 }
 
-pub fn resolve_target_node(groups: [ProxyGroup], mut health: Map<str, NodeHealth>, start: str, now_ns: u64) -> str {
+pub fn resolve_target_node_key(groups: [ProxyGroup], mut health: Map<str, NodeHealth>, start: str, now_ns: u64, key: str) -> str {
     loop (cur: str = start.clone(), depth: u64 = 0u64) {
         if depth >= 16u64 || cur == "DIRECT" || cur == "REJECT" {
             break cur
@@ -329,10 +395,36 @@ pub fn resolve_target_node(groups: [ProxyGroup], mut health: Map<str, NodeHealth
                 }
             }
         }
-        let .Some(next) = g.pick(health, now_ns) else { break cur }
+        let next_opt: Option<str> = if g.kind == .LoadBalance {
+            let sk = "__lb_rr:${g.name}"
+            let rr = match health.get_view(sk) {
+                .Some(h) => h.consec_ok.to_u64(),
+                .None => 0u64,
+            }
+            let picked = g.pick_load_balance_index(health, now_ns, key, rr)
+            if picked is .Some(_) {
+                if health.remove(sk.clone()) is .Some(h0) {
+                    let nextc = rr + 1u64
+                    h0.consec_ok = if nextc > 4294967295u64 { 0u32 } else { nextc.to_u32() }
+                    health.insert(sk, move h0)
+                } else {
+                    let h0 = NodeHealth.new(sk.clone())
+                    h0.consec_ok = 1u32
+                    health.insert(sk, move h0)
+                }
+            }
+            picked
+        } else {
+            g.pick(health, now_ns)
+        }
+        let .Some(next) = next_opt else { break cur }
         if next == cur {
             break cur
         }
         continue(next, depth + 1u64)
     }
+}
+
+pub fn resolve_target_node(groups: [ProxyGroup], mut health: Map<str, NodeHealth>, start: str, now_ns: u64) -> str {
+    resolve_target_node_key(groups, mut health, start, now_ns, "")
 }

@@ -1,0 +1,425 @@
+namespace bcore
+
+// Shared SOCKS5 address/state-machine helpers and HTTP CONNECT helpers.
+// Pure Blood; used by both the Trojan and SOCKS5 outbounds.
+
+@derive(Copy, Eq)
+pub enum SocksError {
+    Truncated
+    BadVersion
+    BadAtyp
+    BadDomain
+    UnsupportedAuth
+    AuthFailed
+    UnsupportedCmd
+    BadReserved
+    BadReply
+}
+
+// ---------------------------------------------------------------------------
+// SOCKS5 address encoding/decoding (also reused by Trojan)
+// ---------------------------------------------------------------------------
+
+pub fn encode_socks5_addr(target: TargetAddr, mut out: std.bytes.Bytes) {
+    let port = target.port
+    match target.host {
+        .V4 { addr } => {
+            out.push_byte(0x01u8)
+            out.push_bytes(addr.octets())
+        },
+        .Domain { name } => {
+            let nb: [u8] = name
+            // Callers validate domains; clamp defensively because this API is infallible.
+            let n = if nb.len > 255u64 { 255u64 } else { nb.len }
+            out.push_byte(0x03u8)
+            out.push_byte(n.to_u8())
+            out.push_bytes(nb[0..n])
+        },
+        .V6 { addr } => {
+            out.push_byte(0x04u8)
+            out.push_bytes(addr.octets())
+        },
+    }
+    out.push_u16_be(port)
+}
+
+pub fn decode_socks5_addr(buf: [u8]) -> (TargetAddr, u64) fails { SocksError } {
+    if buf.len < 1u64 {
+        fail .Truncated
+    }
+    let atyp = buf[0]
+    if atyp == 0x01u8 {
+        if buf.len < 7u64 {
+            fail .Truncated
+        }
+        let ip = std.sys.Ipv4Addr.from_octets([buf[1], buf[2], buf[3], buf[4]])
+        let port = std.bytes.load_u16_be(buf, 5u64)
+        return (TargetAddr { host: .V4 { addr: ip }, port: port }, 7u64)
+    }
+    if atyp == 0x03u8 {
+        if buf.len < 2u64 {
+            fail .Truncated
+        }
+        let dlen = buf[1].to_u64()
+        if dlen == 0u64 {
+            fail .BadDomain
+        }
+        let total = 2u64 + dlen + 2u64
+        if buf.len < total {
+            fail .Truncated
+        }
+        let name_s = try {
+            std.text.from_utf8_slice(buf[2u64..2u64 + dlen])?
+        } catch {
+            std.Malformed { at: _ } => fail .BadDomain,
+        }
+        let port = std.bytes.load_u16_be(buf, 2u64 + dlen)
+        return (TargetAddr { host: .Domain { name: name_s }, port: port }, total)
+    }
+    if atyp == 0x04u8 {
+        if buf.len < 19u64 {
+            fail .Truncated
+        }
+        let ip = std.sys.Ipv6Addr.from_octets([
+            buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8],
+            buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15], buf[16],
+        ])
+        let port = std.bytes.load_u16_be(buf, 17u64)
+        return (TargetAddr { host: .V6 { addr: ip }, port: port }, 19u64)
+    }
+    fail .BadAtyp
+}
+
+// ---------------------------------------------------------------------------
+// SOCKS5 outbound client state machine
+// ---------------------------------------------------------------------------
+
+pub enum Socks5Auth {
+    None
+    UserPass { username: str, password: str }
+}
+
+@derive(Copy, Eq)
+pub enum Socks5Stage {
+    Init
+    WaitGreeting
+    WaitAuth
+    WaitReply
+    Done
+}
+
+pub enum Socks5Step {
+    NeedMore
+    Ready { bound: Option<TargetAddr>, consumed: u64 }
+    Failed { rep: u8 }
+}
+
+pub struct Socks5Client {
+    pub has_auth: bool
+    pub username: str
+    pub password: str
+    pub stage: Socks5Stage
+    pub pos: u64
+    pub req: Vec<u8>
+}
+
+pub fn Socks5Client.new(auth: Socks5Auth) -> Socks5Client {
+    match auth {
+        .None => Socks5Client {
+            has_auth: false,
+            username: "",
+            password: "",
+            stage: Socks5Stage.Init,
+            pos: 0u64,
+            req: [],
+        },
+        .UserPass { username, password } => Socks5Client {
+            has_auth: true,
+            username: username.clone(),
+            password: password.clone(),
+            stage: Socks5Stage.Init,
+            pos: 0u64,
+            req: [],
+        },
+    }
+}
+
+priv fn socks_http_push_len_str(mut out: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    let n = if bs.len > 255u64 { 255u64 } else { bs.len }
+    out.push_byte(n.to_u8())
+    out.push_bytes(bs[0..n])
+}
+
+pub fn Socks5Client.start(mut c: Socks5Client, target: TargetAddr, use_udp_associate: bool, mut out: std.bytes.Bytes) {
+    let req = std.bytes.Bytes.with_capacity(64u64)
+    req.push_byte(0x05u8)
+    if use_udp_associate {
+        req.push_byte(0x03u8)
+    } else {
+        req.push_byte(0x01u8)
+    }
+    req.push_byte(0x00u8)
+    encode_socks5_addr(target, mut req)
+    c.req = req.into_vec()
+    c.pos = 0u64
+    if c.has_auth {
+        c.stage = Socks5Stage.WaitGreeting
+        out.push_byte(0x05u8)
+        out.push_byte(0x02u8)
+        out.push_byte(0x00u8)
+        out.push_byte(0x02u8)
+    } else {
+        c.stage = Socks5Stage.WaitReply
+        out.push_bytes(c.req.view_of())
+    }
+}
+
+// `data` MUST be the cumulative server response buffer from the start of the
+// handshake: on every call the caller passes all server bytes received so far
+// (the same convention as the inbound parsers over an event-loop inbox). The
+// client tracks the offset of completed handshake stages in `pos` and re-parses
+// the current stage from `data[pos..]` until enough bytes are present.
+//
+// Returns NeedMore while a complete stage response is still missing; `out` may
+// already contain the next request to send (e.g. the CONNECT request after the
+// auth reply). On Ready, `consumed` is the total number of handshake bytes from
+// the start of `data` (greeting reply + auth reply + connect reply); any bytes
+// after `consumed` are early tunnel data that the caller must preserve. On
+// Failed the caller closes the connection.
+pub fn Socks5Client.on_data(mut c: Socks5Client, data: [u8], mut out: std.bytes.Bytes) -> Socks5Step fails { SocksError } {
+    if data.len < c.pos {
+        fail .Truncated
+    }
+    loop {
+        match c.stage {
+            .Init => fail .BadReply,
+            .Done => fail .BadReply,
+            .WaitGreeting => {
+                if data.len < c.pos + 2u64 {
+                    return .NeedMore
+                }
+                if data[c.pos] != 0x05u8 {
+                    fail .BadVersion
+                }
+                let method = data[c.pos + 1u64]
+                c.pos += 2u64
+                if method == 0x00u8 {
+                    c.stage = Socks5Stage.WaitReply
+                    out.push_bytes(c.req.view_of())
+                    continue
+                }
+                if method == 0x02u8 {
+                    if !c.has_auth {
+                        fail .UnsupportedAuth
+                    }
+                    let user = c.username.clone()
+                    let pass = c.password.clone()
+                    out.push_byte(0x01u8)
+                    socks_http_push_len_str(mut out, user)
+                    socks_http_push_len_str(mut out, pass)
+                    c.stage = Socks5Stage.WaitAuth
+                    continue
+                }
+                fail .UnsupportedAuth
+            },
+            .WaitAuth => {
+                if data.len < c.pos + 2u64 {
+                    return .NeedMore
+                }
+                let ver = data[c.pos]
+                let status = data[c.pos + 1u64]
+                if ver != 0x01u8 {
+                    fail .BadVersion
+                }
+                c.pos += 2u64
+                if status != 0x00u8 {
+                    fail .AuthFailed
+                }
+                c.stage = Socks5Stage.WaitReply
+                out.push_bytes(c.req.view_of())
+                continue
+            },
+            .WaitReply => {
+                if data.len < c.pos + 4u64 {
+                    return .NeedMore
+                }
+                let ver = data[c.pos]
+                let rep = data[c.pos + 1u64]
+                let rsv = data[c.pos + 2u64]
+                if ver != 0x05u8 {
+                    fail .BadVersion
+                }
+                if rsv != 0x00u8 {
+                    fail .BadReserved
+                }
+                let parsed_opt: Option<(TargetAddr, u64)> = try {
+                    .Some(decode_socks5_addr(data[c.pos + 3u64..data.len])?)
+                } catch {
+                    SocksError.Truncated {} => .None,
+                    err => fail err,
+                }
+                let .Some(parsed) = parsed_opt else { return .NeedMore }
+                let (bound_addr, addr_len) = parsed
+                let total = c.pos + 3u64 + addr_len
+                c.pos = total
+                c.stage = Socks5Stage.Done
+                if rep != 0x00u8 {
+                    return .Failed { rep: rep }
+                }
+                return .Ready { bound: .Some(bound_addr), consumed: total }
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 1928 UDP datagram encapsulation
+// ---------------------------------------------------------------------------
+
+pub fn encode_socks5_udp_datagram(target: TargetAddr, payload: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte(0x00u8)
+    out.push_byte(0x00u8)
+    out.push_byte(0x00u8)
+    encode_socks5_addr(target, mut out)
+    out.push_bytes(payload)
+}
+
+pub struct Socks5UdpDatagram {
+    pub target: TargetAddr
+    pub payload: Vec<u8>
+    pub frag: u8
+}
+
+pub fn decode_socks5_udp_datagram(buf: [u8]) -> Socks5UdpDatagram fails { SocksError } {
+    if buf.len < 3u64 {
+        fail .Truncated
+    }
+    if buf[0] != 0x00u8 || buf[1] != 0x00u8 {
+        fail .BadReserved
+    }
+    let frag = buf[2]
+    if frag != 0x00u8 {
+        fail .BadReserved
+    }
+    let (target, alen) = decode_socks5_addr(buf[3u64..buf.len])?
+    let payload = buf[3u64 + alen..buf.len].to_vec()
+    Socks5UdpDatagram { target: target, payload: payload, frag: frag }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/HTTPS CONNECT outbound
+// ---------------------------------------------------------------------------
+
+pub fn http_connect_target_host(target: TargetAddr) -> str {
+    match target.host {
+        .Domain { name } => name.clone(),
+        .V4 { addr } => addr.text(),
+        .V6 { addr } => "[${addr.text()}]",
+    }
+}
+
+priv fn socks_http_has_crlf(s: str) -> bool {
+    let bs: [u8] = s
+    for i in 0..bs.len {
+        if bs[i] == 13u8 || bs[i] == 10u8 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn build_http_connect_request(target: TargetAddr, username: str, password: str, headers: [str]) -> Vec<u8> {
+    let port = target.port
+    let host = http_connect_target_host(target)
+    let hostport = "${host}:${port}"
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("CONNECT ")
+    out.push_str(hostport)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    out.push_str(hostport)
+    out.push_str("\r\n")
+    let ub: [u8] = username
+    if ub.len > 0u64 {
+        let cred = std.bytes.Bytes.with_capacity(ub.len + password.len() + 1u64)
+        cred.push_bytes(ub)
+        cred.push_byte(':')
+        cred.push_str(password)
+        let b64 = std.enc.base64_str(cred.view_of(), std.enc.Base64.Standard)
+        out.push_str("Proxy-Authorization: Basic ")
+        out.push_str(b64)
+        out.push_str("\r\n")
+    }
+    for i in 0..headers.len {
+        let h = headers[i].clone()
+        let hb: [u8] = h
+        if hb.len > 0u64 && !socks_http_has_crlf(h) {
+            out.push_bytes(hb)
+            out.push_str("\r\n")
+        }
+    }
+    out.push_str("\r\n")
+    out.into_vec()
+}
+
+pub enum HttpConnectParse {
+    NeedMore
+    Connected { status: u16, consumed: u64 }
+    Failed { status: u16 }
+}
+
+priv fn socks_http_parse_connect_status(line: [u8]) -> Option<u16> {
+    let hp: [u8] = "HTTP/"
+    if !std.bytes.starts_with(line, hp) {
+        return .None
+    }
+    let sp = std.bytes.find_byte(line, 0u64, line.len, ' ')
+    if sp >= line.len {
+        return .None
+    }
+    let start = sp + 1u64
+    if start >= line.len {
+        return .None
+    }
+    let next_sp = std.bytes.find_byte(line, start, line.len, ' ')
+    let end = if next_sp < line.len { next_sp } else { line.len }
+    if end - start != 3u64 {
+        return .None
+    }
+    let code = 0u64
+    for i in start..end {
+        let b = line[i]
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        code = code * 10u64 + (b - 48u8).to_u64()
+    }
+    if code < 100u64 || code > 999u64 {
+        return .None
+    }
+    .Some(code.to_u16())
+}
+
+pub fn parse_http_connect_response(buf: [u8]) -> HttpConnectParse {
+    let hdr_end = std.bytes.find(buf, 0u64, buf.len, "\r\n\r\n")
+    if hdr_end >= buf.len {
+        if buf.len > 65536u64 {
+            return .Failed { status: 0u16 }
+        }
+        return .NeedMore
+    }
+    let eol = std.bytes.find(buf, 0u64, buf.len, "\r\n")
+    if eol > hdr_end {
+        return .Failed { status: 0u16 }
+    }
+    let status_opt = socks_http_parse_connect_status(buf[0..eol])
+    let .Some(status) = status_opt else {
+        return .Failed { status: 0u16 }
+    }
+    let consumed = hdr_end + 4u64
+    if status >= 200u16 && status < 300u16 {
+        .Connected { status: status, consumed: consumed }
+    } else {
+        .Failed { status: status }
+    }
+}

@@ -1,0 +1,667 @@
+namespace bcore
+
+// ---------------------------------------------------------------------------
+// Deterministic test helpers
+// ---------------------------------------------------------------------------
+
+priv struct TsubasaTestRng {
+    pub state: u64
+}
+
+@overflow(wrap)
+priv fn tsubasa_test_next(mut r: TsubasaTestRng) -> u64 {
+    let x = r.state
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    r.state = x
+    x
+}
+
+@overflow(wrap)
+priv fn tsubasa_test_data(seed: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let st = (seed ^ 0x9e3779b97f4a7c15u64) | 1u64
+    let i = 0u64
+    while i < len {
+        st = st ^ (st << 13u64)
+        st = st ^ (st >> 7u64)
+        st = st ^ (st << 17u64)
+        out.push((st & 0xffu64).to_u8())
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn tsubasa_test_clone(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    for i in 0..data.len() {
+        out.push(data[i])
+    }
+    out
+}
+
+priv fn tsubasa_test_shuffle_repairs(move repairs: Vec<TsubasaRepair>, seed: u64) -> Vec<TsubasaRepair> {
+    let rng = TsubasaTestRng { state: (seed | 1u64) }
+    let n = repairs.len()
+    if n > 1u64 {
+        let idx = n - 1u64
+        while idx > 0u64 {
+            let j = tsubasa_test_next(mut rng) % (idx + 1u64)
+            repairs.swap(idx, j)
+            idx = idx - 1u64
+        }
+    }
+    repairs
+}
+
+// Encode `k` deterministic sources, erase `missing_count` random positions,
+// add redundant repairs, shuffle the repairs and verify 100% byte equality.
+priv fn tsubasa_test_roundtrip(k: u64, missing_count: u64, max_len: u64, seed: u64, legacy: bool, shuffle: bool) -> bool {
+    if k == 0u64 || missing_count > k {
+        return false
+    }
+    let sources: Vec<Vec<u8>> = Vec.with_capacity(k)
+    for i in 0..k {
+        let len = (seed.wrapping_add(i * 7u64)) % (max_len + 1u64)
+        sources.push(move tsubasa_test_data(seed + i * 131u64 + 1u64, len))
+    }
+    let extra = 6u64
+    let repairs: Vec<TsubasaRepair> = Vec.with_capacity(missing_count + extra)
+    for r in 0..(missing_count + extra) {
+        let rseed = tsubasa_repair_seed(0u32, r.to_u32())
+        let coded = tsubasa_fec_encode(sources, rseed, legacy)
+        if coded.len() < 2u64 {
+            return false
+        }
+        repairs.push(TsubasaRepair { seed: rseed, data: move coded })
+    }
+    let perm: Vec<u64> = Vec.with_capacity(k)
+    for i in 0..k {
+        perm.push(i)
+    }
+    let rng = TsubasaTestRng { state: (seed.wrapping_mul(3u64) | 1u64) }
+    if k > 1u64 {
+        let idx = k - 1u64
+        while idx > 0u64 {
+            let j = tsubasa_test_next(mut rng) % (idx + 1u64)
+            perm.swap(idx, j)
+            idx = idx - 1u64
+        }
+    }
+    let erased: Vec<bool> = Vec.with_capacity(k)
+    for _i in 0..k {
+        erased.push(false)
+    }
+    for i in 0..missing_count {
+        erased[perm[i]] = true
+    }
+    let opts: Vec<Option<Vec<u8>>> = Vec.with_capacity(k)
+    for i in 0..k {
+        if erased[i] {
+            opts.push(.None)
+        } else {
+            opts.push(.Some(tsubasa_test_clone(sources[i].view_of())))
+        }
+    }
+    let ordered = tsubasa_test_shuffle_repairs(move repairs, seed + 77u64)
+    let _ = shuffle
+    match tsubasa_fec_recover(opts, ordered, legacy) {
+        .Some(rec) => {
+            if rec.len() != k {
+                return false
+            }
+            for i in 0..k {
+                if rec[i].len() != sources[i].len() {
+                    return false
+                }
+                if rec[i].view_of() != sources[i].view_of() {
+                    return false
+                }
+            }
+            true
+        },
+        .None => false,
+    }
+}
+
+priv fn tsubasa_test_eq_str(data: [u8], s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    data == b.view_of()
+}
+
+priv fn tsubasa_test_lock_is_free(path: str) -> bool needs { std.sys.Fs } {
+    let got: Option<std.sys.Fs.Lock> = std.sys.Fs.try_lock_path(path, .Exclusive) catch { std.sys.IoError { .. } => Option.None }
+    match got {
+        .Some(lk) => {
+            std.sys.Fs.Lock.release(move lk)
+            true
+        },
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GF(2^8) and coefficient generators
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn tsubasa_test_gf_mul_bitwise(a: u8, b: u8) -> u8 {
+    let x = a
+    let y = b
+    let r = 0u8
+    for _i in 0..8u64 {
+        if (y & 1u8) != 0u8 {
+            r = r ^ x
+        }
+        let hi = (x & 0x80u8) != 0u8
+        x = x << 1u8
+        if hi {
+            x = x ^ 0x1du8
+        }
+        y = y >> 1u8
+    }
+    r
+}
+
+test "tsubasa gf256 tables algebra inverse and known values" {
+    assert tsubasa_gf_mul(0u8, 0u8) == 0u8
+    assert tsubasa_gf_mul(0u8, 0x57u8) == 0u8
+    assert tsubasa_gf_mul(0x57u8, 0x83u8) == 0x31u8
+    assert tsubasa_gf_mul(0xffu8, 0xffu8) == 0xe2u8
+    assert tsubasa_gf_mul(0x80u8, 0x02u8) == 0x1du8
+    assert tsubasa_gf_mul(0x01u8, 0xa5u8) == 0xa5u8
+    assert tsubasa_gf_inv(0u8) == 0u8
+    assert tsubasa_gf_inv(1u8) == 1u8
+    assert tsubasa_gf_inv(2u8) == 0x8eu8
+
+    // Exhaustive comparison with the bitwise polynomial multiplication.
+    for a in 0..256u64 {
+        let au = a.to_u8()
+        for b in 0..256u64 {
+            let bu = b.to_u8()
+            let got = tsubasa_gf_mul(au, bu)
+            assert got == tsubasa_test_gf_mul_bitwise(au, bu)
+            assert got == tsubasa_gf_mul(bu, au)
+        }
+    }
+    // Inverse and distributive spot checks across the whole field.
+    for a in 1..256u64 {
+        let au = a.to_u8()
+        let inv = tsubasa_gf_inv(au)
+        assert inv != 0u8
+        assert tsubasa_gf_mul(au, inv) == 1u8
+        assert tsubasa_gf_inv(inv) == au
+    }
+    for a in 0..256u64 {
+        let au = a.to_u8()
+        for b in 0..16u64 {
+            let bu = b.to_u8()
+            for c in 0..16u64 {
+                let cu = c.to_u8()
+                let lhs = tsubasa_gf_mul(au, bu ^ cu)
+                let rhs = tsubasa_gf_mul(au, bu) ^ tsubasa_gf_mul(au, cu)
+                assert lhs == rhs
+            }
+        }
+    }
+}
+
+test "tsubasa fec coefficient and repair seed vectors" {
+    let l0 = tsubasa_fec_coeffs(0u32, 10u64, true)
+    let l0_want: Vec<u8> = [0x41u8,0x41u8,0x29u8,0x25u8,0x65u8,0x01u8,0x71u8,0x0du8,0xffu8,0x2eu8]
+    assert l0.len() == 10u64
+    assert l0.view_of() == l0_want.view_of()
+
+    let l1 = tsubasa_fec_coeffs(1u32, 16u64, true)
+    let l1_want: Vec<u8> = [0xc3u8,0xc2u8,0x3bu8,0x67u8,0xc7u8,0x02u8,0xd6u8,0x75u8,0x53u8,0x2bu8,0x29u8,0xf5u8,0x0au8,0x4au8,0x60u8,0x26u8]
+    assert l1.view_of() == l1_want.view_of()
+
+    let ld = tsubasa_fec_coeffs(0xdeadbeefu32, 12u64, true)
+    let ld_want: Vec<u8> = [0xe4u8,0x5du8,0xe3u8,0x34u8,0xe8u8,0xbdu8,0xbau8,0xebu8,0xecu8,0x89u8,0x7eu8,0x36u8]
+    assert ld.view_of() == ld_want.view_of()
+
+    let s0 = tsubasa_fec_coeffs(0u32, 16u64, false)
+    let s0_want: Vec<u8> = [0xafu8,0xcdu8,0x1du8,0x7bu8,0x39u8,0xa8u8,0x20u8,0xe2u8,0xf4u8,0x65u8,0xb9u8,0xa1u8,0x6au8,0x9eu8,0x78u8,0x6eu8]
+    assert s0.view_of() == s0_want.view_of()
+
+    let s1 = tsubasa_fec_coeffs(1u32, 20u64, false)
+    let s1_want: Vec<u8> = [0xf4u8,0x65u8,0xb9u8,0xa1u8,0x6au8,0x9eu8,0x78u8,0x6eu8,0x4fu8,0x45u8,0x09u8,0x80u8,0x18u8,0x5du8,0xc4u8,0x06u8,0xecu8,0x81u8,0x4cu8,0x72u8]
+    assert s1.view_of() == s1_want.view_of()
+
+    let sd = tsubasa_fec_coeffs(0xdeadbeefu32, 12u64, false)
+    let sd_want: Vec<u8> = [0xfau8,0xf2u8,0xfau8,0xacu8,0x08u8,0x41u8,0x2fu8,0x2cu8,0x62u8,0x24u8,0xe1u8,0x7eu8]
+    assert sd.view_of() == sd_want.view_of()
+
+    // Zero bytes are coerced to 1; no generator may emit a zero coefficient.
+    for legacy in [true, false] {
+        let all = tsubasa_fec_coeffs(0x12345678u32, 256u64, legacy)
+        assert all.len() == 256u64
+        for i in 0..all.len() {
+            assert all[i] != 0u8
+        }
+    }
+    assert tsubasa_fec_coeffs(1u32, 0u64, true).len() == 0u64
+    assert tsubasa_fec_coeffs(1u32, 1025u64, true).len() == 0u64
+    assert tsubasa_fec_coeffs(1u32, 1025u64, false).len() == 0u64
+
+    assert tsubasa_repair_seed(0u32, 0u32) == 0x00000000u32
+    assert tsubasa_repair_seed(0u32, 1u32) == 0x34c2cb2cu32
+    assert tsubasa_repair_seed(0u32, 2u32) == 0x650683e7u32
+    assert tsubasa_repair_seed(1u32, 0u32) == 0x0a5f1419u32
+    assert tsubasa_repair_seed(0xdeadbeefu32, 0x12345678u32) == 0x39f10992u32
+    assert tsubasa_repair_seed(0xffffffffu32, 0xffffffffu32) == 0x4b825f21u32
+}
+
+// ---------------------------------------------------------------------------
+// Encode / recover
+// ---------------------------------------------------------------------------
+
+test "tsubasa fec encode recover arbitrary k m and edge cases" {
+    // Zero-source and zero-length source edges.
+    let none: Vec<Vec<u8>> = []
+    assert tsubasa_fec_encode(none, 1u32, false).len() == 0u64
+    let empty_src: Vec<u8> = []
+    let s0: Vec<Vec<u8>> = [empty_src]
+    let c0 = tsubasa_fec_encode(s0, 7u32, true)
+    assert c0.len() == 2u64
+    assert c0[0] == 0u8 && c0[1] == 0u8
+    let only_missing: Vec<Option<Vec<u8>>> = [.None]
+    let reps0: Vec<TsubasaRepair> = [TsubasaRepair { seed: 7u32, data: move c0 }]
+    let rec0 = tsubasa_fec_recover(only_missing, reps0, true)
+    assert rec0 is .Some(rv) && rv.len() == 1u64 && rv[0].len() == 0u64
+
+    let single: Vec<Vec<u8>> = [tsubasa_test_data(42u64, 5u64)]
+    for legacy in [true, false] {
+        let coded = tsubasa_fec_encode(single, 9u32, legacy)
+        assert coded.len() == 7u64
+        let opts: Vec<Option<Vec<u8>>> = [.None]
+        let reps: Vec<TsubasaRepair> = [TsubasaRepair { seed: 9u32, data: move coded }]
+        let rec = tsubasa_fec_recover(opts, reps, legacy)
+        let .Some(r) = rec else { assert false }
+        assert r[0].view_of() == single[0].view_of()
+    }
+
+    // All sources present: recovered output copies inputs even with no repairs.
+    let known: Vec<Option<Vec<u8>>> = [.Some(tsubasa_test_clone(std.bytes.of_str("abc").view_of())), .None]
+    let too_few: Vec<TsubasaRepair> = []
+    assert tsubasa_fec_recover(known, too_few, false).is_none()
+
+    let all_known: Vec<Option<Vec<u8>>> = [.Some(tsubasa_test_clone(std.bytes.of_str("abc").view_of())), .Some(tsubasa_test_clone(std.bytes.of_str("de").view_of()))]
+    let rec_all = tsubasa_fec_recover(all_known, too_few, false)
+    let .Some(all_r) = rec_all else { assert false }
+    assert all_r.len() == 2u64
+    assert tsubasa_test_eq_str(all_r[0].view_of(), "abc") && tsubasa_test_eq_str(all_r[1].view_of(), "de")
+
+    let no_sources: Vec<Option<Vec<u8>>> = []
+    assert tsubasa_fec_recover(no_sources, too_few, false).is_none()
+
+    // Arbitrary k/m with both coefficient schemes and reordered repairs.
+    assert tsubasa_test_roundtrip(2u64, 1u64, 9u64, 11u64, false, true)
+    assert tsubasa_test_roundtrip(5u64, 3u64, 12u64, 12u64, true, true)
+    assert tsubasa_test_roundtrip(17u64, 8u64, 33u64, 13u64, false, true)
+    assert tsubasa_test_roundtrip(32u64, 12u64, 64u64, 14u64, true, true)
+    assert tsubasa_test_roundtrip(40u64, 16u64, 80u64, 15u64, false, true)
+    assert tsubasa_test_roundtrip(4u64, 4u64, 10u64, 16u64, true, true)
+}
+
+test "tsubasa fec random loss 10 20 30 percent with reordering" {
+    // k=40 sources, deterministic PRNG chooses erasures and repairs order.
+    assert tsubasa_test_roundtrip(40u64, 4u64, 48u64, 101u64, false, true)
+    assert tsubasa_test_roundtrip(40u64, 8u64, 48u64, 202u64, true, true)
+    assert tsubasa_test_roundtrip(40u64, 12u64, 48u64, 303u64, false, true)
+    assert tsubasa_test_roundtrip(40u64, 12u64, 48u64, 404u64, true, true)
+    assert tsubasa_test_roundtrip(80u64, 24u64, 64u64, 505u64, false, true)
+}
+
+test "tsubasa fec linear dependence and corrupt inputs rejected" {
+    // Linear dependence: duplicate repair rows cannot span two erasures.
+    let srcs: Vec<Vec<u8>> = [tsubasa_test_data(1u64, 4u64), tsubasa_test_data(2u64, 4u64), tsubasa_test_data(3u64, 4u64)]
+    let coded = tsubasa_fec_encode(srcs, 5u32, true)
+    let dup: Vec<TsubasaRepair> = [
+        TsubasaRepair { seed: 5u32, data: move tsubasa_test_clone(coded.view_of()) },
+        TsubasaRepair { seed: 5u32, data: move coded },
+    ]
+    let two_missing: Vec<Option<Vec<u8>>> = [.None, .None, .Some(tsubasa_test_clone(srcs[2].view_of()))]
+    assert tsubasa_fec_recover(two_missing, dup, true).is_none()
+
+    // Too many missing / too few repairs.
+    let four_sources: Vec<Vec<u8>> = [tsubasa_test_data(4u64, 3u64), tsubasa_test_data(5u64, 3u64), tsubasa_test_data(6u64, 3u64), tsubasa_test_data(7u64, 3u64)]
+    let c1 = tsubasa_fec_encode(four_sources, 10u32, false)
+    let c2 = tsubasa_fec_encode(four_sources, 11u32, false)
+    let two_reps: Vec<TsubasaRepair> = [
+        TsubasaRepair { seed: 10u32, data: move c1 },
+        TsubasaRepair { seed: 11u32, data: move c2 },
+    ]
+    let three_missing: Vec<Option<Vec<u8>>> = [.None, .None, .None, .Some(tsubasa_test_clone(four_sources[3].view_of()))]
+    assert tsubasa_fec_recover(three_missing, two_reps, false).is_none()
+
+    // Corrupt repair width: mismatch, too small, and bad decoded length prefix.
+    let ok = tsubasa_fec_encode(four_sources, 10u32, false)
+    let bad_widths: Vec<TsubasaRepair> = [
+        TsubasaRepair { seed: 10u32, data: move tsubasa_test_clone(ok.view_of()) },
+        TsubasaRepair { seed: 11u32, data: move tsubasa_test_clone(ok.view_of()[0..ok.len() - 1u64].clone()) },
+    ]
+    let one_missing: Vec<Option<Vec<u8>>> = [.Some(tsubasa_test_clone(four_sources[0].view_of())), .None, .Some(tsubasa_test_clone(four_sources[2].view_of())), .Some(tsubasa_test_clone(four_sources[3].view_of()))]
+    assert tsubasa_fec_recover(one_missing, bad_widths, false).is_none()
+
+    let tiny: Vec<u8> = [0x00u8, 0x01u8]
+    let tiny_rep: Vec<TsubasaRepair> = [TsubasaRepair { seed: 1u32, data: move tiny }]
+    assert tsubasa_fec_recover([.None], tiny_rep, false).is_none()
+
+    // Known source longer than the repair symbol width.
+    let big_known: Vec<Option<Vec<u8>>> = [.Some(tsubasa_test_clone(std.bytes.of_str("abcd").view_of())), .None]
+    let short_data: Vec<u8> = [0x00u8, 0x00u8, 0x00u8, 0x00u8] // width 4, known source needs 6
+    let short_rep: Vec<TsubasaRepair> = [TsubasaRepair { seed: 3u32, data: move short_data }]
+    assert tsubasa_fec_recover(big_known, short_rep, false).is_none()
+
+    // One missing source whose decoded length prefix exceeds width - 2.
+    let bad_prefix: Vec<u8> = [0xffu8, 0xffu8, 0x00u8, 0x11u8]
+    // (decoded length becomes non-zero high byte and exceeds width - 2)
+    let bad_rep: Vec<TsubasaRepair> = [TsubasaRepair { seed: 9u32, data: move bad_prefix }]
+    let one_erased: Vec<Option<Vec<u8>>> = [.None]
+    assert tsubasa_fec_recover(one_erased, bad_rep, true).is_none()
+}
+
+test "tsubasa fec max sources width bounds rejected" {
+    // 256 sources is the documented maximum and round-trips.
+    let many: Vec<Vec<u8>> = Vec.with_capacity(256u64)
+    for i in 0..256u64 {
+        let b: Vec<u8> = [(i & 0xffu64).to_u8()]
+        many.push(move b)
+    }
+    let coded = tsubasa_fec_encode(many, 99u32, false)
+    assert coded.len() == 3u64
+    let reps: Vec<TsubasaRepair> = Vec.with_capacity(8u64)
+    for r in 0..8u64 {
+        let d = tsubasa_fec_encode(many, (100u64 + r).to_u32(), false)
+        reps.push(TsubasaRepair { seed: (100u64 + r).to_u32(), data: move d })
+    }
+    let opts: Vec<Option<Vec<u8>>> = Vec.with_capacity(256u64)
+    for i in 0..256u64 {
+        if i < 5u64 {
+            opts.push(.None)
+        } else {
+            opts.push(.Some(tsubasa_test_clone(many[i].view_of())))
+        }
+    }
+    let got = tsubasa_fec_recover(opts, reps, false)
+    let .Some(rec) = got else { assert false }
+    assert rec.len() == 256u64
+    for i in 0..256u64 {
+        assert rec[i].len() == 1u64 && rec[i][0] == (i & 0xffu64).to_u8()
+    }
+
+    // 257 sources are rejected by both encode and recover.
+    let too_many: Vec<Vec<u8>> = Vec.with_capacity(257u64)
+    for _i in 0..257u64 {
+        let b: Vec<u8> = [1u8]
+        too_many.push(move b)
+    }
+    assert tsubasa_fec_encode(too_many, 1u32, true).len() == 0u64
+    let too_many_opts: Vec<Option<Vec<u8>>> = Vec.with_capacity(257u64)
+    for _i in 0..257u64 {
+        too_many_opts.push(.Some([]))
+    }
+    let no_reps: Vec<TsubasaRepair> = []
+    assert tsubasa_fec_recover(too_many_opts, no_reps, true).is_none()
+
+    // Symbol width maximum: source length 65533 -> width 65535 (valid);
+    // 65534 -> width 65536 (oversize, rejected).
+    let max_ok: Vec<u8> = Vec.with_capacity(65533u64)
+    std.Vec.resize_u8(mut max_ok, 65533u64, 0x5au8)
+    let ok_sources: Vec<Vec<u8>> = [max_ok]
+    let ok_code = tsubasa_fec_encode(ok_sources, 1u32, false)
+    assert ok_code.len() == 65535u64
+
+    let too_big: Vec<u8> = Vec.with_capacity(65534u64)
+    std.Vec.resize_u8(mut too_big, 65534u64, 0x5au8)
+    let big_sources: Vec<Vec<u8>> = [too_big]
+    assert tsubasa_fec_encode(big_sources, 1u32, false).len() == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Bounded stripe / window cache helpers
+// ---------------------------------------------------------------------------
+
+test "tsubasa fec bounded stripe and window caps" {
+    assert TSUBASA_FEC_MAX_SOURCES == 256u64
+    assert TSUBASA_FEC_MAX_WIDTH == 65535u64
+    assert TSUBASA_FEC_MAX_CACHED_STRIPES == 64u64
+    assert TSUBASA_FEC_MAX_REPAIRS_PER_STRIPE == 32u64
+
+    assert TsubasaFecStripe.new(1u64, 0u64, 4u64).is_none()
+    assert TsubasaFecStripe.new(1u64, 257u64, 4u64).is_none()
+    assert TsubasaFecStripe.new(1u64, 1u64, 1u64).is_none()
+    assert TsubasaFecStripe.new(1u64, 1u64, 65536u64).is_none()
+    let big_stripe = TsubasaFecStripe.new(1u64, 256u64, 65535u64)
+    assert big_stripe is .Some(bs) && bs.count == 256u64 && bs.width == 65535u64
+
+    // Per-stripe repair cap is 32; source width is width-2 data bytes max.
+    let .Some(stripe) = TsubasaFecStripe.new(100u64, 3u64, 5u64) else { assert false }
+    assert stripe.set_source(0u64, move tsubasa_test_clone(std.bytes.of_str("abc").view_of())) // len 3 + 2 == width 5
+    assert !stripe.set_source(3u64, move tsubasa_test_clone(std.bytes.of_str("x").view_of())) // out of range
+    let too_long = tsubasa_test_data(1u64, 4u64)
+    assert !stripe.set_source(1u64, move too_long) // len 4 + 2 > width 5
+    assert stripe.missing_count() == 2u64
+    assert !stripe.is_complete()
+
+    assert !stripe.add_repair(1u32, move tsubasa_test_data(2u64, 4u64)) // wrong width
+    let count = 0u64
+    while count < TSUBASA_FEC_MAX_REPAIRS_PER_STRIPE {
+        let d = Vec.with_capacity(5u64)
+        for _j in 0..5u64 {
+            d.push(0u8)
+        }
+        assert stripe.add_repair((count + 1u64).to_u32(), move d)
+        count = count + 1u64
+    }
+    assert stripe.repairs.len() == 32u64
+    let extra_d = Vec.with_capacity(5u64)
+    for _j in 0..5u64 {
+        extra_d.push(0u8)
+    }
+    assert !stripe.add_repair(999u32, move extra_d)
+    assert stripe.repairs.len() == 32u64
+
+    // Real stripe recover through the helper.
+    let originals: Vec<Vec<u8>> = [
+        tsubasa_test_clone(std.bytes.of_str("aaa").view_of()),
+        tsubasa_test_clone(std.bytes.of_str("bb").view_of()),
+        tsubasa_test_clone(std.bytes.of_str("c").view_of()),
+    ]
+    let .Some(s2) = TsubasaFecStripe.new(7u64, 3u64, 5u64) else { assert false }
+    assert s2.set_source(0u64, move tsubasa_test_clone(originals[0].view_of()))
+    assert s2.set_source(1u64, move tsubasa_test_clone(originals[1].view_of()))
+    // source 2 is erased
+    assert s2.add_repair(21u32, move tsubasa_fec_encode(originals, 21u32, true))
+    assert s2.add_repair(22u32, move tsubasa_fec_encode(originals, 22u32, true))
+    let s2_rec = s2.recover(true)
+    let .Some(rr) = s2_rec else { assert false }
+    assert rr.len() == 3u64
+    assert rr[0].view_of() == originals[0].view_of()
+    assert rr[1].view_of() == originals[1].view_of()
+    assert rr[2].view_of() == originals[2].view_of()
+
+    // Window cap 64: 65th stripe is rejected, duplicates rejected, removal frees a slot.
+    let win = TsubasaFecWindow.new()
+    assert win.len() == 0u64 && !win.is_full()
+    for i in 0..TSUBASA_FEC_MAX_CACHED_STRIPES {
+        let .Some(st) = TsubasaFecStripe.new(i, 1u64, 4u64) else { assert false }
+        assert win.try_push(move st)
+    }
+    assert win.len() == 64u64
+    assert win.is_full()
+    assert win.find_index(0u64) is .Some(0u64)
+    assert win.find_index(63u64) is .Some(63u64)
+    assert win.find_index(64u64).is_none()
+    let .Some(dup) = TsubasaFecStripe.new(0u64, 1u64, 4u64) else { assert false }
+    assert !win.try_push(move dup)
+    let .Some(over) = TsubasaFecStripe.new(64u64, 1u64, 4u64) else { assert false }
+    assert !win.try_push(move over)
+    assert win.len() == 64u64
+
+    let rep_data = Vec.with_capacity(4u64)
+    for _j in 0..4u64 {
+        rep_data.push(0u8)
+    }
+    assert win.add_repair(5u64, 1u32, move rep_data)
+    let rep_unknown = Vec.with_capacity(4u64)
+    for _j in 0..4u64 {
+        rep_unknown.push(0u8)
+    }
+    assert !win.add_repair(999u64, 1u32, move rep_unknown)
+    assert win.remove_first(5u64)
+    assert !win.remove_first(5u64)
+    assert win.len() == 63u64 && !win.is_full()
+    let .Some(refill) = TsubasaFecStripe.new(64u64, 1u64, 4u64) else { assert false }
+    assert win.try_push(move refill)
+    assert win.len() == 64u64
+}
+
+// ---------------------------------------------------------------------------
+// PSK hex parsing
+// ---------------------------------------------------------------------------
+
+test "tsubasa psk hex parsing valid and invalid cases" {
+    let lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let p = tsubasa_parse_psk_hex(lower)
+    let .Some(pb) = p else { assert false }
+    for i in 0..4u64 {
+        assert pb[i * 8u64 + 0u64] == 0x01u8
+        assert pb[i * 8u64 + 1u64] == 0x23u8
+        assert pb[i * 8u64 + 2u64] == 0x45u8
+        assert pb[i * 8u64 + 3u64] == 0x67u8
+        assert pb[i * 8u64 + 4u64] == 0x89u8
+        assert pb[i * 8u64 + 5u64] == 0xabu8
+        assert pb[i * 8u64 + 6u64] == 0xcdu8
+        assert pb[i * 8u64 + 7u64] == 0xefu8
+    }
+    let upper_hex = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789"
+    let pu = tsubasa_parse_psk_hex(upper_hex)
+    let .Some(ub) = pu else { assert false }
+    assert ub[0] == 0xabu8 && ub[1] == 0xcdu8 && ub[2] == 0xefu8 && ub[3] == 0x01u8
+    let mixed = "aBcDeF0123456789AbCdEf0123456789abcdef0123456789ABCDEF0123456789"
+    let pm = tsubasa_parse_psk_hex(mixed)
+    assert pm is .Some(mb) && mb[0] == 0xabu8 && mb[1] == 0xcdu8 && mb[2] == 0xefu8
+
+    assert tsubasa_parse_psk_hex("").is_none()
+    assert tsubasa_parse_psk_hex(lower[0..63]).is_none()
+    assert tsubasa_parse_psk_hex("${lower}0").is_none()
+    assert tsubasa_parse_psk_hex("0123456789abcdeg0123456789abcdef0123456789abcdef0123456789abcdef").is_none()
+    assert tsubasa_parse_psk_hex("0123456789abcde 0123456789abcdef0123456789abcdef0123456789abcdef").is_none()
+    assert tsubasa_parse_psk_hex(" 123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef").is_none()
+    assert tsubasa_parse_psk_hex("${lower} ").is_none()
+    assert tsubasa_parse_psk_hex("0x${lower[2..64]}").is_none()
+    assert tsubasa_parse_psk_hex("0123456789abcde-0123456789abcdef0123456789abcdef0123456789abcdef").is_none()
+    assert tsubasa_parse_psk_hex("0123456789abcde:0123456789abcdef0123456789abcdef0123456789abcdef").is_none()
+}
+
+// ---------------------------------------------------------------------------
+// Argon2id RFC 9106 and password derivation
+// ---------------------------------------------------------------------------
+
+test "tsubasa argon2id rfc9106 vectors and parameter validation" {
+    let pw: Vec<u8> = Vec.with_capacity(32u64)
+    for _i in 0..32u64 {
+        pw.push(0x01u8)
+    }
+    let salt: Vec<u8> = Vec.with_capacity(16u64)
+    for _i in 0..16u64 {
+        salt.push(0x02u8)
+    }
+    let secret: Vec<u8> = Vec.with_capacity(8u64)
+    for _i in 0..8u64 {
+        secret.push(0x03u8)
+    }
+    let ad12: Vec<u8> = Vec.with_capacity(12u64)
+    for _i in 0..12u64 {
+        ad12.push(0x04u8)
+    }
+    // RFC 9106 section 5.3 Argon2id vector: password=0x01x32, salt=0x02x16,
+    // secret=0x03x8, associated data=0x04x12.
+    let tag = tsubasa_argon2id(pw.view_of(), salt.view_of(), 3u32, 32u32, 4u32, 32u32, secret.view_of(), ad12.view_of()) ?? []
+    assert tag.len() == 32u64
+    assert std.enc.hex_str(tag.view_of()) == "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659"
+
+    // Associated data length participates in H0 (ad=8 gives the RFC-prefix variant).
+    let ad8: Vec<u8> = Vec.with_capacity(8u64)
+    for _i in 0..8u64 {
+        ad8.push(0x04u8)
+    }
+    let tag8 = tsubasa_argon2id(pw.view_of(), salt.view_of(), 3u32, 32u32, 4u32, 32u32, secret.view_of(), ad8.view_of()) ?? []
+    assert std.enc.hex_str(tag8.view_of()) == "9c21730b1e9ff8e009c1810d09aeb26fc9dd606439e6f3c326fb8b78511ec81b"
+
+    // No secret/ad.
+    let no_secret: Vec<u8> = []
+    let no_ad: Vec<u8> = []
+    let tag0 = tsubasa_argon2id(pw.view_of(), salt.view_of(), 3u32, 32u32, 4u32, 32u32, no_secret, no_ad) ?? []
+    assert std.enc.hex_str(tag0.view_of()) == "03aab965c12001c9d7d0d2de33192c0494b684bb148196d73c1df1acaf6d0c2e"
+
+    // Generic tag lengths (H' multi-block path).
+    let tag65 = tsubasa_argon2id(pw.view_of(), salt.view_of(), 3u32, 32u32, 4u32, 65u32, secret.view_of(), ad12.view_of()) ?? []
+    assert tag65.len() == 65u64
+    assert std.enc.hex_str(tag65.view_of()) == "c7623469c08d85f17139cb2920add7bac6be215cede3fbede8e09c4d1163417f8f4caceb7af64e4b6753611af0d5a1ac6fa988183d42cb57aeaf5ab75483d8eabe"
+    let tag64 = tsubasa_argon2id(pw.view_of(), salt.view_of(), 3u32, 32u32, 4u32, 64u32, secret.view_of(), ad12.view_of()) ?? []
+    assert std.enc.hex_str(tag64.view_of()) == "e03563f75f70cf91e1649b68a1d699d3540ffd8bf1cf3be295f9b573c744888960fcdee9a5939337f2aee95c5ea004b6b9b18d3a6e64df7ad4afcd3f697b0e70"
+
+    // Minimal Argon2id parameters.
+    let min_tag = tsubasa_argon2id("pw", "12345678", 1u32, 8u32, 1u32, 32u32, [], []) ?? []
+    assert std.enc.hex_str(min_tag.view_of()) == "506e8638d67ddbf053781288f4c20128b5d34b829d7d8db288785b07bdd45056"
+
+    // Invalid parameter handling returns None instead of panicking.
+    assert tsubasa_argon2id("pw", "12345678", 3u32, 32u32, 0u32, 32u32, [], []).is_none()
+    assert tsubasa_argon2id("pw", "12345678", 0u32, 32u32, 4u32, 32u32, [], []).is_none()
+    assert tsubasa_argon2id("pw", "12345678", 1u32, 31u32, 4u32, 32u32, [], []).is_none()
+    assert tsubasa_argon2id("pw", "1234567", 1u32, 8u32, 1u32, 32u32, [], []).is_none()
+    assert tsubasa_argon2id("pw", "12345678", 1u32, 8u32, 1u32, 3u32, [], []).is_none()
+    assert tsubasa_argon2id("pw", "12345678", 1u32, 8u32, 1u32, 1025u32, [], []).is_none()
+    assert tsubasa_argon2id("pw", "12345678", 1u32, TSUBASA_ARGON2_MAX_MEMORY_KIB + 1u32, 1u32, 32u32, [], []).is_none()
+}
+
+test "tsubasa password psk vector cache fallback hit and atomic write" {
+    provide { std.sys.Host } {
+        let expected = "17167a13c95715e10211eafc8c9eef48f57800a588f353ab2b3dd07b7f4aee53"
+        let psk = tsubasa_password_to_psk("pw") ?? [0xffu8; 32]
+        assert std.enc.hex_str(psk) == expected
+
+        let dir = std.r#test.TempDir.with_prefix("bcore-tsubasa-psk-")?
+        defer dir.close_quiet()
+        let cache_path = std.path.join(dir.path(), "psk-cache")
+        let tmp_path = "${cache_path}.tmp"
+        let lock_path = "${cache_path}.lock"
+        let want_hash = std.crypto.sha256(std.bytes.of_str("pw").view_of())
+        let want_hash_hex = std.enc.hex_str(want_hash)
+        let want_line = "${want_hash_hex} | $expected\n"
+
+        // Corrupt cache: falls back to Argon2id and rewrites the exact valid line.
+        std.sys.write_text(cache_path, "corrupt-line\ngarbage without separator\n")?
+        let psk2 = tsubasa_load_or_derive_psk("pw", cache_path) ?? [0xffu8; 32]
+        assert std.enc.hex_str(psk2) == expected
+        assert !(std.sys.Fs.exists(tmp_path)?)
+        let content_b = std.sys.Fs.read(cache_path)?
+        let want_b = std.bytes.of_str(want_line)
+        assert content_b.view_of() == want_b.view_of()
+        assert tsubasa_test_lock_is_free(lock_path)
+
+        // Cache hit with a distinct valid psk proves Argon2id is not re-run.
+        let alt_hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+        let alt_line = "${want_hash_hex} | $alt_hex\n"
+        std.sys.write_text(cache_path, alt_line)?
+        let hit = tsubasa_load_or_derive_psk("pw", cache_path) ?? [0xffu8; 32]
+        assert std.enc.hex_str(hit) == alt_hex
+        assert !(std.sys.Fs.exists(tmp_path)?)
+        let content_hit = std.sys.Fs.read(cache_path)?
+        let alt_b = std.bytes.of_str(alt_line)
+        assert content_hit.view_of() == alt_b.view_of()
+        assert tsubasa_test_lock_is_free(lock_path)
+
+        // Parser accepts uppercase psk and no-space pipe format without deriving.
+        let alt_upper = "00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF"
+        let compact = "${want_hash_hex}|$alt_upper\n"
+        std.sys.write_text(cache_path, compact)?
+        let hit2 = tsubasa_load_or_derive_psk("pw", cache_path) ?? [0xffu8; 32]
+        assert std.enc.hex_str(hit2) == alt_hex
+        assert tsubasa_test_lock_is_free(lock_path)
+    }
+}

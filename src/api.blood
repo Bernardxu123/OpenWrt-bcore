@@ -1,6 +1,6 @@
 namespace bcore
 
-pub const CORE_VERSION: str = "bcore 0.1.0"
+pub const CORE_VERSION: str = "bcore 0.2.0-tsubasa"
 
 pub struct ConnSummary {
     pub id: u64
@@ -17,6 +17,15 @@ pub struct ProviderSummary {
     pub name: str
     pub kind: str
     pub proxies: Vec<str>
+    pub url: str
+    pub proxy: str
+    pub interval_s: u32
+    pub status: str
+    pub last_error: str
+    pub last_refresh_ns: u64
+    pub next_refresh_ns: u64
+    pub last_bytes: u64
+    pub refresh_count: u64
 }
 
 pub struct ProxyLeafInfo {
@@ -28,6 +37,15 @@ pub struct RuleProvSummary {
     pub name: str
     pub behavior: str
     pub format: str
+    pub url: str
+    pub proxy: str
+    pub interval_s: u32
+    pub status: str
+    pub last_error: str
+    pub last_refresh_ns: u64
+    pub next_refresh_ns: u64
+    pub last_bytes: u64
+    pub refresh_count: u64
 }
 
 pub struct ApiState {
@@ -56,6 +74,7 @@ pub struct ApiState {
     pub kill_ids: Vec<u64>
     pub kill_all: bool
     pub probe_requests: Vec<(str, str, u32)>
+    pub provider_refresh_requests: Vec<(str, str)>
 }
 
 pub struct ApiResponse {
@@ -95,6 +114,7 @@ priv fn group_kind_str(k: GroupKind) -> str {
         .Select => "Selector",
         .UrlTest => "URLTest",
         .Fallback => "Fallback",
+        .LoadBalance => "LoadBalance",
     }
 }
 
@@ -117,6 +137,26 @@ priv fn leaf_kind_str(k: str) -> str {
     }
 }
 
+priv fn push_provider_status_json(mut b: std.bytes.Bytes, url: str, proxy: str, interval_s: u32, status: str, last_error: str, last_refresh_ns: u64, next_refresh_ns: u64, last_bytes: u64, refresh_count: u64) {
+    b.push_str(",\"url\":")
+    json_esc(mut b, url)
+    b.push_str(",\"proxy\":")
+    json_esc(mut b, proxy)
+    b.push_str(",\"interval\":")
+    b.push_u64(interval_s.to_u64())
+    b.push_str(",\"status\":")
+    json_esc(mut b, status)
+    b.push_str(",\"lastError\":")
+    json_esc(mut b, last_error)
+    b.push_str(",\"lastRefresh\":")
+    b.push_u64(last_refresh_ns)
+    b.push_str(",\"nextRefresh\":")
+    b.push_u64(next_refresh_ns)
+    b.push_str(",\"lastBytes\":")
+    b.push_u64(last_bytes)
+    b.push_str(",\"refreshCount\":")
+    b.push_u64(refresh_count)
+}
 priv fn push_health_history(mut b: std.bytes.Bytes, health: Map<str, NodeHealth>, name: str, now_ns: u64) {
     b.push_str(",\"alive\":")
     let alive = match health.get_view(name) {
@@ -473,6 +513,24 @@ pub fn handle_api_request(mut st: ApiState, method: str, raw_path: str, auth_hea
     if !api_auth_ok(st.secret, auth_header, query) {
         return ApiResponse { status: 401u16, body: "{\"message\":\"Unauthorized\"}", origin_echo: move echo }
     }
+    if method == "PUT" && path.starts_with("/providers/proxies/") {
+        let raw = path[19..path.len].clone()
+        if raw.is_empty() || raw.contains("/") {
+            return ApiResponse { status: 400u16, body: "{\"message\":\"Bad provider name\"}", origin_echo: move echo }
+        }
+        let name = pct_decode(raw)
+        st.provider_refresh_requests.push((name, "proxy"))
+        return ApiResponse { status: 204u16, body: "", origin_echo: move echo }
+    }
+    if method == "PUT" && path.starts_with("/providers/rules/") {
+        let raw = path[17..path.len].clone()
+        if raw.is_empty() || raw.contains("/") {
+            return ApiResponse { status: 400u16, body: "{\"message\":\"Bad provider name\"}", origin_echo: move echo }
+        }
+        let name = pct_decode(raw)
+        st.provider_refresh_requests.push((name, "rule"))
+        return ApiResponse { status: 204u16, body: "", origin_echo: move echo }
+    }
     if method == "GET" && path == "/version" {
         let b = std.bytes.Bytes.with_capacity(64)
         b.push_str("{\"meta\":true,\"version\":")
@@ -533,7 +591,8 @@ pub fn handle_api_request(mut st: ApiState, method: str, raw_path: str, auth_hea
             b.push_str(":{\"name\":")
             json_esc(mut b, pv.name)
             b.push_str(",\"type\":\"Proxy\",\"vehicleType\":")
-            json_esc(mut b, pv.kind)
+            json_esc(mut b, if pv.url.is_empty() { "File" } else { "HTTP" })
+            push_provider_status_json(mut b, pv.url, pv.proxy, pv.interval_s, pv.status, pv.last_error, pv.last_refresh_ns, pv.next_refresh_ns, pv.last_bytes, pv.refresh_count)
             b.push_str(",\"proxies\":[")
             for j in 0..pv.proxies.len() {
                 if j > 0 { b.push_byte(',') }
@@ -568,7 +627,10 @@ pub fn handle_api_request(mut st: ApiState, method: str, raw_path: str, auth_hea
             json_esc(mut b, rp.behavior)
             b.push_str(",\"format\":")
             json_esc(mut b, rp.format)
-            b.push_str(",\"vehicleType\":\"File\",\"ruleCount\":0}")
+            b.push_str(",\"vehicleType\":")
+            json_esc(mut b, if rp.url.is_empty() { "File" } else { "HTTP" })
+            push_provider_status_json(mut b, rp.url, rp.proxy, rp.interval_s, rp.status, rp.last_error, rp.last_refresh_ns, rp.next_refresh_ns, rp.last_bytes, rp.refresh_count)
+            b.push_str(",\"ruleCount\":0}")
         }
         b.push_str("}}")
         let s = try { b.into_str()? } catch { std.Malformed { at: _ } => "{}" }

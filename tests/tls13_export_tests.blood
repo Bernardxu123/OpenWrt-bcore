@@ -1,0 +1,74 @@
+namespace bcore
+
+priv fn export_test_roots() -> tls.TrustStore needs { std.sys.Fs } fails { tls.Error, std.sys.IoError } {
+    let pem = std.sys.Fs.read("testdata/certs/ca.pem")?
+    tls.TrustStore.from_pem(pem.view_of())?
+}
+
+test "tls13 exporter matches RFC 8446 section 7.5 derivation vector" {
+    provide { std.sys.Host } {
+        let now = std.time.parse_rfc3339("2026-12-30T00:00:00Z")?
+        let seed: [u8; 32] = [0x33u8; 32]
+        let tx = std.bytes.Bytes.with_capacity(1024)
+        let params = default_tls_params("export-test.local", .Chrome, ["http/1.1"], false, "testdata/certs/ca.pem")
+        let c = tls13_client_start(params, export_test_roots()?, seed, now, mut tx)?
+
+        let not_ready = try {
+            let _ = c.export_keying_material("EXPORTER-TUIC", [], 32u64)?
+            false
+        } catch {
+            err => true,
+        }
+        assert not_ready
+
+        c.phase = .Established
+        c.suite = .Aes128GcmSha256
+        c.exporter_len = 32u64
+        for i in 0..32u64 { c.exporter_master[i] = i.to_u8() }
+
+        let out = try { c.export_keying_material("EXPORTER-TUIC", [], 32u64)? } catch { err => [] }
+        assert std.enc.hex_str(out.view_of()) == "4f302d51949fb53bbef6ff16fa4433acd82fa614545b8b24e157de22d2bb90c2"
+
+        let ctx = std.bytes.of_str("test-context")
+        let out_ctx = try { c.export_keying_material("EXPORTER-TUIC", ctx.view_of(), 32u64)? } catch { err => [] }
+        assert std.enc.hex_str(out_ctx.view_of()) == "d714b44040b6c3fd19d01fcff175692bd1b42afaf2073b66a44c9a5ea5b49df5"
+
+        let out48 = try { c.export_keying_material("EXPORTER-TUIC", [], 48u64)? } catch { err => [] }
+        assert std.enc.hex_str(out48.view_of()) == "9a13fa89645c9d0b37936c2c9eb96322ff9d0f5b5b7732c9299538353a3b666ca5dae5163293c2eab781b29c1f52d95a"
+
+        let zero_ok = try {
+            let z = c.export_keying_material("EXPORTER-TUIC", [], 0u64)?
+            z.is_empty()
+        } catch {
+            err => false,
+        }
+        assert zero_ok
+
+        let too_long = try {
+            let _ = c.export_keying_material("EXPORTER-TUIC", [], 100000u64)?
+            false
+        } catch {
+            err => true,
+        }
+        assert too_long
+
+        let empty_label = try {
+            let _ = c.export_keying_material("", [], 16u64)?
+            false
+        } catch {
+            err => true,
+        }
+        assert empty_label
+
+        // Raw binary label (TUIC v5 uses raw 16-byte UUID as label, password as context).
+        let uuid: [u8; 16] = [
+            0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8,
+            0x08u8, 0x09u8, 0x0au8, 0x0bu8, 0x0cu8, 0x0du8, 0x0eu8, 0x0fu8,
+        ]
+        let raw_tok = try { c.export_keying_material_bytes(uuid, ctx.view_of(), 32u64)? } catch { err => [] }
+        assert std.enc.hex_str(raw_tok.view_of()) == "2aec6409ae00615c2597bd55626891291d2f812377e1df1d3b7210c4d1c1f8ae"
+        let raw_empty = try { c.export_keying_material_bytes(uuid, [], 32u64)? } catch { err => [] }
+        assert std.enc.hex_str(raw_empty.view_of()) == "63f15feac0517db048c7a18a5333c92fc5ad4bb329edb65c3d33d7eabb5b05e9"
+        c.wipe()
+    }
+}

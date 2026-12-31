@@ -1,0 +1,1634 @@
+namespace bcore
+
+// Non-blocking encrypted DNS (DoT RFC7858 / DoH RFC8484) upstream state
+// machine with plain-UDP fallback/bootstrap, multi-upstream failover,
+// per-upstream and overall timeouts, and a bounded connection quota.
+//
+// Pure Blood, scalar code, no FFI, no blocking socket ops or waits.  The
+// caller owns the event loop and drives this state machine:
+//
+//   let d = async_dns_try_start(active, query, upstreams, default_servers,
+//                               ca_file, skip_verify, now_ns,
+//                               upstream_timeout_ns, overall_timeout_ns)
+//   if d is .Some(u) { active += 1 }
+//
+//   // Poll registration: remember (fd, fd_gen).  After async_dns_start and
+//   // after every on_event/on_timeout call compare d.fd_gen.  Whenever it
+//   // changed: deregister the previously registered fd (if any), then if
+//   // d.fd >= 0 register d.fd for readable if d.want_read() and writable if
+//   // d.want_write() (both flags when both are true).
+//   // Timer: schedule d.next_deadline_ns(); when it expires call
+//   // d.on_timeout(now_ns) or d.on_event(false, false, now_ns).
+//
+//   let step = d.on_event(readable, writable, now_ns)
+//   // .InProgress: keep going (re-check fd_gen / deadline)
+//   // .Done: d.response holds the validated DNS wire; fd == -1, TLS boxes
+//   //        released; take it with d.take_response(); decrement active.
+//   // .Failed: d.error says why; resources released; decrement active.
+//
+// On timeout of one upstream (or connect/TLS/send/recv failure, malformed
+// response, bad DNS id, SERVFAIL(2)/REFUSED(5)) the current socket/TLS box
+// is closed and the next upstream is started.  fd and fd_gen change when that
+// happens, so the Poll registration MUST follow fd_gen.  Call d.close() to
+// cancel early (releases fd/TLS/root boxes).
+
+pub const MAX_ASYNC_DNS_CONNS: u64 = 64u64
+pub const ASYNC_DNS_MAX_RESPONSE_BYTES: u64 = 65536u64
+pub const ASYNC_DNS_DEFAULT_UPSTREAM_TIMEOUT_NS: u64 = 4_000_000_000u64
+pub const ASYNC_DNS_DEFAULT_OVERALL_TIMEOUT_NS: u64 = 10_000_000_000u64
+pub const ASYNC_DNS_BOOTSTRAP_QID: u16 = 0x2244u16
+
+@derive(Copy, Eq)
+pub enum AsyncDnsScheme {
+    Dot
+    Doh
+    Udp
+}
+
+@derive(Copy, Eq)
+pub enum AsyncDnsPhase {
+    Bootstrapping
+    Connecting
+    TlsHandshake
+    Sending
+    Receiving
+    Done
+    Failed
+}
+
+@derive(Copy, Eq)
+pub enum AsyncDnsStep {
+    InProgress
+    Done
+    Failed
+}
+
+@derive(Copy, Eq)
+pub enum AsyncDnsError {
+    None
+    BadQuery
+    NoUpstreams
+    BadUpstream
+    ResolveFailed
+    ConnectFailed
+    TrustFailed
+    TlsFailed
+    SendFailed
+    RecvFailed
+    Timeout
+    OverallTimeout
+    BadResponse
+    RetryRcode
+    ResponseTooLarge
+    Cancelled
+}
+
+@derive(Copy, Eq)
+pub enum AsyncDnsParseError {
+    BadResponse
+    BadId
+    BadDotFrame
+    BodyTooLarge
+    HttpError
+    BadStatus
+    BadContentType
+}
+
+pub enum AsyncDnsParseResult {
+    NeedMore
+    Response { wire: Vec<u8> }
+    Retry { rcode: u8 }
+    Error { kind: AsyncDnsParseError }
+}
+
+pub struct AsyncDnsTarget {
+    pub scheme: AsyncDnsScheme
+    pub host: str
+    pub port: u16
+    pub path: str
+}
+
+// ---------------------------------------------------------------------------
+// Connection quota / graceful degradation
+// ---------------------------------------------------------------------------
+
+pub fn async_dns_admit(active: u64) -> bool {
+    active < MAX_ASYNC_DNS_CONNS
+}
+
+pub fn async_dns_admit_slot(active: u64) -> Option<u64> {
+    if async_dns_admit(active) {
+        .Some(active + 1u64)
+    } else {
+        .None
+    }
+}
+
+pub fn async_dns_release_slot(active: u64) -> u64 {
+    if active == 0u64 { 0u64 } else { active - 1u64 }
+}
+
+// ---------------------------------------------------------------------------
+// Upstream parsing
+// ---------------------------------------------------------------------------
+
+priv fn async_dns_strip_tag(raw: str) -> str {
+    let s = raw.trim()
+    let idx: Option<u64> = try {
+        Option.Some(s.find("#")?)
+    } catch {
+        std.NotFound {} => Option.None
+    }
+    match idx {
+        .Some(i) => s[0..i].trim().clone(),
+        .None => s.clone(),
+    }
+}
+
+priv fn async_dns_parse_port(p: str) -> Option<u16> {
+    let s = p.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let v: Option<u64> = try {
+        Option.Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { at: _ } => Option.None,
+        std.Overflow {} => Option.None,
+    }
+    match v {
+        .Some(n) => if n == 0u64 || n > 65535u64 { .None } else { .Some(n.to_u16()) },
+        .None => .None,
+    }
+}
+
+priv fn async_dns_parse_host_port(raw: str, def_port: u16) -> Option<(str, u16)> {
+    let t = raw.trim()
+    if t.is_empty() {
+        return .None
+    }
+    if t.starts_with("[") {
+        let rb_opt: Option<u64> = try {
+            Option.Some(t.find("]")?)
+        } catch {
+            std.NotFound {} => Option.None
+        }
+        let .Some(rb) = rb_opt else { return .None }
+        if rb <= 1u64 || rb >= t.len() {
+            return .None
+        }
+        let host = t[1u64..rb].clone()
+        let rest = t[rb + 1u64..t.len()].clone()
+        if rest.is_empty() {
+            return .Some((move host, def_port))
+        }
+        if !rest.starts_with(":") {
+            return .None
+        }
+        let .Some(port) = async_dns_parse_port(rest[1u64..rest.len()].clone()) else { return .None }
+        .Some((move host, port))
+    } else {
+        let colons = 0u64
+        let pos = 0u64
+        for i in 0..t.len {
+            if t.byte(i) == ':' {
+                colons += 1u64
+                pos = i
+            }
+        }
+        if colons == 0u64 {
+            return .Some((t.clone(), def_port))
+        }
+        if colons == 1u64 {
+            let host = t[0..pos].trim().clone()
+            if host.is_empty() {
+                return .None
+            }
+            let .Some(port) = async_dns_parse_port(t[pos + 1u64..t.len].clone()) else { return .None }
+            return .Some((move host, port))
+        }
+        // Unbracketed IPv6 literal: no port suffix, use default port.
+        .Some((t.clone(), def_port))
+    }
+}
+
+pub fn async_dns_parse_upstream(raw: str) -> Option<AsyncDnsTarget> {
+    let s = async_dns_strip_tag(raw)
+    if s.is_empty() {
+        return .None
+    }
+    if s.starts_with("tls://") {
+        let body = s[6u64..s.len()].clone()
+        let .Some((host, port)) = async_dns_parse_host_port(body, 853u16) else { return .None }
+        return .Some(AsyncDnsTarget { scheme: .Dot, host: move host, port: port, path: "" })
+    }
+    if s.starts_with("https://") {
+        let u_opt: Option<HttpUrl> = try {
+            Option.Some(parse_http_url(s)?)
+        } catch {
+            err => Option.None
+        }
+        let .Some(u) = u_opt else { return .None }
+        if u.scheme != "https" || u.host.is_empty() {
+            return .None
+        }
+        let path = if u.path.is_empty() { "/".clone() } else { u.path.clone() }
+        return .Some(AsyncDnsTarget { scheme: .Doh, host: u.host.clone(), port: u.port, path: move path })
+    }
+    if s.starts_with("udp://") {
+        let body = s[6u64..s.len()].clone()
+        let .Some((host, port)) = async_dns_parse_host_port(body, 53u16) else { return .None }
+        return .Some(AsyncDnsTarget { scheme: .Udp, host: move host, port: port, path: "" })
+    }
+    if s.contains("://") {
+        return .None
+    }
+    let .Some((host, port)) = async_dns_parse_host_port(s, 53u16) else { return .None }
+    .Some(AsyncDnsTarget { scheme: .Udp, host: move host, port: port, path: "" })
+}
+
+pub fn async_dns_parse_bootstrap_addr(raw: str) -> Option<std.sys.SocketAddr> {
+    let s = async_dns_strip_tag(raw)
+    if s.is_empty() {
+        return .None
+    }
+    let body = if s.starts_with("udp://") {
+        s[6u64..s.len()].trim().clone()
+    } else if s.contains("://") {
+        // Never use tls://, https:// or any other scheme as a bootstrap target.
+        return .None
+    } else {
+        s
+    }
+    if body.is_empty() {
+        return .None
+    }
+    // Only IP literals: plain hostnames would recurse into bootstrap.
+    let plain: Option<std.sys.SocketAddr> = try {
+        Option.Some(std.sys.SocketAddr.parse_ip(body, 53u16)?)
+    } catch {
+        std.Malformed { at: _ } => Option.None
+    }
+    if plain is .Some(sa) {
+        return .Some(sa)
+    }
+    let with_port: Option<std.sys.SocketAddr> = try {
+        Option.Some(std.sys.SocketAddr.parse(body)?)
+    } catch {
+        std.Malformed { at: _ } => Option.None
+    }
+    match with_port {
+        .Some(sa) => if sa.port() == 0u16 { .None } else { .Some(sa) },
+        .None => .None,
+    }
+}
+
+pub fn async_dns_bootstrap_servers(default_servers: [str]) -> Vec<std.sys.SocketAddr> {
+    let out: Vec<std.sys.SocketAddr> = []
+    for i in 0..default_servers.len() {
+        if async_dns_parse_bootstrap_addr(default_servers[i]) is .Some(sa) {
+            out.push(sa)
+        }
+    }
+    out
+}
+
+priv fn async_dns_ip_literal(host: str, port: u16) -> Option<std.sys.SocketAddr> {
+    try {
+        .Some(std.sys.SocketAddr.parse_ip(host, port)?)
+    } catch {
+        std.Malformed { at: _ } => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DoT / DoH / DNS wire encoding & response validation
+// ---------------------------------------------------------------------------
+
+pub fn async_dns_build_request(target: AsyncDnsTarget, query: [u8]) -> Vec<u8> {
+    match target.scheme {
+        .Dot => encode_dot_frame(query),
+        .Doh => {
+            let body = encode_doh_post_body(query)
+            let path = if target.path.is_empty() { "/".clone() } else { target.path.clone() }
+            let headers = ["User-Agent: bcore/0.1", "Accept: application/dns-message", "Content-Type: application/dns-message"]
+            http_build_request("POST", target.host.clone(), target.port, path, headers, body.view_of())
+        },
+        .Udp => query.to_vec(),
+    }
+}
+
+pub fn async_dns_validate_response(query: [u8], resp: [u8]) -> AsyncDnsParseResult {
+    if query.len < 2u64 || resp.len < 12u64 {
+        return .Error { kind: .BadResponse }
+    }
+    if std.bytes.load_u16_be(resp, 0u64) != std.bytes.load_u16_be(query, 0u64) {
+        return .Error { kind: .BadId }
+    }
+    let rcode = dns_response_rcode(resp)
+    if dns_should_retry_rcode(rcode) {
+        return .Retry { rcode: rcode }
+    }
+    .Response { wire: resp.to_vec() }
+}
+
+pub struct AsyncDnsResponseParser {
+    pub scheme: AsyncDnsScheme
+    pub buf: std.bytes.Bytes
+    pub max_bytes: u64
+    pub consumed: u64
+}
+
+pub fn AsyncDnsResponseParser.new(scheme: AsyncDnsScheme, max_bytes: u64) -> AsyncDnsResponseParser {
+    AsyncDnsResponseParser {
+        scheme: scheme,
+        buf: std.bytes.Bytes.with_capacity(1024u64),
+        max_bytes: max_bytes,
+        consumed: 0u64,
+    }
+}
+
+pub fn AsyncDnsResponseParser.reset(mut p: AsyncDnsResponseParser, scheme: AsyncDnsScheme, max_bytes: u64) {
+    p.scheme = scheme
+    p.max_bytes = max_bytes
+    p.consumed = 0u64
+    p.buf.clear()
+}
+
+pub fn AsyncDnsResponseParser.feed(mut p: AsyncDnsResponseParser, data: [u8]) {
+    if p.scheme == .Udp {
+        p.buf.clear()
+        p.consumed = 0u64
+    }
+    p.buf.push_bytes(data)
+}
+
+pub fn AsyncDnsResponseParser.parse(mut p: AsyncDnsResponseParser, query: [u8]) -> AsyncDnsParseResult {
+    match p.scheme {
+        .Dot => {
+            let v = p.buf.view_of()
+            if v.len < 2u64 {
+                return .NeedMore
+            }
+            let flen = std.bytes.load_u16_be(v, 0u64).to_u64()
+            if flen == 0u64 {
+                return .Error { kind: .BadDotFrame }
+            }
+            if flen > p.max_bytes {
+                return .Error { kind: .BodyTooLarge }
+            }
+            let total = 2u64 + flen
+            if v.len < total {
+                return .NeedMore
+            }
+            let res = async_dns_validate_response(query, v[2u64..total])
+            p.consumed = total
+            p.buf.consume(total)
+            return res
+        },
+        .Doh => {
+            if p.buf.len() > p.max_bytes + 131072u64 {
+                return .Error { kind: .BodyTooLarge }
+            }
+            let parsed: Result<Option<HttpResponse>, AsyncDnsParseError> = try {
+                .Ok(parse_http_response(p.buf.view_of(), p.max_bytes)?)
+            } catch {
+                err => .Err(match err {
+                    .BodyTooLarge => .BodyTooLarge,
+                    .HeaderTooLarge => .BodyTooLarge,
+                    _ => .HttpError,
+                })
+            }
+            let maybe_resp = match parsed {
+                .Err(kind) => return .Error { kind: kind },
+                .Ok(v) => v,
+            }
+            let .Some(resp) = maybe_resp else { return .NeedMore }
+            if resp.status != 200u16 {
+                return .Error { kind: .BadStatus }
+            }
+            if !is_dns_message_content_type(resp.content_type) {
+                return .Error { kind: .BadContentType }
+            }
+            let consumed = resp.consumed
+            let res = async_dns_validate_response(query, resp.body.view_of())
+            p.consumed = consumed
+            p.buf.consume(consumed)
+            return res
+        },
+        .Udp => {
+            let v = p.buf.view_of()
+            if v.len == 0u64 {
+                return .NeedMore
+            }
+            if v.len > p.max_bytes {
+                return .Error { kind: .BodyTooLarge }
+            }
+            let res = async_dns_validate_response(query, v)
+            p.consumed = v.len
+            p.buf.clear()
+            return res
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// State machine
+// ---------------------------------------------------------------------------
+
+pub struct AsyncDnsUpstream {
+    pub fd: i32
+    pub fd_gen: u64
+    pub phase: AsyncDnsPhase
+    pub error: AsyncDnsError
+    pub upstream_index: u64
+    pub response: Vec<u8>
+    pub bootstrap_addr: Option<std.sys.SocketAddr>
+    pub resolved_ip: Option<std.sys.Ipv4Addr>
+    sim_mode: bool
+    query: Vec<u8>
+    targets: Vec<AsyncDnsTarget>
+    current: Option<AsyncDnsTarget>
+    bootstrap_servers: Vec<std.sys.SocketAddr>
+    bootstrap_idx: u64
+    ca_file: str
+    skip_verify: bool
+    upstream_timeout_ns: u64
+    overall_timeout_ns: u64
+    attempt_deadline_ns: u64
+    overall_deadline_ns: u64
+    tls_handle: u64
+    roots_handle: u64
+    parser: AsyncDnsResponseParser
+    tls_rx: std.bytes.Bytes
+    plain: std.bytes.Bytes
+    tx_out: std.bytes.Bytes
+    tx_off: u64
+    udp_rx: std.bytes.Bytes
+    sim_request: Vec<u8>
+    peer_closed: bool
+}
+
+// ---------------------------------------------------------------------------
+// Internal resource / TLS / I/O helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum AsyncDnsSendStatus {
+    SentAll
+    Blocked
+    Failed
+}
+
+priv fn async_dns_color_error(kind: AsyncDnsParseError) -> AsyncDnsError {
+    match kind {
+        .BodyTooLarge => .ResponseTooLarge,
+        .BadResponse | .BadId | .BadDotFrame | .HttpError | .BadStatus | .BadContentType => .BadResponse,
+    }
+}
+
+priv fn async_dns_close_fd(mut d: AsyncDnsUpstream) needs { std.sys.Net } {
+    if d.fd >= 0 {
+        let f = std.os.from_raw(d.fd)
+        std.sys.Net.close_quiet(move f)
+        d.fd = -1
+        d.fd_gen += 1u64
+    }
+}
+
+priv fn async_dns_close_attempt(mut d: AsyncDnsUpstream) needs { std.sys.Net } {
+    async_dns_close_fd(mut d)
+    if d.tls_handle != 0u64 {
+        tls13_box_drop(d.tls_handle)
+        d.tls_handle = 0u64
+    }
+    if d.roots_handle != 0u64 {
+        let _ = std.hot.try_box_drop<tls.TrustStore>(d.roots_handle)
+        d.roots_handle = 0u64
+    }
+    d.tx_out.clear()
+    d.tx_off = 0u64
+    d.tls_rx.clear()
+    d.plain.clear()
+    d.udp_rx.clear()
+    d.parser.buf.clear()
+    d.parser.consumed = 0u64
+}
+
+pub fn AsyncDnsUpstream.close(mut d: AsyncDnsUpstream) needs { std.sys.Net } {
+    async_dns_close_attempt(mut d)
+    d.current = .None
+    if d.phase != .Done && d.phase != .Failed {
+        d.phase = .Failed
+        d.error = .Cancelled
+    }
+}
+
+pub fn AsyncDnsUpstream.is_terminal(d: AsyncDnsUpstream) -> bool {
+    d.phase == .Done || d.phase == .Failed
+}
+
+pub fn AsyncDnsUpstream.is_released(d: AsyncDnsUpstream) -> bool {
+    d.fd < 0 && d.tls_handle == 0u64 && d.roots_handle == 0u64
+}
+
+pub fn AsyncDnsUpstream.take_response(mut d: AsyncDnsUpstream) -> Vec<u8> {
+    let out = d.response.clone()
+    d.response.clear()
+    out
+}
+
+pub fn AsyncDnsUpstream.current_target(d: AsyncDnsUpstream) -> Option<AsyncDnsTarget> {
+    d.current.clone()
+}
+
+pub fn AsyncDnsUpstream.want_write(d: AsyncDnsUpstream) -> bool {
+    match d.phase {
+        .Connecting | .Sending => true,
+        .TlsHandshake => d.tx_out.len() > d.tx_off,
+        _ => false,
+    }
+}
+
+pub fn AsyncDnsUpstream.want_read(d: AsyncDnsUpstream) -> bool {
+    match d.phase {
+        .Bootstrapping | .TlsHandshake | .Receiving => true,
+        _ => false,
+    }
+}
+
+pub fn AsyncDnsUpstream.next_deadline_ns(d: AsyncDnsUpstream) -> Option<u64> {
+    if d.phase == .Done || d.phase == .Failed {
+        return .None
+    }
+    if d.attempt_deadline_ns < d.overall_deadline_ns {
+        .Some(d.attempt_deadline_ns)
+    } else {
+        .Some(d.overall_deadline_ns)
+    }
+}
+
+priv fn async_dns_random_seed() -> Option<[u8; 32]> needs { std.sys.Random } {
+    let v_opt: Option<Vec<u8>> = try {
+        Option.Some(std.sys.Random.bytes(32u64)?)
+    } catch {
+        std.os.Errno { code: _ } => Option.None
+    }
+    let .Some(v) = v_opt else { return .None }
+    if v.len() < 32u64 {
+        return .None
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        seed[i] = v[i]
+    }
+    .Some(seed)
+}
+
+priv fn async_dns_flush_tx(mut d: AsyncDnsUpstream) -> AsyncDnsSendStatus needs { std.sys.Net } {
+    if d.fd < 0 {
+        return .Failed
+    }
+    loop {
+        if d.tx_off >= d.tx_out.len() {
+            d.tx_out.clear()
+            d.tx_off = 0u64
+            return .SentAll
+        }
+        let f = std.os.from_raw(d.fd)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(f, d.tx_out, d.tx_off)?)
+        } catch {
+            err => .Err(err)
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Failed
+                }
+                d.tx_off += n
+                continue
+            },
+            .Err(e) => match e.kind {
+                .WouldBlock => return .Blocked,
+                _ => return .Failed,
+            },
+        }
+    }
+}
+
+priv fn async_dns_start_tls(mut d: AsyncDnsUpstream, now_ns: u64) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    let _ = now_ns
+    let .Some(target) = d.current.clone() else {
+        d.error = .TlsFailed
+        return false
+    }
+    d.roots_handle = 0u64
+    if !d.skip_verify {
+        let roots_res: Result<tls.TrustStore, Tls13Error> = try {
+            .Ok(load_trust_store(d.ca_file.clone())?)
+        } catch {
+            err => .Err(err)
+        }
+        let .Ok(roots) = roots_res else {
+            d.error = .TrustFailed
+            return false
+        }
+        let rh = match std.hot.try_box_new<tls.TrustStore>(move roots) {
+            .Ok(h) => h,
+            .Err(orig) => {
+                let _ = orig
+                d.error = .TrustFailed
+                return false
+            },
+        }
+        d.roots_handle = rh
+    }
+    let alpn: Vec<str> = if target.scheme == .Dot { ["dot"] } else { ["http/1.1"] }
+    let params = default_tls_params(target.host.clone(), .Chrome, move alpn, d.skip_verify, d.ca_file.clone())
+    let seed_opt = async_dns_random_seed()
+    let .Some(seed) = seed_opt else {
+        d.error = .TlsFailed
+        return false
+    }
+    let wall = std.sys.Clock.wall()
+    let hs_tx = std.bytes.Bytes.with_capacity(4096u64)
+    let start_res: Result<Tls13Client, Tls13Error> = try {
+        .Ok(tls13_client_start_shared(params, d.roots_handle, seed, wall, mut hs_tx)?)
+    } catch {
+        err => .Err(err)
+    }
+    let .Ok(tls_c0) = start_res else {
+        d.error = .TlsFailed
+        return false
+    }
+    let tls_c = tls_c0
+    let h_opt: Option<u64> = try {
+        Option.Some(tls13_box_new(move tls_c)?)
+    } catch {
+        err => Option.None
+    }
+    let .Some(h) = h_opt else {
+        d.error = .TlsFailed
+        return false
+    }
+    d.tls_handle = h
+    d.tx_out.clear()
+    d.tx_off = 0u64
+    d.tx_out.push_bytes(hs_tx.view_of())
+    d.tls_rx.clear()
+    d.plain.clear()
+    d.phase = .TlsHandshake
+    match async_dns_flush_tx(mut d) {
+        .Failed => {
+            d.error = .SendFailed
+            return false
+        },
+        .Blocked => return true,
+        .SentAll => return true,
+    }
+}
+
+priv fn async_dns_recv_into_tls_rx(mut d: AsyncDnsUpstream) -> (bool, bool, bool) needs { std.sys.Net } {
+    // Returns (got_data, eof, failed).
+    let got = false
+    let eof = false
+    let failed = false
+    loop (guard: u32 = 0u32) {
+        if guard >= 64u32 {
+            break
+        }
+        if d.fd < 0 {
+            failed = true
+            break
+        }
+        let f = std.os.from_raw(d.fd)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(f, mut d.tls_rx, 16384u64)?)
+        } catch {
+            err => .Err(err)
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    eof = true
+                    break
+                }
+                got = true
+                continue(guard + 1u32)
+            },
+            .Err(e) => match e.kind {
+                .WouldBlock => break,
+                _ => {
+                    failed = true
+                    break
+                },
+            },
+        }
+    }
+    (got, eof, failed)
+}
+
+priv fn async_dns_prepare_attempt(mut d: AsyncDnsUpstream, target: AsyncDnsTarget, now_ns: u64) {
+    d.current = .Some(target.clone())
+    d.resolved_ip = .None
+    d.bootstrap_idx = 0u64
+    d.bootstrap_addr = .None
+    d.attempt_deadline_ns = now_ns + d.upstream_timeout_ns
+    d.parser.reset(target.scheme, ASYNC_DNS_MAX_RESPONSE_BYTES)
+    d.peer_closed = false
+    d.tls_rx.clear()
+    d.plain.clear()
+    d.tx_out.clear()
+    d.tx_off = 0u64
+    d.udp_rx.clear()
+    d.sim_request = []
+}
+
+priv fn async_dns_prod_bootstrap_send(mut d: AsyncDnsUpstream, now_ns: u64) -> bool needs { std.sys.Net } {
+    let _ = now_ns
+    let .Some(target) = d.current.clone() else {
+        d.error = .ResolveFailed
+        return false
+    }
+    loop {
+        if d.bootstrap_idx >= d.bootstrap_servers.len() {
+            d.error = .ResolveFailed
+            return false
+        }
+        async_dns_close_fd(mut d)
+        let srv = d.bootstrap_servers[d.bootstrap_idx]
+        let fam: std.sys.IpFamily = if srv.is_v6() { .V6 } else { .V4 }
+        let fd_opt: Option<std.os.Fd> = try {
+            Option.Some(std.sys.Net.socket(fam, .Datagram)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => Option.None
+        }
+        let .Some(ufd) = fd_opt else {
+            d.bootstrap_idx += 1u64
+            continue
+        }
+        let nb_ok = try {
+            std.sys.Net.set_nonblocking(ufd, true)?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false
+        }
+        if !nb_ok {
+            std.sys.Net.close_quiet(move ufd)
+            d.bootstrap_idx += 1u64
+            continue
+        }
+        let q = encode_dns_a_query(ASYNC_DNS_BOOTSTRAP_QID, target.host.clone())
+        let sent = try {
+            let _ = std.sys.Net.send_to(ufd, srv, q.view_of())?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false
+        }
+        if !sent {
+            std.sys.Net.close_quiet(move ufd)
+            d.bootstrap_idx += 1u64
+            continue
+        }
+        let raw = std.os.into_raw(move ufd)
+        d.fd = raw
+        d.fd_gen += 1u64
+        d.bootstrap_addr = .Some(srv)
+        d.phase = .Bootstrapping
+        return true
+    }
+}
+
+priv fn async_dns_prod_send_udp(mut d: AsyncDnsUpstream, addr: std.sys.SocketAddr) -> bool needs { std.sys.Net } {
+    let fam: std.sys.IpFamily = if addr.is_v6() { .V6 } else { .V4 }
+    let fd_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Net.socket(fam, .Datagram)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => Option.None
+    }
+    let .Some(ufd) = fd_opt else {
+        d.error = .ConnectFailed
+        return false
+    }
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(ufd, true)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false
+    }
+    if !nb_ok {
+        std.sys.Net.close_quiet(move ufd)
+        d.error = .ConnectFailed
+        return false
+    }
+    let sent = try {
+        let _ = std.sys.Net.send_to(ufd, addr, d.query.view_of())?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false
+    }
+    if !sent {
+        std.sys.Net.close_quiet(move ufd)
+        d.error = .SendFailed
+        return false
+    }
+    let raw = std.os.into_raw(move ufd)
+    d.fd = raw
+    d.fd_gen += 1u64
+    d.phase = .Receiving
+    return true
+}
+
+priv fn async_dns_prod_connect_tcp(mut d: AsyncDnsUpstream, addr: std.sys.SocketAddr, now_ns: u64) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    let cs_opt: Option<std.os.TcpConnectStart> = try {
+        Option.Some(std.sys.Net.connect_start(addr)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => Option.None
+    }
+    let .Some(cs) = cs_opt else {
+        d.error = .ConnectFailed
+        return false
+    }
+    match move cs {
+        .InProgress { fd } => {
+            let nb_ok = try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false
+            }
+            if !nb_ok {
+                std.sys.Net.close_quiet(move fd)
+                d.error = .ConnectFailed
+                return false
+            }
+            let raw = std.os.into_raw(move fd)
+            d.fd = raw
+            d.fd_gen += 1u64
+            d.phase = .Connecting
+            return true
+        },
+        .Connected { fd } => {
+            let nb_ok = try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false
+            }
+            if !nb_ok {
+                std.sys.Net.close_quiet(move fd)
+                d.error = .ConnectFailed
+                return false
+            }
+            let raw = std.os.into_raw(move fd)
+            d.fd = raw
+            d.fd_gen += 1u64
+            return async_dns_start_tls(mut d, now_ns)
+        },
+    }
+}
+
+priv fn async_dns_finish_connect(mut d: AsyncDnsUpstream, now_ns: u64) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    if d.fd < 0 {
+        d.error = .ConnectFailed
+        return false
+    }
+    let f = std.os.from_raw(d.fd)
+    let ok = try {
+        let _ = std.sys.Net.connect_finish(f)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false
+    }
+    let _ = std.os.into_raw(move f)
+    if !ok {
+        d.error = .ConnectFailed
+        return false
+    }
+    async_dns_start_tls(mut d, now_ns)
+}
+
+priv fn async_dns_finish_success(mut d: AsyncDnsUpstream, move wire: Vec<u8>) -> AsyncDnsStep needs { std.sys.Net } {
+    async_dns_close_attempt(mut d)
+    d.current = .None
+    d.response = move wire
+    d.error = .None
+    d.phase = .Done
+    .Done
+}
+
+priv fn async_dns_finish_failed(mut d: AsyncDnsUpstream, err: AsyncDnsError) -> AsyncDnsStep needs { std.sys.Net } {
+    async_dns_close_attempt(mut d)
+    d.current = .None
+    d.error = err
+    d.phase = .Failed
+    .Failed
+}
+
+// ---------------------------------------------------------------------------
+// Attempt startup / failover
+// ---------------------------------------------------------------------------
+
+priv fn async_dns_build_common(
+    query: [u8],
+    upstreams: [str],
+    default_servers: [str],
+    ca_file: str,
+    skip_verify: bool,
+    upstream_timeout_ns: u64,
+    overall_timeout_ns: u64,
+    sim_mode: bool,
+) -> AsyncDnsUpstream {
+    let raw_count = upstreams.len()
+    let targets: Vec<AsyncDnsTarget> = []
+    for i in 0..upstreams.len() {
+        if async_dns_parse_upstream(upstreams[i]) is .Some(t) {
+            targets.push(t)
+        }
+    }
+    let boot = async_dns_bootstrap_servers(default_servers)
+    let up_to = if upstream_timeout_ns == 0u64 { ASYNC_DNS_DEFAULT_UPSTREAM_TIMEOUT_NS } else { upstream_timeout_ns }
+    let all_to = if overall_timeout_ns == 0u64 { ASYNC_DNS_DEFAULT_OVERALL_TIMEOUT_NS } else { overall_timeout_ns }
+    let init_err: AsyncDnsError = if raw_count == 0u64 {
+        .NoUpstreams
+    } else if targets.is_empty() {
+        .BadUpstream
+    } else {
+        .None
+    }
+    AsyncDnsUpstream {
+        fd: -1,
+        fd_gen: 0u64,
+        phase: .Failed,
+        error: init_err,
+        upstream_index: 0u64,
+        response: [],
+        bootstrap_addr: .None,
+        resolved_ip: .None,
+        sim_mode: sim_mode,
+        query: query.to_vec(),
+        targets: move targets,
+        current: .None,
+        bootstrap_servers: move boot,
+        bootstrap_idx: 0u64,
+        ca_file: ca_file.clone(),
+        skip_verify: skip_verify,
+        upstream_timeout_ns: up_to,
+        overall_timeout_ns: all_to,
+        attempt_deadline_ns: 0u64,
+        overall_deadline_ns: 0u64,
+        tls_handle: 0u64,
+        roots_handle: 0u64,
+        parser: AsyncDnsResponseParser.new(.Udp, ASYNC_DNS_MAX_RESPONSE_BYTES),
+        tls_rx: std.bytes.Bytes.with_capacity(4096u64),
+        plain: std.bytes.Bytes.with_capacity(2048u64),
+        tx_out: std.bytes.Bytes.with_capacity(4096u64),
+        tx_off: 0u64,
+        udp_rx: std.bytes.Bytes.with_capacity(2048u64),
+        sim_request: [],
+        peer_closed: false,
+    }
+}
+
+priv fn async_dns_sim_start_current(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    loop {
+        if d.upstream_index >= d.targets.len() {
+            let e: AsyncDnsError = if d.error == .None { .NoUpstreams } else { d.error }
+            return async_dns_finish_failed(mut d, e)
+        }
+        if now_ns >= d.overall_deadline_ns {
+            return async_dns_finish_failed(mut d, .OverallTimeout)
+        }
+        let target = d.targets[d.upstream_index].clone()
+        async_dns_prepare_attempt(mut d, target.clone(), now_ns)
+        let lit = async_dns_ip_literal(target.host, target.port)
+        if lit is .Some(_) {
+            d.phase = if target.scheme == .Udp { .Receiving } else { .Connecting }
+            return .InProgress
+        }
+        if d.bootstrap_servers.is_empty() {
+            d.error = .ResolveFailed
+            async_dns_close_attempt(mut d)
+            d.upstream_index += 1u64
+            continue
+        }
+        d.bootstrap_idx = 0u64
+        d.bootstrap_addr = .Some(d.bootstrap_servers[0].clone())
+        d.phase = .Bootstrapping
+        return .InProgress
+    }
+}
+
+priv fn async_dns_prod_try_begin(mut d: AsyncDnsUpstream, target: AsyncDnsTarget, now_ns: u64) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    let lit = async_dns_ip_literal(target.host, target.port)
+    if lit is .Some(addr) {
+        if target.scheme == .Udp {
+            return async_dns_prod_send_udp(mut d, addr)
+        }
+        return async_dns_prod_connect_tcp(mut d, addr, now_ns)
+    }
+    if d.bootstrap_servers.is_empty() {
+        d.error = .ResolveFailed
+        return false
+    }
+    async_dns_prod_bootstrap_send(mut d, now_ns)
+}
+
+priv fn async_dns_prod_start_current(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    loop {
+        if d.upstream_index >= d.targets.len() {
+            let e: AsyncDnsError = if d.error == .None { .NoUpstreams } else { d.error }
+            return async_dns_finish_failed(mut d, e)
+        }
+        if now_ns >= d.overall_deadline_ns {
+            return async_dns_finish_failed(mut d, .OverallTimeout)
+        }
+        let target = d.targets[d.upstream_index].clone()
+        async_dns_prepare_attempt(mut d, target.clone(), now_ns)
+        if async_dns_prod_try_begin(mut d, target, now_ns) {
+            return .InProgress
+        }
+        let e: AsyncDnsError = if d.error == .None { .ConnectFailed } else { d.error }
+        d.error = e
+        async_dns_close_attempt(mut d)
+        d.upstream_index += 1u64
+        continue
+    }
+}
+
+priv fn async_dns_launch(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    d.overall_deadline_ns = now_ns + d.overall_timeout_ns
+    if d.query.len() < 12u64 {
+        return async_dns_finish_failed(mut d, .BadQuery)
+    }
+    if d.targets.is_empty() {
+        let e: AsyncDnsError = if d.error == .None { .NoUpstreams } else { d.error }
+        return async_dns_finish_failed(mut d, e)
+    }
+    if d.sim_mode {
+        return async_dns_sim_start_current(mut d, now_ns)
+    }
+    async_dns_prod_start_current(mut d, now_ns)
+}
+
+pub fn async_dns_start(
+    query: [u8],
+    upstreams: [str],
+    default_servers: [str],
+    ca_file: str,
+    skip_verify: bool,
+    now_ns: u64,
+    upstream_timeout_ns: u64,
+    overall_timeout_ns: u64,
+) -> AsyncDnsUpstream needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    let d = async_dns_build_common(query, upstreams, default_servers, ca_file, skip_verify, upstream_timeout_ns, overall_timeout_ns, false)
+    let _ = async_dns_launch(mut d, now_ns)
+    d
+}
+
+pub fn async_dns_try_start(
+    active: u64,
+    query: [u8],
+    upstreams: [str],
+    default_servers: [str],
+    ca_file: str,
+    skip_verify: bool,
+    now_ns: u64,
+    upstream_timeout_ns: u64,
+    overall_timeout_ns: u64,
+) -> Option<AsyncDnsUpstream> needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    if !async_dns_admit(active) {
+        return .None
+    }
+    .Some(async_dns_start(query, upstreams, default_servers, ca_file, skip_verify, now_ns, upstream_timeout_ns, overall_timeout_ns))
+}
+
+priv fn async_dns_fail_attempt(mut d: AsyncDnsUpstream, err: AsyncDnsError, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    d.error = err
+    async_dns_close_attempt(mut d)
+    d.upstream_index += 1u64
+    if d.sim_mode {
+        return async_dns_sim_start_current(mut d, now_ns)
+    }
+    async_dns_prod_start_current(mut d, now_ns)
+}
+
+// ---------------------------------------------------------------------------
+// Protocol response handling
+// ---------------------------------------------------------------------------
+
+priv fn async_dns_eval_parser(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    match d.parser.parse(d.query.view_of()) {
+        .NeedMore => .InProgress,
+        .Response { wire } => async_dns_finish_success(mut d, move wire),
+        .Retry { rcode: _ } => async_dns_fail_attempt(mut d, .RetryRcode, now_ns),
+        .Error { kind } => {
+            let e = async_dns_color_error(kind)
+            async_dns_fail_attempt(mut d, e, now_ns)
+        },
+    }
+}
+
+priv fn async_dns_parse_bootstrap_reply(data: [u8]) -> Option<std.sys.Ipv4Addr> {
+    if data.len < 12u64 {
+        return .None
+    }
+    if std.bytes.load_u16_be(data, 0u64) != ASYNC_DNS_BOOTSTRAP_QID {
+        return .None
+    }
+    if dns_response_rcode(data) != 0u8 {
+        return .None
+    }
+    extract_dns_first_a(data)
+}
+
+priv fn async_dns_bootstrap_success(mut d: AsyncDnsUpstream, ip: std.sys.Ipv4Addr, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    async_dns_close_fd(mut d)
+    d.bootstrap_addr = .None
+    d.resolved_ip = .Some(ip)
+    let .Some(target) = d.current.clone() else {
+        return async_dns_fail_attempt(mut d, .ResolveFailed, now_ns)
+    }
+    let addr = std.sys.SocketAddr.v4(ip, target.port)
+    if d.sim_mode {
+        d.phase = if target.scheme == .Udp { .Receiving } else { .Connecting }
+        return .InProgress
+    }
+    let ok = if target.scheme == .Udp {
+        async_dns_prod_send_udp(mut d, addr)
+    } else {
+        async_dns_prod_connect_tcp(mut d, addr, now_ns)
+    }
+    if ok {
+        return .InProgress
+    }
+    let e: AsyncDnsError = if d.error == .None { .ConnectFailed } else { d.error }
+    async_dns_fail_attempt(mut d, e, now_ns)
+}
+
+priv fn async_dns_bootstrap_retry_next(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    async_dns_close_fd(mut d)
+    if now_ns >= d.overall_deadline_ns {
+        return async_dns_finish_failed(mut d, .OverallTimeout)
+    }
+    d.bootstrap_idx += 1u64
+    if d.bootstrap_idx >= d.bootstrap_servers.len() {
+        return async_dns_fail_attempt(mut d, .ResolveFailed, now_ns)
+    }
+    d.attempt_deadline_ns = now_ns + d.upstream_timeout_ns
+    if d.attempt_deadline_ns > d.overall_deadline_ns {
+        d.attempt_deadline_ns = d.overall_deadline_ns
+    }
+    if d.sim_mode {
+        d.bootstrap_addr = .Some(d.bootstrap_servers[d.bootstrap_idx].clone())
+        d.phase = .Bootstrapping
+        return .InProgress
+    }
+    if async_dns_prod_bootstrap_send(mut d, now_ns) {
+        return .InProgress
+    }
+    async_dns_fail_attempt(mut d, .ResolveFailed, now_ns)
+}
+
+priv fn async_dns_attempt_timeout(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    if d.phase == .Bootstrapping && d.bootstrap_idx + 1u64 < d.bootstrap_servers.len() {
+        return async_dns_bootstrap_retry_next(mut d, now_ns)
+    }
+    async_dns_fail_attempt(mut d, .Timeout, now_ns)
+}
+priv fn async_dns_bootstrap_failed(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    async_dns_close_fd(mut d)
+    d.bootstrap_idx += 1u64
+    if d.bootstrap_idx >= d.bootstrap_servers.len() {
+        return async_dns_fail_attempt(mut d, .ResolveFailed, now_ns)
+    }
+    d.attempt_deadline_ns = now_ns + d.upstream_timeout_ns
+    if d.attempt_deadline_ns > d.overall_deadline_ns {
+        d.attempt_deadline_ns = d.overall_deadline_ns
+    }
+    if d.sim_mode {
+        d.bootstrap_addr = .Some(d.bootstrap_servers[d.bootstrap_idx].clone())
+        d.phase = .Bootstrapping
+        return .InProgress
+    }
+    if async_dns_prod_bootstrap_send(mut d, now_ns) {
+        return .InProgress
+    }
+    async_dns_fail_attempt(mut d, .ResolveFailed, now_ns)
+}
+
+priv fn async_dns_handle_bootstrap_datagram(mut d: AsyncDnsUpstream, data: [u8], now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    match async_dns_parse_bootstrap_reply(data) {
+        .Some(ip) => async_dns_bootstrap_success(mut d, ip, now_ns),
+        .None => async_dns_bootstrap_failed(mut d, now_ns),
+    }
+}
+
+priv fn async_dns_handle_bootstrap_readable(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    if d.fd < 0 {
+        return async_dns_fail_attempt(mut d, .ResolveFailed, now_ns)
+    }
+    d.udp_rx.clear()
+    let f = std.os.from_raw(d.fd)
+    let res: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+        .Ok(std.sys.Net.recv_from(f, mut d.udp_rx, 2048u64)?)
+    } catch {
+        err => .Err(err)
+    }
+    let _ = std.os.into_raw(move f)
+    match res {
+        .Err(e) => match e.kind {
+            .WouldBlock => .InProgress,
+            _ => async_dns_bootstrap_failed(mut d, now_ns),
+        },
+        .Ok(info) => {
+            if info.len == 0u64 {
+                return async_dns_bootstrap_failed(mut d, now_ns)
+            }
+            let dat = d.udp_rx.view_of().to_vec()
+            async_dns_handle_bootstrap_datagram(mut d, dat.view_of(), now_ns)
+        },
+    }
+}
+
+priv fn async_dns_handle_tls_handshake_readable(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    let (got, eof, failed) = async_dns_recv_into_tls_rx(mut d)
+    if failed {
+        return async_dns_fail_attempt(mut d, .RecvFailed, now_ns)
+    }
+    if !got && !eof {
+        return .InProgress
+    }
+    if d.tls_handle == 0u64 {
+        return async_dns_fail_attempt(mut d, .TlsFailed, now_ns)
+    }
+    let .Some(tls_c) = tls13_box_take(d.tls_handle) else {
+        return async_dns_fail_attempt(mut d, .TlsFailed, now_ns)
+    }
+    let hs_tx = std.bytes.Bytes.with_capacity(4096u64)
+    let step_res: Result<TlsStep, Tls13Error> = try {
+        .Ok(tls_c.step(mut d.tls_rx, mut hs_tx)?)
+    } catch {
+        err => .Err(err)
+    }
+    match step_res {
+        .Err(e) => {
+            tls13_box_abort(d.tls_handle, move tls_c)
+            d.tls_handle = 0u64
+            async_dns_fail_attempt(mut d, .TlsFailed, now_ns)
+        },
+        .Ok(step) => {
+            if !hs_tx.is_empty() {
+                d.tx_out.push_bytes(hs_tx.view_of())
+            }
+            match step {
+                .NeedMore => {
+                    tls13_box_put(d.tls_handle, move tls_c)
+                    if d.tx_out.len() > d.tx_off {
+                        match async_dns_flush_tx(mut d) {
+                            .Failed => return async_dns_fail_attempt(mut d, .SendFailed, now_ns),
+                            .Blocked => (),
+                            .SentAll => (),
+                        }
+                    }
+                    if eof {
+                        return async_dns_fail_attempt(mut d, .RecvFailed, now_ns)
+                    }
+                    .InProgress
+                },
+                .Established => {
+                    let .Some(target) = d.current.clone() else {
+                        tls13_box_put(d.tls_handle, move tls_c)
+                        return async_dns_fail_attempt(mut d, .BadUpstream, now_ns)
+                    }
+                    let req = async_dns_build_request(target, d.query.view_of())
+                    if req.is_empty() {
+                        tls13_box_put(d.tls_handle, move tls_c)
+                        return async_dns_fail_attempt(mut d, .BadQuery, now_ns)
+                    }
+                    let seal_ok = try {
+                        tls_c.seal(req.view_of(), mut d.tx_out)?
+                        true
+                    } catch {
+                        err => false
+                    }
+                    tls13_box_put(d.tls_handle, move tls_c)
+                    if !seal_ok {
+                        return async_dns_fail_attempt(mut d, .TlsFailed, now_ns)
+                    }
+                    d.phase = .Sending
+                    match async_dns_flush_tx(mut d) {
+                        .Failed => return async_dns_fail_attempt(mut d, .SendFailed, now_ns),
+                        .Blocked => return .InProgress,
+                        .SentAll => {
+                            d.phase = .Receiving
+                            return .InProgress
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn async_dns_handle_tls_response_readable(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    let (got, eof, failed) = async_dns_recv_into_tls_rx(mut d)
+    if failed {
+        return async_dns_fail_attempt(mut d, .RecvFailed, now_ns)
+    }
+    if !got && !eof && d.tls_rx.len() == 0u64 {
+        return .InProgress
+    }
+    if d.tls_handle == 0u64 {
+        return async_dns_fail_attempt(mut d, .TlsFailed, now_ns)
+    }
+    let .Some(tls_c) = tls13_box_take(d.tls_handle) else {
+        return async_dns_fail_attempt(mut d, .TlsFailed, now_ns)
+    }
+    d.plain.clear()
+    let tls_tx = std.bytes.Bytes.with_capacity(128u64)
+    let peer_closed = false
+    let open_err = false
+    loop (guard: u32 = 0u32) {
+        if guard >= 64u32 {
+            break
+        }
+        let before_rx = d.tls_rx.len()
+        let res: Result<TlsOpenResult, Tls13Error> = try {
+            .Ok(tls_c.open(mut d.tls_rx, mut d.plain, mut tls_tx)?)
+        } catch {
+            err => .Err(err)
+        }
+        match res {
+            .Err(e) => {
+                open_err = true
+                break
+            },
+            .Ok(.NeedMore) => break,
+            .Ok(.Data { n: _ }) => {
+                if d.tls_rx.len() == before_rx {
+                    break
+                }
+                continue(guard + 1u32)
+            },
+            .Ok(.PeerClosed) => {
+                peer_closed = true
+                break
+            },
+        }
+    }
+    if open_err {
+        tls13_box_abort(d.tls_handle, move tls_c)
+        d.tls_handle = 0u64
+        return async_dns_fail_attempt(mut d, .TlsFailed, now_ns)
+    }
+    tls13_box_put(d.tls_handle, move tls_c)
+    if !tls_tx.is_empty() {
+        d.tx_out.push_bytes(tls_tx.view_of())
+        match async_dns_flush_tx(mut d) {
+            .Failed => return async_dns_fail_attempt(mut d, .SendFailed, now_ns),
+            .Blocked => (),
+            .SentAll => (),
+        }
+    }
+    if d.plain.len() > 0u64 {
+        let plain_data = d.plain.view_of().to_vec()
+        d.parser.feed(plain_data.view_of())
+        d.plain.clear()
+        let idx_before = d.upstream_index
+        let step = async_dns_eval_parser(mut d, now_ns)
+        match step {
+            .InProgress => if d.upstream_index != idx_before {
+                return .InProgress
+            },
+            other => return other,
+        }
+    }
+    if peer_closed || eof {
+        return async_dns_fail_attempt(mut d, .RecvFailed, now_ns)
+    }
+    .InProgress
+}
+
+priv fn async_dns_handle_udp_readable(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    if d.fd < 0 {
+        return async_dns_fail_attempt(mut d, .RecvFailed, now_ns)
+    }
+    d.udp_rx.clear()
+    let f = std.os.from_raw(d.fd)
+    let res: Result<bool, std.sys.IoError> = try {
+        let info = std.sys.Net.recv_from(f, mut d.udp_rx, ASYNC_DNS_MAX_RESPONSE_BYTES)?
+        .Ok(info.len > 0u64)
+    } catch {
+        err => .Err(err)
+    }
+    let _ = std.os.into_raw(move f)
+    let ok = match res {
+        .Err(e) => match e.kind {
+            .WouldBlock => return .InProgress,
+            _ => false,
+        },
+        .Ok(v) => v,
+    }
+    if !ok {
+        return async_dns_fail_attempt(mut d, .RecvFailed, now_ns)
+    }
+    let dat = d.udp_rx.view_of().to_vec()
+    d.parser.reset(.Udp, ASYNC_DNS_MAX_RESPONSE_BYTES)
+    d.parser.feed(dat.view_of())
+    async_dns_eval_parser(mut d, now_ns)
+}
+
+// ---------------------------------------------------------------------------
+// Event driver
+// ---------------------------------------------------------------------------
+
+pub fn AsyncDnsUpstream.on_event(mut d: AsyncDnsUpstream, readable: bool, writable: bool, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    if d.phase == .Done {
+        return .Done
+    }
+    if d.phase == .Failed {
+        return .Failed
+    }
+    if now_ns >= d.overall_deadline_ns {
+        return async_dns_finish_failed(mut d, .OverallTimeout)
+    }
+    if now_ns >= d.attempt_deadline_ns {
+        return async_dns_attempt_timeout(mut d, now_ns)
+    }
+    if d.sim_mode {
+        return .InProgress
+    }
+    if d.phase == .Connecting && writable {
+        if !async_dns_finish_connect(mut d, now_ns) {
+            let e: AsyncDnsError = if d.error == .None { .ConnectFailed } else { d.error }
+            return async_dns_fail_attempt(mut d, e, now_ns)
+        }
+    }
+    if writable && (d.phase == .TlsHandshake || d.phase == .Sending) {
+        if d.tx_out.len() > d.tx_off {
+            match async_dns_flush_tx(mut d) {
+                .Failed => return async_dns_fail_attempt(mut d, .SendFailed, now_ns),
+                .Blocked => (),
+                .SentAll => if d.phase == .Sending { d.phase = .Receiving },
+            }
+        } else if d.phase == .Sending {
+            d.phase = .Receiving
+        }
+    }
+    if readable {
+        match d.phase {
+            .Bootstrapping => return async_dns_handle_bootstrap_readable(mut d, now_ns),
+            .TlsHandshake => return async_dns_handle_tls_handshake_readable(mut d, now_ns),
+            .Receiving => {
+                if d.parser.scheme == .Udp {
+                    return async_dns_handle_udp_readable(mut d, now_ns)
+                }
+                return async_dns_handle_tls_response_readable(mut d, now_ns)
+            },
+            .Sending => {
+                if d.parser.scheme != .Udp {
+                    return async_dns_handle_tls_response_readable(mut d, now_ns)
+                }
+            },
+            _ => (),
+        }
+    }
+    .InProgress
+}
+
+pub fn AsyncDnsUpstream.on_timeout(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    d.on_event(false, false, now_ns)
+}
+
+// ---------------------------------------------------------------------------
+// Fault-injection / deterministic simulation hooks (no sockets, no TLS)
+// ---------------------------------------------------------------------------
+
+pub fn async_dns_test_start(
+    query: [u8],
+    upstreams: [str],
+    default_servers: [str],
+    now_ns: u64,
+    upstream_timeout_ns: u64,
+    overall_timeout_ns: u64,
+) -> AsyncDnsUpstream needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    let d = async_dns_build_common(query, upstreams, default_servers, "", true, upstream_timeout_ns, overall_timeout_ns, true)
+    let _ = async_dns_launch(mut d, now_ns)
+    d
+}
+
+pub fn async_dns_test_connect_ready(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    if d.phase != .Connecting || !d.sim_mode {
+        return .InProgress
+    }
+    if now_ns >= d.overall_deadline_ns {
+        return async_dns_finish_failed(mut d, .OverallTimeout)
+    }
+    if now_ns >= d.attempt_deadline_ns {
+        return async_dns_fail_attempt(mut d, .Timeout, now_ns)
+    }
+    d.phase = .TlsHandshake
+    .InProgress
+}
+
+pub fn async_dns_test_tls_established(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    if d.phase != .TlsHandshake || !d.sim_mode {
+        return .InProgress
+    }
+    if now_ns >= d.overall_deadline_ns {
+        return async_dns_finish_failed(mut d, .OverallTimeout)
+    }
+    if now_ns >= d.attempt_deadline_ns {
+        return async_dns_fail_attempt(mut d, .Timeout, now_ns)
+    }
+    let .Some(target) = d.current.clone() else {
+        return async_dns_finish_failed(mut d, .BadUpstream)
+    }
+    let req = async_dns_build_request(target, d.query.view_of())
+    if req.is_empty() {
+        return async_dns_finish_failed(mut d, .BadQuery)
+    }
+    d.sim_request = move req
+    d.phase = .Receiving
+    .InProgress
+}
+
+pub fn async_dns_test_feed(mut d: AsyncDnsUpstream, data: [u8], now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    if !d.sim_mode || d.phase != .Receiving {
+        return .InProgress
+    }
+    if now_ns >= d.overall_deadline_ns {
+        return async_dns_finish_failed(mut d, .OverallTimeout)
+    }
+    if now_ns >= d.attempt_deadline_ns {
+        return async_dns_fail_attempt(mut d, .Timeout, now_ns)
+    }
+    d.parser.feed(data)
+    async_dns_eval_parser(mut d, now_ns)
+}
+
+pub fn async_dns_test_bootstrap_reply(mut d: AsyncDnsUpstream, datagram: [u8], now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    if !d.sim_mode || d.phase != .Bootstrapping {
+        return .InProgress
+    }
+    if now_ns >= d.overall_deadline_ns {
+        return async_dns_finish_failed(mut d, .OverallTimeout)
+    }
+    if now_ns >= d.attempt_deadline_ns {
+        return async_dns_attempt_timeout(mut d, now_ns)
+    }
+    async_dns_handle_bootstrap_datagram(mut d, datagram, now_ns)
+}
+
+pub fn async_dns_test_fail_current(mut d: AsyncDnsUpstream, err: AsyncDnsError, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    if d.phase == .Done || d.phase == .Failed {
+        return if d.phase == .Done { .Done } else { .Failed }
+    }
+    async_dns_fail_attempt(mut d, err, now_ns)
+}
+
+pub fn async_dns_test_request(d: AsyncDnsUpstream) -> Vec<u8> {
+    d.sim_request.clone()
+}
+
+pub fn async_dns_test_attach_tls(mut d: AsyncDnsUpstream, h: u64) {
+    d.tls_handle = h
+}
+
+pub fn async_dns_test_attach_roots(mut d: AsyncDnsUpstream, h: u64) {
+    d.roots_handle = h
+}
+
+
+
+pub fn AsyncDnsUpstream.test_connect_ready(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    async_dns_test_connect_ready(mut d, now_ns)
+}
+
+pub fn AsyncDnsUpstream.test_tls_established(mut d: AsyncDnsUpstream, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    async_dns_test_tls_established(mut d, now_ns)
+}
+
+pub fn AsyncDnsUpstream.test_feed(mut d: AsyncDnsUpstream, data: [u8], now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    async_dns_test_feed(mut d, data, now_ns)
+}
+
+pub fn AsyncDnsUpstream.test_bootstrap_reply(mut d: AsyncDnsUpstream, datagram: [u8], now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    async_dns_test_bootstrap_reply(mut d, datagram, now_ns)
+}
+
+pub fn AsyncDnsUpstream.test_fail_current(mut d: AsyncDnsUpstream, err: AsyncDnsError, now_ns: u64) -> AsyncDnsStep needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    async_dns_test_fail_current(mut d, err, now_ns)
+}
+
+pub fn AsyncDnsUpstream.test_attach_tls(mut d: AsyncDnsUpstream, h: u64) {
+    async_dns_test_attach_tls(mut d, h)
+}
+
+pub fn AsyncDnsUpstream.test_attach_roots(mut d: AsyncDnsUpstream, h: u64) {
+    async_dns_test_attach_roots(mut d, h)
+}

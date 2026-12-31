@@ -1,0 +1,157 @@
+namespace bcore
+
+// Trojan protocol codec (TCP CONNECT / UDP ASSOCIATE request framing and
+// Trojan UDP packet framing), pure Blood.
+
+pub const TROJAN_CMD_CONNECT: u8 = 0x01u8
+pub const TROJAN_CMD_UDP_ASSOCIATE: u8 = 0x03u8
+
+@derive(Copy, Eq)
+pub enum TrojanError {
+    BadHash
+    BadCommand
+    Truncated
+    BadAddress
+    PayloadTooLarge
+}
+
+pub fn trojan_password_hex(password: str) -> str {
+    let pb: [u8] = password
+    sha224_hex(pb)
+}
+
+pub fn trojan_password_hash(password: str) -> [u8; 56] {
+    let s = trojan_password_hex(password)
+    let sb: [u8] = s
+    let out: [u8; 56] = [0u8; 56]
+    for i in 0..56u64 {
+        out[i] = sb[i]
+    }
+    out
+}
+
+// Constant-time comparison of the 56-byte lowercase hex SHA-224 password hash.
+pub fn validate_trojan_hash(buf: [u8], password: str) -> bool {
+    if buf.len < 56u64 {
+        return false
+    }
+    let expected = trojan_password_hash(password)
+    let diff = 0u8
+    for i in 0..56u64 {
+        diff = diff | (buf[i] ^ expected[i])
+    }
+    diff == 0u8
+}
+
+pub fn encode_trojan_request(password: str, cmd: u8, target: TargetAddr, payload: [u8], mut out: std.bytes.Bytes) {
+    let hash = trojan_password_hash(password)
+    out.push_bytes(hash)
+    out.push_str("\r\n")
+    out.push_byte(cmd)
+    encode_socks5_addr(target, mut out)
+    out.push_str("\r\n")
+    out.push_bytes(payload)
+}
+
+pub struct TrojanRequest {
+    pub cmd: u8
+    pub target: TargetAddr
+    pub payload_from: u64
+    pub payload_len: u64
+    pub consumed: u64
+}
+
+pub fn decode_trojan_request(buf: [u8], password: str) -> TrojanRequest fails { TrojanError } {
+    if buf.len < 56u64 {
+        fail .Truncated
+    }
+    if !validate_trojan_hash(buf, password) {
+        fail .BadHash
+    }
+    if buf.len < 58u64 {
+        fail .Truncated
+    }
+    if buf[56] != 13u8 || buf[57] != 10u8 {
+        fail .BadHash
+    }
+    if buf.len < 59u64 {
+        fail .Truncated
+    }
+    let cmd = buf[58]
+    if cmd != TROJAN_CMD_CONNECT && cmd != TROJAN_CMD_UDP_ASSOCIATE {
+        fail .BadCommand
+    }
+    let off = 59u64
+    let decoded = try {
+        decode_socks5_addr(buf[off..buf.len])?
+    } catch {
+        SocksError.Truncated {} => fail .Truncated,
+        err => fail .BadAddress,
+    }
+    let (target, addr_len) = decoded
+    let addr_end = off + addr_len
+    if buf.len < addr_end + 2u64 {
+        fail .Truncated
+    }
+    if buf[addr_end] != 13u8 || buf[addr_end + 1u64] != 10u8 {
+        fail .BadAddress
+    }
+    let payload_from = addr_end + 2u64
+    let payload_len = buf.len - payload_from
+    TrojanRequest {
+        cmd: cmd,
+        target: target,
+        payload_from: payload_from,
+        payload_len: payload_len,
+        consumed: buf.len,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Trojan UDP Associate packet framing
+// ---------------------------------------------------------------------------
+
+// Writes SOCKS5 address + u16 BE payload length + CRLF + payload.
+// Payloads larger than 65535 bytes are rejected by writing nothing at all;
+// callers must split oversized datagrams before framing.
+pub fn encode_trojan_udp_packet(target: TargetAddr, payload: [u8], mut out: std.bytes.Bytes) {
+    if payload.len > 65535u64 {
+        return
+    }
+    encode_socks5_addr(target, mut out)
+    out.push_u16_be(payload.len.to_u16())
+    out.push_str("\r\n")
+    out.push_bytes(payload)
+}
+
+pub struct TrojanUdpPacket {
+    pub target: TargetAddr
+    pub payload: Vec<u8>
+    pub consumed: u64
+}
+
+pub fn decode_trojan_udp_packet(buf: [u8]) -> TrojanUdpPacket fails { TrojanError } {
+    if buf.len == 0u64 {
+        fail .Truncated
+    }
+    let decoded = try {
+        decode_socks5_addr(buf)?
+    } catch {
+        SocksError.Truncated {} => fail .Truncated,
+        err => fail .BadAddress,
+    }
+    let (target, addr_len) = decoded
+    if buf.len < addr_len + 4u64 {
+        fail .Truncated
+    }
+    let plen = std.bytes.load_u16_be(buf, addr_len).to_u64()
+    if buf[addr_len + 2u64] != 13u8 || buf[addr_len + 3u64] != 10u8 {
+        fail .BadAddress
+    }
+    let total = addr_len + 4u64 + plen
+    if buf.len < total {
+        fail .Truncated
+    }
+    let payload = buf[addr_len + 4u64..total].to_vec()
+    TrojanUdpPacket { target: target, payload: payload, consumed: total }
+}

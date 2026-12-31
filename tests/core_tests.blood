@@ -217,6 +217,7 @@ test "api enforces bearer auth, cors, and fallback fixed pin" {
         kill_ids: [],
         kill_all: false,
         probe_requests: [],
+            provider_refresh_requests: [],
     }
     let unauth = handle_api_request(mut st, "GET", "/version", "", "http://127.0.0.1:9090", "", 0u64)
     assert unauth.status == 401u16

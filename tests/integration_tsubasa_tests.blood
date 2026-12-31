@@ -1,0 +1,249 @@
+namespace bcore
+
+test "tsubasa integration config parse validate resolve" {
+    let psk_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let yml = "proxies:
+  - name: ts1
+    type: tsubasa
+    server: 192.0.2.10
+    port: 15300
+    psk: \"${psk_hex}\"
+    udp: true
+    paths: 2
+    mtu: 1300
+    also: [\"192.0.2.11:15301\", \"2001:db8::1\"]
+    window: \"340-560\"
+    policy: padup
+    fec: true
+    obfs: true
+    obfs-prefix: tls
+    keepalive: 20s
+    conn-window: 2M
+    stream-window: 512K
+"
+    let cfg = parse_config_yaml(yml)?
+    let report = validate_config(cfg)
+    assert report.ok
+    let node = cfg.proxies[0]
+    assert node.kind == "tsubasa"
+    assert node.tsubasa_error.is_empty()
+    assert node.tsubasa_psk_configured
+    assert node.tsubasa_also.len() == 2u64
+    assert node.tsubasa_psk_cache == "/etc/nikki/tsubasa-psk-cache"
+    let .Some(tc) = node.tsubasa_cfg else { assert false; return }
+    assert tc.mtu == 1300u64
+    assert tc.paths == 2u64
+    assert tc.udp
+    assert tc.fec
+    assert tc.obfs && tc.obfs_tls
+    assert tc.keepalive_ns == 20_000_000_000u64
+    assert tc.conn_window == 2u64 * 1024u64 * 1024u64
+    assert tc.stream_window == 512u64 * 1024u64
+    assert tc.avoid_enabled
+    assert tc.avoid_low == 312u64
+    assert tc.avoid_high == 532u64
+    assert tc.psk == [0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xabu8, 0xcdu8, 0xefu8,
+                      0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xabu8, 0xcdu8, 0xefu8,
+                      0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xabu8, 0xcdu8, 0xefu8,
+                      0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xabu8, 0xcdu8, 0xefu8]
+    provide { std.sys.Host } {
+        resolve_tsubasa_nodes(mut cfg)
+    }
+    assert cfg.proxies[0].tsubasa_error.is_empty()
+    assert cfg.proxies[0].tsubasa_endpoints.len() == 3u64
+    assert cfg.proxies[0].tsubasa_endpoints[0].addr == "192.0.2.10"
+    assert cfg.proxies[0].tsubasa_endpoints[0].port == 15300u16
+    assert cfg.proxies[0].tsubasa_endpoints[1].addr == "192.0.2.11"
+    assert cfg.proxies[0].tsubasa_endpoints[1].port == 15301u16
+    assert cfg.proxies[0].tsubasa_endpoints[2].addr == "2001:db8::1"
+    assert cfg.proxies[0].tsubasa_endpoints[2].port == 15300u16
+}
+
+test "tsubasa integration config rejects invalid or unsupported fields" {
+    // invalid psk hex (63 chars)
+    let bad_psk = "proxies:\n  - name: bad1\n    type: tsubasa\n    server: 192.0.2.10\n    port: 15300\n    psk: \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\"\n"
+    let c1 = parse_config_yaml(bad_psk)?
+    let r1 = validate_config(c1)
+    assert !r1.ok
+
+    // missing both psk and password
+    let no_secret = "proxies:\n  - name: bad2\n    type: tsubasa\n    server: 192.0.2.10\n    port: 15300\n"
+    let c2 = parse_config_yaml(no_secret)?
+    let r2 = validate_config(c2)
+    assert !r2.ok
+
+    // unsupported look: quic must be rejected (Wave 5 scope)
+    let look_bad = "proxies:\n  - name: bad3\n    type: tsubasa\n    server: 192.0.2.10\n    port: 15300\n    password: pw\n    look: quic\n"
+    let c3 = parse_config_yaml(look_bad)?
+    let r3 = validate_config(c3)
+    assert !r3.ok
+
+    // invalid window (high < low)
+    let win_bad = "proxies:\n  - name: bad4\n    type: tsubasa\n    server: 192.0.2.10\n    port: 15300\n    password: pw\n    window: \"600-500\"\n"
+    let c4 = parse_config_yaml(win_bad)?
+    let r4 = validate_config(c4)
+    assert !r4.ok
+
+    // invalid obfs-prefix without obfs
+    let obfs_bad = "proxies:\n  - name: bad5\n    type: tsubasa\n    server: 192.0.2.10\n    port: 15300\n    password: pw\n    obfs-prefix: tls\n"
+    let c5 = parse_config_yaml(obfs_bad)?
+    let r5 = validate_config(c5)
+    assert !r5.ok
+
+    // Mihomo-compatible no-op tuning fields reject illegal types
+    let compat_bad = "proxies:\n  - name: bad6\n    type: tsubasa\n    server: 192.0.2.10\n    port: 15300\n    password: pw\n    fec-gen: \"definitely-not-a-number\"\n    harq: [\"not\", \"a\", \"bool\"]\n    cc: \"bogus\"\n"
+    let c7 = parse_config_yaml(compat_bad)?
+    assert !validate_config(c7).ok
+    let compat_bad2 = "proxies:\n  - name: bad7\n    type: tsubasa\n    server: 192.0.2.10\n    port: 15300\n    password: pw\n    fec-target: [1, 2]\n"
+    let c8 = parse_config_yaml(compat_bad2)?
+    assert !validate_config(c8).ok
+    let compat_ok = "proxies:\n  - name: good6\n    type: tsubasa\n    server: 192.0.2.10\n    port: 15300\n    password: pw\n    fec-gen: 16\n    fec-min: 0\n    fec-max: 16\n    fec-flush: 25ms\n    fec-adapt: 2s\n    fec-target: 0.001\n    harq: true\n    tail-repair: true\n    reorder: true\n    reorder-hold: 40ms\n    reorder-depth: 256\n    stream-send-buffer: 8M\n    max-rate: 100M\n    cc: true\n"
+    let c9 = parse_config_yaml(compat_ok)?
+    assert validate_config(c9).ok
+
+    // password-only node parses and validates (derivation is runtime, not -t)
+    let pw_yml = "proxies:\n  - name: pw1\n    type: tsubasa\n    server: 192.0.2.10\n    port: 15300\n    password: secret\n    psk-cache: \"/tmp/tsubasa-test-cache\"\n"
+    let c6 = parse_config_yaml(pw_yml)?
+    assert validate_config(c6).ok
+    assert !c6.proxies[0].tsubasa_psk_configured
+    assert c6.proxies[0].tsubasa_psk_cache == "/tmp/tsubasa-test-cache"
+
+    // helper endpoint parser edge checks
+    assert tsubasa_parse_endpoint_str("192.0.2.1", 15300u16) is .Some
+    assert tsubasa_parse_endpoint_str("192.0.2.1:15301", 15300u16) is .Some
+    assert tsubasa_parse_endpoint_str("[2001:db8::2]:15302", 15300u16) is .Some
+    assert tsubasa_parse_endpoint_str("not-an-ip", 15300u16) is .None
+}
+
+test "tsubasa integration password node resolves psk from cache" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bcore-tsubasa-int-")?
+        defer dir.close_quiet()
+        let cache_path = std.path.join(dir.path(), "psk-cache")
+        let want_psk = tsubasa_test_psk()
+        let hash_hex = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("pw").view_of()))
+        let psk_hex = std.enc.hex_str(want_psk)
+        std.sys.write_text(cache_path, "${hash_hex} | ${psk_hex}\n")?
+        let yml = "proxies:
+  - name: pw-resolve
+    type: tsubasa
+    server: 192.0.2.10
+    port: 15300
+    password: pw
+    psk-cache: '${cache_path}'
+"
+        let cfg = parse_config_yaml(yml)?
+        assert validate_config(cfg).ok
+        assert !cfg.proxies[0].tsubasa_psk_configured
+        resolve_tsubasa_nodes(mut cfg)
+        let node = cfg.proxies[0]
+        assert node.tsubasa_error.is_empty()
+        assert node.tsubasa_psk_configured
+        let .Some(tc) = node.tsubasa_cfg else { assert false; return }
+        assert tc.psk == want_psk
+        assert node.tsubasa_endpoints.len() == 1u64
+        assert node.tsubasa_endpoints[0].addr == "192.0.2.10"
+    }
+}
+
+test "tsubasa integration wall clock jump isolation" {
+    let psk = tsubasa_test_psk()
+    let cfg = TsubasaConfig.default(psk)
+    let mono0 = 5_000_000_000u64
+    let wall0 = 1_700_000_000_000_000_000u64
+    let c = tsubasa_client_new(cfg, tsubasa_test_key(55u8))?
+    tsubasa_client_set_wall_clock(mut c, mono0, wall0)
+    assert tsubasa_client_start(mut c, mono0)
+    let pr = tsubasa_poll(mut c, mono0)
+    assert pr.datagrams.len() == 1u64
+    let .Some(info1) = sim_parse_init(psk, pr.datagrams[0].data.view_of()) else { assert false; return }
+    assert info1.timestamp == wall0 / 1_000_000_000u64
+    let .Some(dl1) = pr.next_deadline_ns else { assert false; return }
+    assert dl1 == mono0 + 250_000_000u64
+
+    // Simulate NTP stepping wall time by -2 hours. Monotonic retry deadline must
+    // stay at mono0+250ms and the new handshake timestamp must follow wall time.
+    let wall_after_back = wall0 - 7_200_000_000_000u64
+    tsubasa_client_set_wall_clock(mut c, mono0 + 100_000_000u64, wall_after_back)
+    let pr_early = tsubasa_poll(mut c, mono0 + 100_000_000u64)
+    assert pr_early.datagrams.len() == 0u64
+    let pr_retry = tsubasa_poll(mut c, mono0 + 250_000_000u64)
+    assert pr_retry.datagrams.len() == 1u64
+    let .Some(info2) = sim_parse_init(psk, pr_retry.datagrams[0].data.view_of()) else { assert false; return }
+    assert info2.timestamp == wall_after_back / 1_000_000_000u64
+    // Server response uses current wall timestamp; client accepts at monotonic now.
+    let sim = SimServer.new(psk, 91u64)
+    let resp_opt = sim_handle_init(mut sim, pr_retry.datagrams[0].data.view_of(), wall_after_back)
+    let .Some(resp) = resp_opt else { assert false; return }
+    assert tsubasa_on_datagram_at(mut c, resp.view_of(), mono0 + 250_000_000u64)
+    assert tsubasa_client_phase(c) == .Established
+
+    // Huge forward wall jump must not prematurely fire handshake timeout; timeout
+    // still follows monotonic 5s deadline.
+    let c2 = tsubasa_client_new(cfg, tsubasa_test_key(56u8))?
+    tsubasa_client_set_wall_clock(mut c2, mono0, wall0)
+    assert tsubasa_client_start(mut c2, mono0)
+    let p0 = tsubasa_poll(mut c2, mono0)
+    assert p0.datagrams.len() == 1u64
+    tsubasa_client_set_wall_clock(mut c2, mono0 + 100_000_000u64, wall0 + 1_000_000_000_000_000u64)
+    let p_early = tsubasa_poll(mut c2, mono0 + 100_000_000u64)
+    assert p_early.datagrams.len() == 0u64
+    assert tsubasa_client_phase(c2) == .Handshaking
+    let p_timeout = tsubasa_poll(mut c2, mono0 + 5_000_000_000u64)
+    assert p_timeout.datagrams.len() == 0u64
+    assert tsubasa_client_phase(c2) == .Closed
+    assert tsubasa_client_error(c2) is .Some(.HandshakeTimeout)
+}
+
+test "tsubasa integration config-derived client loopback forwarding" {
+    let psk = tsubasa_test_psk()
+    let psk_hex = std.enc.hex_str(psk)
+    let yml = "proxies:
+  - name: loop-tsubasa
+    type: tsubasa
+    server: 192.0.2.10
+    port: 15300
+    psk: \"${psk_hex}\"
+    udp: true
+    mtu: 1452
+"
+    let cfg = parse_config_yaml(yml)?
+    assert validate_config(cfg).ok
+    let .Some(tcfg0) = cfg.proxies[0].tsubasa_cfg else { assert false; return }
+    let tcfg = tcfg0
+    tcfg.paths = 1u64
+
+    let now0 = 1_700_000_000_000_000_000u64
+    let c = tsubasa_client_new(tcfg, tsubasa_test_key(44u8))?
+    let sim = SimServer.new(psk, 77u64)
+    assert tsubasa_client_start(mut c, now0)
+    assert tsubasa_test_establish(mut c, mut sim, now0)
+
+    let sid = tsubasa_open_tcp(mut c, "loop-target.example:8080", now0)?
+    let req = std.bytes.of_str("GET / HTTP/1.0\r\nHost: loop-target.example\r\n\r\n")
+    let _ = tsubasa_stream_write(mut c, sid, req.view_of(), now0)?
+    tsubasa_stream_fin(mut c, sid, now0)?
+
+    let got: Vec<u8> = []
+    let eof = false
+    let step = 0u64
+    while step < 40u64 && !eof {
+        let now = now0 + step * 1_000_000u64
+        let _ = tsubasa_test_pump(mut c, mut sim, now)
+        let r = tsubasa_stream_read(mut c, sid, 4096u64, now)?
+        for i in 0..r.data.len() {
+            got.push(r.data[i])
+        }
+        if r.eof {
+            eof = true
+        }
+        step += 1u64
+    }
+    assert eof
+    assert got.len() == req.len()
+    for i in 0..req.len() {
+        assert got[i] == req.view_of()[i]
+    }
+    assert sim.srv_streams.len() == 1u64
+    assert sim.srv_streams[0].target == "loop-target.example:8080"
+}

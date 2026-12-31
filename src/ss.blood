@@ -1,0 +1,1203 @@
+namespace bcore
+
+// Shadowsocks classic AEAD (SIP004/SIP007) and Shadowsocks 2022 (SIP022)
+// client implementations. Pure Blood: AES-GCM / ChaCha20-Poly1305 / BLAKE3
+// come from std.crypto; AES-ECB for the 2022 UDP separate header is
+// implemented locally below.
+
+// Smallest per-call randomness requirement across all ciphers (AES-128 salt).
+// Callers must supply at least what the specific operation consumes:
+//   - classic TCP first encode / classic UDP encrypt: ss_salt_len(proto)
+//   - classic TCP encode after salt generated: 0 bytes ([] accepted)
+//   - SS2022 TCP first encode: ss_salt_len(proto); later calls: 0 bytes
+//   - SS2022 UDP new: 8 bytes (client session ID); encrypt: 0 bytes
+//   - classic TCP/UDP new: 0 bytes (salt generated on first encode / encrypt)
+pub const SS_RAND_MIN: u64 = 16u64
+pub const SS2022_MAX_TIMESTAMP_DIFF: u64 = 30u64
+
+@derive(Copy, Eq)
+pub enum SsProto {
+    AeadAes128Gcm,
+    AeadAes256Gcm,
+    AeadChaCha20IetfPoly1305,
+    Ss2022Aes128Gcm,
+    Ss2022Aes256Gcm,
+}
+
+@derive(Copy, Eq)
+pub enum SsError {
+    BadCipher,
+    BadPassword,
+    BadKey,
+    Truncated,
+    BadTag,
+    BadSalt,
+    BadHeader,
+    BadTimestamp,
+    TooLarge,
+}
+
+pub fn parse_ss_cipher(name: str) -> Option<SsProto> {
+    if std.text.eq_ignore_ascii_case(name, "aes-128-gcm") {
+        return Option.Some(.AeadAes128Gcm)
+    }
+    if std.text.eq_ignore_ascii_case(name, "aes-256-gcm") {
+        return Option.Some(.AeadAes256Gcm)
+    }
+    if std.text.eq_ignore_ascii_case(name, "chacha20-ietf-poly1305") {
+        return Option.Some(.AeadChaCha20IetfPoly1305)
+    }
+    if std.text.eq_ignore_ascii_case(name, "2022-blake3-aes-128-gcm") {
+        return Option.Some(.Ss2022Aes128Gcm)
+    }
+    if std.text.eq_ignore_ascii_case(name, "2022-blake3-aes-256-gcm") {
+        return Option.Some(.Ss2022Aes256Gcm)
+    }
+    Option.None
+}
+
+pub fn ss_key_len(p: SsProto) -> u64 {
+    match p {
+        .AeadAes128Gcm => 16u64,
+        .AeadAes256Gcm => 32u64,
+        .AeadChaCha20IetfPoly1305 => 32u64,
+        .Ss2022Aes128Gcm => 16u64,
+        .Ss2022Aes256Gcm => 32u64,
+    }
+}
+
+pub fn ss_salt_len(p: SsProto) -> u64 {
+    ss_key_len(p)
+}
+
+pub fn ss_tag_len(p: SsProto) -> u64 {
+    16u64
+}
+
+pub fn is_ss2022(p: SsProto) -> bool {
+    match p {
+        .Ss2022Aes128Gcm => true,
+        .Ss2022Aes256Gcm => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+priv fn ss_now_sec() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns > 0i64 { (ns / 1_000_000_000i64).to_u64() } else { 0u64 }
+}
+
+priv fn ss_effective_now(pinned: u64) -> u64 needs { std.sys.Clock } {
+    if pinned != 0u64 { pinned } else { ss_now_sec() }
+}
+
+priv fn ss_timestamp_ok(ts: u64, now: u64) -> bool {
+    let diff = if ts > now { ts - now } else { now - ts }
+    diff <= SS2022_MAX_TIMESTAMP_DIFF
+}
+
+priv fn ss_copy_range(src: [u8], from: u64, to: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = from
+    while i < to && i < src.len {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn ss_arr12_from(src: [u8]) -> [u8; 12] {
+    let out: [u8; 12] = [0u8; 12]
+    let i = 0u64
+    while i < 12u64 && i < src.len {
+        out[i] = src[i]
+        i += 1u64
+    }
+    out
+}
+
+priv fn ss_arr16_from(src: [u8]) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let i = 0u64
+    while i < 16u64 && i < src.len {
+        out[i] = src[i]
+        i += 1u64
+    }
+    out
+}
+
+priv fn ss_arr32_from(src: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let i = 0u64
+    while i < 32u64 && i < src.len {
+        out[i] = src[i]
+        i += 1u64
+    }
+    out
+}
+
+// Counter nonce: 96-bit little-endian counter with the upper 32 bits zero.
+priv fn ss_le_nonce(ctr: u64) -> [u8; 12] {
+    let n: [u8; 12] = [0u8; 12]
+    let v = ctr
+    let i = 0u64
+    while i < 8u64 {
+        n[i] = (v & 0xffu64).to_u8()
+        v = v >> 8u64
+        i += 1u64
+    }
+    n
+}
+
+// Returns the total SOCKS5 address length (ATYP + addr + port) at `at`.
+priv fn ss_socks5_addr_len(buf: [u8], at: u64) -> Option<u64> {
+    if at >= buf.len {
+        return Option.None
+    }
+    let atyp = buf[at]
+    let rem = buf.len - at
+    if atyp == 1u8 {
+        if rem < 7u64 {
+            return Option.None
+        }
+        return Option.Some(7u64)
+    }
+    if atyp == 4u8 {
+        if rem < 19u64 {
+            return Option.None
+        }
+        return Option.Some(19u64)
+    }
+    if atyp == 3u8 {
+        if rem < 4u64 {
+            return Option.None
+        }
+        let dl = buf[at + 1u64].to_u64()
+        if dl == 0u64 {
+            return Option.None
+        }
+        if rem < 1u64 + 1u64 + dl + 2u64 {
+            return Option.None
+        }
+        return Option.Some(1u64 + 1u64 + dl + 2u64)
+    }
+    Option.None
+}
+
+// ---------------------------------------------------------------------------
+// Key derivation
+// ---------------------------------------------------------------------------
+
+priv fn ss_classic_master(password: str, key_len: u64) -> Vec<u8> fails { SsError } {
+    let pb: [u8] = password
+    if pb.len == 0u64 {
+        fail .BadPassword
+    }
+    let evp = evp_bytes_to_key_md5(pb, [], key_len, 0u64)
+    evp.key
+}
+
+priv fn ss_parse_psk(password: str, key_len: u64) -> Vec<u8> fails { SsError } {
+    let pb: [u8] = password
+    if pb.len == 0u64 {
+        fail .BadKey
+    }
+    let decoded = try {
+        let a = std.enc.base64_decode_vec(pb, std.enc.Base64.Standard)?
+        a
+    } catch {
+        _ => try {
+            let b = std.enc.base64_decode_vec(pb, std.enc.Base64.StandardNoPad)?
+            b
+        } catch {
+            _ => fail .BadKey,
+        },
+    }
+    if decoded.len() != key_len {
+        fail .BadKey
+    }
+    decoded
+}
+
+priv fn ss_classic_subkey(master: [u8], salt: [u8], key_len: u64) -> Vec<u8> fails { SsError } {
+    let prk = hkdf_sha1_extract(salt, master)
+    let info: [u8] = "ss-subkey"
+    let out = try {
+        hkdf_sha1_expand(prk, info, key_len)?
+    } catch {
+        _ => fail .BadKey,
+    }
+    out
+}
+
+priv fn ss2022_subkey(psk: [u8], salt: [u8], key_len: u64) -> Vec<u8> {
+    let mat = std.bytes.Bytes.with_capacity(psk.len + salt.len)
+    mat.push_bytes(psk)
+    mat.push_bytes(salt)
+    let full = blake3_derive_32("shadowsocks 2022 session subkey", mat.view_of())
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < key_len {
+        out.push(full[i])
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// AEAD wrappers
+// ---------------------------------------------------------------------------
+
+priv fn ss_aead_seal(p: SsProto, key: [u8], nonce: [u8; 12], plain: [u8], mut out: std.bytes.Bytes) fails { SsError } {
+    let ok = try {
+        match p {
+            .AeadChaCha20IetfPoly1305 => {
+                let k32 = ss_arr32_from(key)
+                std.crypto.chacha20_poly1305_seal(k32, nonce, [], plain, mut out)?
+            },
+            _ => {
+                std.crypto.aes_gcm_seal(key, nonce, [], plain, mut out)?
+            },
+        }
+        true
+    } catch {
+        _ => false,
+    }
+    if !ok {
+        fail .BadKey
+    }
+}
+
+priv fn ss_aead_open(p: SsProto, key: [u8], nonce: [u8; 12], sealed: [u8], mut out: std.bytes.Bytes) fails { SsError } {
+    if sealed.len < 16u64 {
+        fail .Truncated
+    }
+    let tmp = std.bytes.Bytes.with_capacity(sealed.len - 16u64)
+    let ok = try {
+        match p {
+            .AeadChaCha20IetfPoly1305 => {
+                let k32 = ss_arr32_from(key)
+                std.crypto.chacha20_poly1305_open(k32, nonce, [], sealed, mut tmp)?
+            },
+            _ => {
+                std.crypto.aes_gcm_open(key, nonce, [], sealed, mut tmp)?
+            },
+        }
+        true
+    } catch {
+        _ => false,
+    }
+    if !ok {
+        fail .BadTag
+    }
+    out.push_bytes(tmp.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Local AES-ECB (128/256) for Shadowsocks 2022 UDP separate headers
+// ---------------------------------------------------------------------------
+
+const SS_AES_SBOX: [u8; 256] = [
+    0x63u8, 0x7cu8, 0x77u8, 0x7bu8, 0xf2u8, 0x6bu8, 0x6fu8, 0xc5u8, 0x30u8, 0x01u8, 0x67u8, 0x2bu8, 0xfeu8, 0xd7u8, 0xabu8, 0x76u8,
+    0xcau8, 0x82u8, 0xc9u8, 0x7du8, 0xfau8, 0x59u8, 0x47u8, 0xf0u8, 0xadu8, 0xd4u8, 0xa2u8, 0xafu8, 0x9cu8, 0xa4u8, 0x72u8, 0xc0u8,
+    0xb7u8, 0xfdu8, 0x93u8, 0x26u8, 0x36u8, 0x3fu8, 0xf7u8, 0xccu8, 0x34u8, 0xa5u8, 0xe5u8, 0xf1u8, 0x71u8, 0xd8u8, 0x31u8, 0x15u8,
+    0x04u8, 0xc7u8, 0x23u8, 0xc3u8, 0x18u8, 0x96u8, 0x05u8, 0x9au8, 0x07u8, 0x12u8, 0x80u8, 0xe2u8, 0xebu8, 0x27u8, 0xb2u8, 0x75u8,
+    0x09u8, 0x83u8, 0x2cu8, 0x1au8, 0x1bu8, 0x6eu8, 0x5au8, 0xa0u8, 0x52u8, 0x3bu8, 0xd6u8, 0xb3u8, 0x29u8, 0xe3u8, 0x2fu8, 0x84u8,
+    0x53u8, 0xd1u8, 0x00u8, 0xedu8, 0x20u8, 0xfcu8, 0xb1u8, 0x5bu8, 0x6au8, 0xcbu8, 0xbeu8, 0x39u8, 0x4au8, 0x4cu8, 0x58u8, 0xcfu8,
+    0xd0u8, 0xefu8, 0xaau8, 0xfbu8, 0x43u8, 0x4du8, 0x33u8, 0x85u8, 0x45u8, 0xf9u8, 0x02u8, 0x7fu8, 0x50u8, 0x3cu8, 0x9fu8, 0xa8u8,
+    0x51u8, 0xa3u8, 0x40u8, 0x8fu8, 0x92u8, 0x9du8, 0x38u8, 0xf5u8, 0xbcu8, 0xb6u8, 0xdau8, 0x21u8, 0x10u8, 0xffu8, 0xf3u8, 0xd2u8,
+    0xcdu8, 0x0cu8, 0x13u8, 0xecu8, 0x5fu8, 0x97u8, 0x44u8, 0x17u8, 0xc4u8, 0xa7u8, 0x7eu8, 0x3du8, 0x64u8, 0x5du8, 0x19u8, 0x73u8,
+    0x60u8, 0x81u8, 0x4fu8, 0xdcu8, 0x22u8, 0x2au8, 0x90u8, 0x88u8, 0x46u8, 0xeeu8, 0xb8u8, 0x14u8, 0xdeu8, 0x5eu8, 0x0bu8, 0xdbu8,
+    0xe0u8, 0x32u8, 0x3au8, 0x0au8, 0x49u8, 0x06u8, 0x24u8, 0x5cu8, 0xc2u8, 0xd3u8, 0xacu8, 0x62u8, 0x91u8, 0x95u8, 0xe4u8, 0x79u8,
+    0xe7u8, 0xc8u8, 0x37u8, 0x6du8, 0x8du8, 0xd5u8, 0x4eu8, 0xa9u8, 0x6cu8, 0x56u8, 0xf4u8, 0xeau8, 0x65u8, 0x7au8, 0xaeu8, 0x08u8,
+    0xbau8, 0x78u8, 0x25u8, 0x2eu8, 0x1cu8, 0xa6u8, 0xb4u8, 0xc6u8, 0xe8u8, 0xddu8, 0x74u8, 0x1fu8, 0x4bu8, 0xbdu8, 0x8bu8, 0x8au8,
+    0x70u8, 0x3eu8, 0xb5u8, 0x66u8, 0x48u8, 0x03u8, 0xf6u8, 0x0eu8, 0x61u8, 0x35u8, 0x57u8, 0xb9u8, 0x86u8, 0xc1u8, 0x1du8, 0x9eu8,
+    0xe1u8, 0xf8u8, 0x98u8, 0x11u8, 0x69u8, 0xd9u8, 0x8eu8, 0x94u8, 0x9bu8, 0x1eu8, 0x87u8, 0xe9u8, 0xceu8, 0x55u8, 0x28u8, 0xdfu8,
+    0x8cu8, 0xa1u8, 0x89u8, 0x0du8, 0xbfu8, 0xe6u8, 0x42u8, 0x68u8, 0x41u8, 0x99u8, 0x2du8, 0x0fu8, 0xb0u8, 0x54u8, 0xbbu8, 0x16u8,
+]
+
+const SS_AES_INV_SBOX: [u8; 256] = [
+    0x52u8, 0x09u8, 0x6au8, 0xd5u8, 0x30u8, 0x36u8, 0xa5u8, 0x38u8, 0xbfu8, 0x40u8, 0xa3u8, 0x9eu8, 0x81u8, 0xf3u8, 0xd7u8, 0xfbu8,
+    0x7cu8, 0xe3u8, 0x39u8, 0x82u8, 0x9bu8, 0x2fu8, 0xffu8, 0x87u8, 0x34u8, 0x8eu8, 0x43u8, 0x44u8, 0xc4u8, 0xdeu8, 0xe9u8, 0xcbu8,
+    0x54u8, 0x7bu8, 0x94u8, 0x32u8, 0xa6u8, 0xc2u8, 0x23u8, 0x3du8, 0xeeu8, 0x4cu8, 0x95u8, 0x0bu8, 0x42u8, 0xfau8, 0xc3u8, 0x4eu8,
+    0x08u8, 0x2eu8, 0xa1u8, 0x66u8, 0x28u8, 0xd9u8, 0x24u8, 0xb2u8, 0x76u8, 0x5bu8, 0xa2u8, 0x49u8, 0x6du8, 0x8bu8, 0xd1u8, 0x25u8,
+    0x72u8, 0xf8u8, 0xf6u8, 0x64u8, 0x86u8, 0x68u8, 0x98u8, 0x16u8, 0xd4u8, 0xa4u8, 0x5cu8, 0xccu8, 0x5du8, 0x65u8, 0xb6u8, 0x92u8,
+    0x6cu8, 0x70u8, 0x48u8, 0x50u8, 0xfdu8, 0xedu8, 0xb9u8, 0xdau8, 0x5eu8, 0x15u8, 0x46u8, 0x57u8, 0xa7u8, 0x8du8, 0x9du8, 0x84u8,
+    0x90u8, 0xd8u8, 0xabu8, 0x00u8, 0x8cu8, 0xbcu8, 0xd3u8, 0x0au8, 0xf7u8, 0xe4u8, 0x58u8, 0x05u8, 0xb8u8, 0xb3u8, 0x45u8, 0x06u8,
+    0xd0u8, 0x2cu8, 0x1eu8, 0x8fu8, 0xcau8, 0x3fu8, 0x0fu8, 0x02u8, 0xc1u8, 0xafu8, 0xbdu8, 0x03u8, 0x01u8, 0x13u8, 0x8au8, 0x6bu8,
+    0x3au8, 0x91u8, 0x11u8, 0x41u8, 0x4fu8, 0x67u8, 0xdcu8, 0xeau8, 0x97u8, 0xf2u8, 0xcfu8, 0xceu8, 0xf0u8, 0xb4u8, 0xe6u8, 0x73u8,
+    0x96u8, 0xacu8, 0x74u8, 0x22u8, 0xe7u8, 0xadu8, 0x35u8, 0x85u8, 0xe2u8, 0xf9u8, 0x37u8, 0xe8u8, 0x1cu8, 0x75u8, 0xdfu8, 0x6eu8,
+    0x47u8, 0xf1u8, 0x1au8, 0x71u8, 0x1du8, 0x29u8, 0xc5u8, 0x89u8, 0x6fu8, 0xb7u8, 0x62u8, 0x0eu8, 0xaau8, 0x18u8, 0xbeu8, 0x1bu8,
+    0xfcu8, 0x56u8, 0x3eu8, 0x4bu8, 0xc6u8, 0xd2u8, 0x79u8, 0x20u8, 0x9au8, 0xdbu8, 0xc0u8, 0xfeu8, 0x78u8, 0xcdu8, 0x5au8, 0xf4u8,
+    0x1fu8, 0xddu8, 0xa8u8, 0x33u8, 0x88u8, 0x07u8, 0xc7u8, 0x31u8, 0xb1u8, 0x12u8, 0x10u8, 0x59u8, 0x27u8, 0x80u8, 0xecu8, 0x5fu8,
+    0x60u8, 0x51u8, 0x7fu8, 0xa9u8, 0x19u8, 0xb5u8, 0x4au8, 0x0du8, 0x2du8, 0xe5u8, 0x7au8, 0x9fu8, 0x93u8, 0xc9u8, 0x9cu8, 0xefu8,
+    0xa0u8, 0xe0u8, 0x3bu8, 0x4du8, 0xaeu8, 0x2au8, 0xf5u8, 0xb0u8, 0xc8u8, 0xebu8, 0xbbu8, 0x3cu8, 0x83u8, 0x53u8, 0x99u8, 0x61u8,
+    0x17u8, 0x2bu8, 0x04u8, 0x7eu8, 0xbau8, 0x77u8, 0xd6u8, 0x26u8, 0xe1u8, 0x69u8, 0x14u8, 0x63u8, 0x55u8, 0x21u8, 0x0cu8, 0x7du8,
+]
+
+const SS_AES_RCON: [u8; 10] = [0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x10u8, 0x20u8, 0x40u8, 0x80u8, 0x1bu8, 0x36u8]
+
+priv fn ss_xtime(x: u8) -> u8 {
+    let hi = (x >> 7u8) & 1u8
+    let s = x << 1u8
+    if hi == 1u8 { s ^ 0x1bu8 } else { s }
+}
+
+priv fn ss_aes_expand_key(key: [u8], rounds: u64) -> [u8; 240] {
+    let nk = key.len / 4u64
+    let total_words = 4u64 * (rounds + 1u64)
+    let rk: [u8; 240] = [0u8; 240]
+    for i in 0..key.len {
+        rk[i] = key[i]
+    }
+    let word_i = nk
+    while word_i < total_words {
+        let cur = word_i * 4u64
+        let prev = (word_i - 1u64) * 4u64
+        let back = (word_i - nk) * 4u64
+        let t0 = rk[prev]
+        let t1 = rk[prev + 1u64]
+        let t2 = rk[prev + 2u64]
+        let t3 = rk[prev + 3u64]
+        if (word_i % nk) == 0u64 {
+            let r = (word_i / nk) - 1u64
+            let w0 = rk[back] ^ SS_AES_SBOX[t1.to_u64()] ^ SS_AES_RCON[r]
+            let w1 = rk[back + 1u64] ^ SS_AES_SBOX[t2.to_u64()]
+            let w2 = rk[back + 2u64] ^ SS_AES_SBOX[t3.to_u64()]
+            let w3 = rk[back + 3u64] ^ SS_AES_SBOX[t0.to_u64()]
+            rk[cur] = w0
+            rk[cur + 1u64] = w1
+            rk[cur + 2u64] = w2
+            rk[cur + 3u64] = w3
+        } else if nk > 6u64 && (word_i % nk) == 4u64 {
+            let w0 = rk[back] ^ SS_AES_SBOX[t0.to_u64()]
+            let w1 = rk[back + 1u64] ^ SS_AES_SBOX[t1.to_u64()]
+            let w2 = rk[back + 2u64] ^ SS_AES_SBOX[t2.to_u64()]
+            let w3 = rk[back + 3u64] ^ SS_AES_SBOX[t3.to_u64()]
+            rk[cur] = w0
+            rk[cur + 1u64] = w1
+            rk[cur + 2u64] = w2
+            rk[cur + 3u64] = w3
+        } else {
+            let w0 = rk[back] ^ t0
+            let w1 = rk[back + 1u64] ^ t1
+            let w2 = rk[back + 2u64] ^ t2
+            let w3 = rk[back + 3u64] ^ t3
+            rk[cur] = w0
+            rk[cur + 1u64] = w1
+            rk[cur + 2u64] = w2
+            rk[cur + 3u64] = w3
+        }
+        word_i += 1u64
+    }
+    rk
+}
+
+priv fn ss_aes_mix_column(mut st: [u8; 16], c: u64) {
+    let a0 = st[c]
+    let a1 = st[c + 1u64]
+    let a2 = st[c + 2u64]
+    let a3 = st[c + 3u64]
+    let xr = a0 ^ a1 ^ a2 ^ a3
+    st[c] = a0 ^ xr ^ ss_xtime(a0 ^ a1)
+    st[c + 1u64] = a1 ^ xr ^ ss_xtime(a1 ^ a2)
+    st[c + 2u64] = a2 ^ xr ^ ss_xtime(a2 ^ a3)
+    st[c + 3u64] = a3 ^ xr ^ ss_xtime(a3 ^ a0)
+}
+
+priv fn ss_aes_inv_mix_columns(mut st: [u8; 16]) {
+    for col in 0..4u64 {
+        let c = col * 4u64
+        let u = ss_xtime(ss_xtime(st[c] ^ st[c + 2u64]))
+        let v = ss_xtime(ss_xtime(st[c + 1u64] ^ st[c + 3u64]))
+        st[c] = st[c] ^ u
+        st[c + 2u64] = st[c + 2u64] ^ u
+        st[c + 1u64] = st[c + 1u64] ^ v
+        st[c + 3u64] = st[c + 3u64] ^ v
+    }
+    for col in 0..4u64 {
+        ss_aes_mix_column(mut st, col * 4u64)
+    }
+}
+
+priv fn ss_aes_encrypt_block(key: [u8], block: [u8; 16]) -> [u8; 16] {
+    let nr: u64 = if key.len == 32u64 { 14u64 } else { 10u64 }
+    let rk = ss_aes_expand_key(key, nr)
+    let st: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 {
+        st[i] = block[i] ^ rk[i]
+    }
+    for round in 1..=nr {
+        let s: [u8; 16] = [0u8; 16]
+        for i in 0..16u64 {
+            s[i] = SS_AES_SBOX[st[i].to_u64()]
+        }
+        let sh: [u8; 16] = [
+            s[0], s[5], s[10], s[15],
+            s[4], s[9], s[14], s[3],
+            s[8], s[13], s[2], s[7],
+            s[12], s[1], s[6], s[11],
+        ]
+        for i in 0..16u64 {
+            st[i] = sh[i]
+        }
+        if round < nr {
+            for col in 0..4u64 {
+                ss_aes_mix_column(mut st, col * 4u64)
+            }
+        }
+        let off = round * 16u64
+        for i in 0..16u64 {
+            st[i] = st[i] ^ rk[off + i]
+        }
+    }
+    st
+}
+
+priv fn ss_aes_decrypt_block(key: [u8], block: [u8; 16]) -> [u8; 16] {
+    let nr: u64 = if key.len == 32u64 { 14u64 } else { 10u64 }
+    let rk = ss_aes_expand_key(key, nr)
+    let st: [u8; 16] = [0u8; 16]
+    let off0 = nr * 16u64
+    for i in 0..16u64 {
+        st[i] = block[i] ^ rk[off0 + i]
+    }
+    for step in 1..=nr {
+        let s: [u8; 16] = [0u8; 16]
+        for i in 0..16u64 {
+            s[i] = st[i]
+        }
+        // InvShiftRows
+        st[0] = s[0]
+        st[1] = s[13]
+        st[2] = s[10]
+        st[3] = s[7]
+        st[4] = s[4]
+        st[5] = s[1]
+        st[6] = s[14]
+        st[7] = s[11]
+        st[8] = s[8]
+        st[9] = s[5]
+        st[10] = s[2]
+        st[11] = s[15]
+        st[12] = s[12]
+        st[13] = s[9]
+        st[14] = s[6]
+        st[15] = s[3]
+        // InvSubBytes
+        for i in 0..16u64 {
+            st[i] = SS_AES_INV_SBOX[st[i].to_u64()]
+        }
+        let r = nr - step
+        let off = r * 16u64
+        for i in 0..16u64 {
+            st[i] = st[i] ^ rk[off + i]
+        }
+        if step < nr {
+            ss_aes_inv_mix_columns(mut st)
+        }
+    }
+    st
+}
+
+priv fn ss_aes_ecb_encrypt(p: SsProto, key: [u8], block: [u8; 16]) -> [u8; 16] {
+    match p {
+        .Ss2022Aes128Gcm => ss_aes_encrypt_block(key, block),
+        .Ss2022Aes256Gcm => ss_aes_encrypt_block(key, block),
+        _ => block,
+    }
+}
+
+priv fn ss_aes_ecb_decrypt(p: SsProto, key: [u8], block: [u8; 16]) -> [u8; 16] {
+    match p {
+        .Ss2022Aes128Gcm => ss_aes_decrypt_block(key, block),
+        .Ss2022Aes256Gcm => ss_aes_decrypt_block(key, block),
+        _ => block,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TCP client
+// ---------------------------------------------------------------------------
+
+pub struct SsTcpClient {
+    proto: SsProto,
+    key: Vec<u8>,
+    key_len: u64,
+    enc_started: bool,
+    enc_salt: Vec<u8>,
+    enc_subkey: Vec<u8>,
+    enc_nonce: u64,
+    dec_started: bool,
+    dec_subkey: Vec<u8>,
+    dec_nonce: u64,
+    dec_buf: std.bytes.Bytes,
+    dec_header_done: bool,
+    dec_next_len: u64,
+    dec_reading_payload: bool,
+    req_salt: Vec<u8>,
+    timestamp: u64,
+}
+
+pub fn SsTcpClient.new(proto: SsProto, password: str, rand_bytes: [u8]) -> SsTcpClient fails { SsError } {
+    let key_len = ss_key_len(proto)
+    let key = if is_ss2022(proto) {
+        ss_parse_psk(password, key_len)?
+    } else {
+        ss_classic_master(password, key_len)?
+    }
+    SsTcpClient {
+        proto: proto,
+        key: key,
+        key_len: key_len,
+        enc_started: false,
+        enc_salt: [],
+        enc_subkey: [],
+        enc_nonce: 0u64,
+        dec_started: false,
+        dec_subkey: [],
+        dec_nonce: 0u64,
+        dec_buf: std.bytes.Bytes.new(),
+        dec_header_done: false,
+        dec_next_len: 0u64,
+        dec_reading_payload: false,
+        req_salt: [],
+        timestamp: 0u64,
+    }
+}
+
+// Pin the unix timestamp used for outgoing 2022 headers and incoming
+// timestamp validation (0 restores std.sys.Clock wall time).
+pub fn SsTcpClient.set_timestamp(mut c: SsTcpClient, unix_sec: u64) {
+    c.timestamp = unix_sec
+}
+
+priv fn ss_tcp_encode_classic(mut c: SsTcpClient, payload: [u8], rand_bytes: [u8], mut out: std.bytes.Bytes) fails { SsError } {
+    if !c.enc_started {
+        if rand_bytes.len < c.key_len {
+            fail .Truncated
+        }
+        let salt = ss_copy_range(rand_bytes, 0u64, c.key_len)
+        let sub = ss_classic_subkey(c.key.view_of(), salt.view_of(), c.key_len)?
+        out.push_bytes(salt.view_of())
+        c.enc_salt = salt
+        c.enc_subkey = sub
+        c.enc_nonce = 0u64
+        c.enc_started = true
+    }
+    let off = 0u64
+    while off < payload.len {
+        let rem = payload.len - off
+        let n = if rem > 0x3fffu64 { 0x3fffu64 } else { rem }
+        let len2: [u8; 2] = [((n >> 8u64) & 0xffu64).to_u8(), (n & 0xffu64).to_u8()]
+        let nl = ss_le_nonce(c.enc_nonce)
+        ss_aead_seal(c.proto, c.enc_subkey.view_of(), nl, len2, mut out)?
+        c.enc_nonce = c.enc_nonce.wrapping_add(1u64)
+        let np = ss_le_nonce(c.enc_nonce)
+        ss_aead_seal(c.proto, c.enc_subkey.view_of(), np, payload[off..off + n], mut out)?
+        c.enc_nonce = c.enc_nonce.wrapping_add(1u64)
+        off += n
+    }
+}
+
+priv fn ss_tcp_encode_2022_chunks(mut c: SsTcpClient, payload: [u8], mut out: std.bytes.Bytes) fails { SsError } {
+    let off = 0u64
+    while off < payload.len {
+        let rem = payload.len - off
+        let n = if rem > 65535u64 { 65535u64 } else { rem }
+        let len2: [u8; 2] = [((n >> 8u64) & 0xffu64).to_u8(), (n & 0xffu64).to_u8()]
+        let nl = ss_le_nonce(c.enc_nonce)
+        ss_aead_seal(c.proto, c.enc_subkey.view_of(), nl, len2, mut out)?
+        c.enc_nonce = c.enc_nonce.wrapping_add(1u64)
+        let np = ss_le_nonce(c.enc_nonce)
+        ss_aead_seal(c.proto, c.enc_subkey.view_of(), np, payload[off..off + n], mut out)?
+        c.enc_nonce = c.enc_nonce.wrapping_add(1u64)
+        off += n
+    }
+}
+
+priv fn ss_tcp_encode_2022_first(mut c: SsTcpClient, addr_wire: [u8], initial: [u8], rand_bytes: [u8], mut out: std.bytes.Bytes) needs { std.sys.Clock } fails { SsError } {
+    if rand_bytes.len < c.key_len {
+        fail .Truncated
+    }
+    if addr_wire.len == 0u64 || addr_wire.len > 300u64 {
+        fail .BadHeader
+    }
+    let salt = ss_copy_range(rand_bytes, 0u64, c.key_len)
+    let sub = ss2022_subkey(c.key.view_of(), salt.view_of(), c.key_len)
+    let now = ss_effective_now(c.timestamp)
+    let pad_seed = if rand_bytes.len > 32u64 { rand_bytes[32u64] } else { rand_bytes[0u64] }
+    let pad_len: u64 = if initial.len == 0u64 {
+        1u64 + (pad_seed % 32u8).to_u64()
+    } else {
+        0u64
+    }
+    let base = addr_wire.len + 2u64 + pad_len
+    if base > 65535u64 {
+        fail .TooLarge
+    }
+    let max_init = 65535u64 - base
+    let init_n = if initial.len > max_init { max_init } else { initial.len }
+    let var_len = base + init_n
+    if var_len > 65535u64 {
+        fail .TooLarge
+    }
+    let fixed: [u8; 11] = [0u8; 11]
+    std.bytes.store_u64_be_slice(mut fixed, 1u64, now)
+    std.bytes.store_u16_be_slice(mut fixed, 9u64, var_len.to_u16())
+    out.push_bytes(salt.view_of())
+    c.req_salt = ss_copy_range(salt.view_of(), 0u64, c.key_len)
+    c.enc_salt = salt
+    c.enc_subkey = sub
+    c.enc_nonce = 0u64
+    let n0 = ss_le_nonce(0u64)
+    ss_aead_seal(c.proto, c.enc_subkey.view_of(), n0, fixed, mut out)?
+    let var = std.bytes.Bytes.with_capacity(var_len)
+    var.push_bytes(addr_wire)
+    var.push_u16_be(pad_len.to_u16())
+    let pi = 0u64
+    while pi < pad_len {
+        let pidx = if pi + 32u64 < rand_bytes.len { pi + 32u64 } else { pi % rand_bytes.len }
+        var.push_byte(rand_bytes[pidx])
+        pi += 1u64
+    }
+    if init_n > 0u64 {
+        var.push_bytes(initial[0..init_n])
+    }
+    let n1 = ss_le_nonce(1u64)
+    ss_aead_seal(c.proto, c.enc_subkey.view_of(), n1, var.view_of(), mut out)?
+    c.enc_nonce = 2u64
+    c.enc_started = true
+    if init_n < initial.len {
+        ss_tcp_encode_2022_chunks(mut c, initial[init_n..initial.len], mut out)?
+    }
+}
+
+// Classic AEAD: `payload` is opaque application bytes (conventionally the
+// first frame begins with the SOCKS5 target address). Shadowsocks 2022: the
+// first call's `payload` must begin with the SOCKS5 target address
+// (ATYP + address + port) followed by initial payload data; use
+// encode_with_target to supply the address and data separately.
+pub fn SsTcpClient.encode(mut c: SsTcpClient, payload: [u8], rand_bytes: [u8]) -> Vec<u8> needs { std.sys.Clock } fails { SsError } {
+    let out = std.bytes.Bytes.with_capacity(payload.len + 256u64)
+    if is_ss2022(c.proto) {
+        if !c.enc_started {
+            if payload.len == 0u64 {
+                fail .BadHeader
+            }
+            let addr_len = match ss_socks5_addr_len(payload, 0u64) {
+                Option.Some(n) => n,
+                Option.None => fail .BadHeader,
+            }
+            let addr = ss_copy_range(payload, 0u64, addr_len)
+            let initial = ss_copy_range(payload, addr_len, payload.len)
+            ss_tcp_encode_2022_first(mut c, addr.view_of(), initial.view_of(), rand_bytes, mut out)?
+        } else {
+            ss_tcp_encode_2022_chunks(mut c, payload, mut out)?
+        }
+    } else {
+        ss_tcp_encode_classic(mut c, payload, rand_bytes, mut out)?
+    }
+    out.into_vec()
+}
+
+// Explicit variant for 2022: `addr_wire` is the SOCKS5 target address bytes,
+// `payload` is application data only.
+pub fn SsTcpClient.encode_with_target(mut c: SsTcpClient, addr_wire: [u8], payload: [u8], rand_bytes: [u8]) -> Vec<u8> needs { std.sys.Clock } fails { SsError } {
+    let out = std.bytes.Bytes.with_capacity(payload.len + addr_wire.len + 256u64)
+    if is_ss2022(c.proto) {
+        if !c.enc_started {
+            match ss_socks5_addr_len(addr_wire, 0u64) {
+                Option.Some(n) => {
+                    if n != addr_wire.len {
+                        fail .BadHeader
+                    }
+                },
+                Option.None => fail .BadHeader,
+            }
+            ss_tcp_encode_2022_first(mut c, addr_wire, payload, rand_bytes, mut out)?
+        } else {
+            ss_tcp_encode_2022_chunks(mut c, payload, mut out)?
+        }
+    } else {
+        let combined = std.bytes.Bytes.with_capacity(addr_wire.len + payload.len)
+        combined.push_bytes(addr_wire)
+        combined.push_bytes(payload)
+        ss_tcp_encode_classic(mut c, combined.view_of(), rand_bytes, mut out)?
+    }
+    out.into_vec()
+}
+
+priv fn ss_tcp_decode_classic_step(mut c: SsTcpClient, mut out: std.bytes.Bytes) -> bool fails { SsError } {
+    let any = false
+    if !c.dec_started {
+        if c.dec_buf.len() < c.key_len {
+            return false
+        }
+        let salt = {
+            let bv = c.dec_buf.view_of()
+            ss_copy_range(bv, 0u64, c.key_len)
+        }
+        c.dec_subkey = ss_classic_subkey(c.key.view_of(), salt.view_of(), c.key_len)?
+        c.dec_buf.consume(c.key_len)
+        c.dec_started = true
+        c.dec_nonce = 0u64
+        any = true
+    }
+    loop {
+        if c.dec_reading_payload {
+            let need = c.dec_next_len + 16u64
+            if c.dec_buf.len() < need {
+                break
+            }
+            let sealed = {
+                let bv = c.dec_buf.view_of()
+                ss_copy_range(bv, 0u64, need)
+            }
+            let np = ss_le_nonce(c.dec_nonce)
+            ss_aead_open(c.proto, c.dec_subkey.view_of(), np, sealed.view_of(), mut out)?
+            c.dec_nonce = c.dec_nonce.wrapping_add(1u64)
+            c.dec_buf.consume(need)
+            c.dec_reading_payload = false
+            c.dec_next_len = 0u64
+            any = true
+        } else {
+            if c.dec_buf.len() < 18u64 {
+                break
+            }
+            let sealed = {
+                let bv = c.dec_buf.view_of()
+                ss_copy_range(bv, 0u64, 18u64)
+            }
+            let len_plain = std.bytes.Bytes.with_capacity(2u64)
+            let nl = ss_le_nonce(c.dec_nonce)
+            ss_aead_open(c.proto, c.dec_subkey.view_of(), nl, sealed.view_of(), mut len_plain)?
+            c.dec_nonce = c.dec_nonce.wrapping_add(1u64)
+            let lv = len_plain.view_of()
+            let raw = std.bytes.load_u16_be(lv, 0u64)
+            if (raw & 0xc000u16) != 0u16 {
+                fail .BadHeader
+            }
+            c.dec_buf.consume(18u64)
+            c.dec_next_len = (raw & 0x3fffu16).to_u64()
+            c.dec_reading_payload = true
+            any = true
+        }
+    }
+    any
+}
+
+priv fn ss_tcp_decode_2022_step(mut c: SsTcpClient, mut out: std.bytes.Bytes) -> bool needs { std.sys.Clock } fails { SsError } {
+    let any = false
+    if !c.dec_started {
+        if c.dec_buf.len() < c.key_len {
+            return false
+        }
+        let salt = {
+            let bv = c.dec_buf.view_of()
+            ss_copy_range(bv, 0u64, c.key_len)
+        }
+        c.dec_subkey = ss2022_subkey(c.key.view_of(), salt.view_of(), c.key_len)
+        c.dec_buf.consume(c.key_len)
+        c.dec_started = true
+        c.dec_nonce = 0u64
+        c.dec_header_done = false
+        c.dec_reading_payload = false
+        any = true
+    }
+    if !c.dec_header_done {
+        let plain_len = c.key_len + 11u64
+        let sealed_need = plain_len + 16u64
+        if c.dec_buf.len() < sealed_need {
+            return any
+        }
+        let sealed = {
+            let bv = c.dec_buf.view_of()
+            ss_copy_range(bv, 0u64, sealed_need)
+        }
+        let hdr = std.bytes.Bytes.with_capacity(plain_len)
+        let n0 = ss_le_nonce(c.dec_nonce)
+        ss_aead_open(c.proto, c.dec_subkey.view_of(), n0, sealed.view_of(), mut hdr)?
+        c.dec_nonce = c.dec_nonce.wrapping_add(1u64)
+        c.dec_buf.consume(sealed_need)
+        let hv = hdr.view_of()
+        if hv[0] != 1u8 {
+            fail .BadHeader
+        }
+        let ts = std.bytes.load_u64_be(hv, 1u64)
+        let now = ss_effective_now(c.timestamp)
+        if !ss_timestamp_ok(ts, now) {
+            fail .BadTimestamp
+        }
+        if c.req_salt.len() != c.key_len {
+            fail .BadSalt
+        }
+        let rs = hv[9u64..9u64 + c.key_len]
+        if !std.crypto.ct_eq(rs, c.req_salt.view_of()) {
+            fail .BadSalt
+        }
+        let len_off = 9u64 + c.key_len
+        c.dec_next_len = std.bytes.load_u16_be(hv, len_off).to_u64()
+        c.dec_reading_payload = true
+        c.dec_header_done = true
+        any = true
+    }
+    loop {
+        if c.dec_reading_payload {
+            let need = c.dec_next_len + 16u64
+            if c.dec_buf.len() < need {
+                break
+            }
+            let sealed = {
+                let bv = c.dec_buf.view_of()
+                ss_copy_range(bv, 0u64, need)
+            }
+            let np = ss_le_nonce(c.dec_nonce)
+            ss_aead_open(c.proto, c.dec_subkey.view_of(), np, sealed.view_of(), mut out)?
+            c.dec_nonce = c.dec_nonce.wrapping_add(1u64)
+            c.dec_buf.consume(need)
+            c.dec_reading_payload = false
+            any = true
+        } else {
+            if c.dec_buf.len() < 18u64 {
+                break
+            }
+            let sealed = {
+                let bv = c.dec_buf.view_of()
+                ss_copy_range(bv, 0u64, 18u64)
+            }
+            let len_plain = std.bytes.Bytes.with_capacity(2u64)
+            let nl = ss_le_nonce(c.dec_nonce)
+            ss_aead_open(c.proto, c.dec_subkey.view_of(), nl, sealed.view_of(), mut len_plain)?
+            c.dec_nonce = c.dec_nonce.wrapping_add(1u64)
+            let lv = len_plain.view_of()
+            c.dec_next_len = std.bytes.load_u16_be(lv, 0u64).to_u64()
+            c.dec_buf.consume(18u64)
+            c.dec_reading_payload = true
+            any = true
+        }
+    }
+    any
+}
+
+pub fn SsTcpClient.decode(mut c: SsTcpClient, data: [u8], mut out: std.bytes.Bytes) needs { std.sys.Clock } fails { SsError } {
+    if data.len > 0u64 {
+        c.dec_buf.push_bytes(data)
+    }
+    loop {
+        let progressed = if is_ss2022(c.proto) {
+            ss_tcp_decode_2022_step(mut c, mut out)?
+        } else {
+            ss_tcp_decode_classic_step(mut c, mut out)?
+        }
+        if !progressed {
+            break
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UDP client
+// ---------------------------------------------------------------------------
+
+pub struct SsUdpClient {
+    proto: SsProto,
+    key: Vec<u8>,
+    key_len: u64,
+    client_sid: Vec<u8>,
+    packet_id: u64,
+    // Per-server-session replay table (SS2022 UDP): parallel arrays bounded by
+    // SS_UDP_MAX_SERVER_SESSIONS and only aged out after the 60s NAT timeout.
+    server_sids: Vec<Vec<u8>>,
+    server_max_pids: Vec<u64>,
+    server_windows: Vec<u64>,
+    server_last_seens: Vec<u64>,
+    timestamp: u64,
+}
+
+const SS_UDP_MAX_SERVER_SESSIONS: u64 = 16u64
+const SS_UDP_SERVER_SESSION_TTL: u64 = 60u64
+
+pub fn SsUdpClient.new(proto: SsProto, password: str, rand_bytes: [u8]) -> SsUdpClient fails { SsError } {
+    let key_len = ss_key_len(proto)
+    let key = if is_ss2022(proto) {
+        ss_parse_psk(password, key_len)?
+    } else {
+        ss_classic_master(password, key_len)?
+    }
+    let sid: Vec<u8> = if is_ss2022(proto) {
+        if rand_bytes.len < 8u64 {
+            fail .Truncated
+        }
+        ss_copy_range(rand_bytes, 0u64, 8u64)
+    } else {
+        []
+    }
+    SsUdpClient {
+        proto: proto,
+        key: key,
+        key_len: key_len,
+        client_sid: sid,
+        packet_id: 0u64,
+        server_sids: [],
+        server_max_pids: [],
+        server_windows: [],
+        server_last_seens: [],
+        timestamp: 0u64,
+    }
+}
+
+pub fn SsUdpClient.set_timestamp(mut c: SsUdpClient, unix_sec: u64) {
+    c.timestamp = unix_sec
+}
+
+priv fn ss_udp_classic_encrypt(mut c: SsUdpClient, payload: [u8], rand_bytes: [u8]) -> Vec<u8> fails { SsError } {
+    if rand_bytes.len < c.key_len {
+        fail .Truncated
+    }
+    let salt = ss_copy_range(rand_bytes, 0u64, c.key_len)
+    let sub = ss_classic_subkey(c.key.view_of(), salt.view_of(), c.key_len)?
+    let out = std.bytes.Bytes.with_capacity(c.key_len + payload.len + 16u64)
+    out.push_bytes(salt.view_of())
+    let nonce: [u8; 12] = [0u8; 12]
+    ss_aead_seal(c.proto, sub.view_of(), nonce, payload, mut out)?
+    out.into_vec()
+}
+
+priv fn ss_udp_2022_encrypt_with_target(mut c: SsUdpClient, addr_wire: [u8], payload: [u8]) -> Vec<u8> needs { std.sys.Clock } fails { SsError } {
+    if addr_wire.len == 0u64 || addr_wire.len > 300u64 {
+        fail .BadHeader
+    }
+    let now = ss_effective_now(c.timestamp)
+    let sep_plain: [u8; 16] = [0u8; 16]
+    for i in 0..8u64 {
+        sep_plain[i] = c.client_sid[i]
+    }
+    std.bytes.store_u64_be_slice(mut sep_plain, 8u64, c.packet_id)
+    let esep = ss_aes_ecb_encrypt(c.proto, c.key.view_of(), sep_plain)
+    let sub = ss2022_subkey(c.key.view_of(), c.client_sid.view_of(), c.key_len)
+    let nonce: [u8; 12] = [0u8; 12]
+    for i in 0..12u64 {
+        nonce[i] = sep_plain[4u64 + i]
+    }
+    let body = std.bytes.Bytes.with_capacity(1u64 + 8u64 + 2u64 + addr_wire.len + payload.len)
+    body.push_byte(0u8)
+    body.push_u64_be(now)
+    body.push_u16_be(0u16)
+    body.push_bytes(addr_wire)
+    body.push_bytes(payload)
+    let out = std.bytes.Bytes.with_capacity(16u64 + body.len() + 16u64)
+    out.push_bytes(esep)
+    ss_aead_seal(c.proto, sub.view_of(), nonce, body.view_of(), mut out)?
+    c.packet_id = c.packet_id.wrapping_add(1u64)
+    out.into_vec()
+}
+
+// Classic AEAD: `payload` is sealed verbatim (caller prepends the SOCKS5
+// target address, or use encrypt_with_target). Shadowsocks 2022: `payload`
+// must begin with the SOCKS5 target address, which is moved into the 2022
+// main header; the rest becomes the UDP payload.
+pub fn SsUdpClient.encrypt(mut c: SsUdpClient, payload: [u8], rand_bytes: [u8]) -> Vec<u8> needs { std.sys.Clock } fails { SsError } {
+    if is_ss2022(c.proto) {
+        if payload.len == 0u64 {
+            fail .BadHeader
+        }
+        let addr_len = match ss_socks5_addr_len(payload, 0u64) {
+            Option.Some(n) => n,
+            Option.None => fail .BadHeader,
+        }
+        let addr = ss_copy_range(payload, 0u64, addr_len)
+        let data = ss_copy_range(payload, addr_len, payload.len)
+        ss_udp_2022_encrypt_with_target(mut c, addr.view_of(), data.view_of())?
+    } else {
+        ss_udp_classic_encrypt(mut c, payload, rand_bytes)?
+    }
+}
+
+pub fn SsUdpClient.encrypt_with_target(mut c: SsUdpClient, target_wire: [u8], payload: [u8], rand_bytes: [u8]) -> Vec<u8> needs { std.sys.Clock } fails { SsError } {
+    if is_ss2022(c.proto) {
+        match ss_socks5_addr_len(target_wire, 0u64) {
+            Option.Some(n) => {
+                if n != target_wire.len {
+                    fail .BadHeader
+                }
+            },
+            Option.None => fail .BadHeader,
+        }
+        ss_udp_2022_encrypt_with_target(mut c, target_wire, payload)?
+    } else {
+        let combined = std.bytes.Bytes.with_capacity(target_wire.len + payload.len)
+        combined.push_bytes(target_wire)
+        combined.push_bytes(payload)
+        ss_udp_classic_encrypt(mut c, combined.view_of(), rand_bytes)?
+    }
+}
+
+priv fn ss_udp_accept_server_packet(mut c: SsUdpClient, ssid: [u8], pid: u64, now_sec: u64) -> bool {
+    let found: u64 = c.server_sids.len()
+    let i = 0u64
+    while i < c.server_sids.len() {
+        if c.server_sids[i].len() == ssid.len && std.crypto.ct_eq(c.server_sids[i].view_of(), ssid) {
+            found = i
+            break
+        }
+        i += 1u64
+    }
+    if found < c.server_sids.len() {
+        let max_pid = c.server_max_pids[found]
+        let win = c.server_windows[found]
+        if pid > max_pid {
+            let shift = pid - max_pid
+            let new_win = if shift >= 64u64 { 1u64 } else { (win << shift) | 1u64 }
+            c.server_max_pids[found] = pid
+            c.server_windows[found] = new_win
+            c.server_last_seens[found] = now_sec
+            return true
+        }
+        let diff = max_pid - pid
+        if diff >= 64u64 {
+            return false
+        }
+        let bit = 1u64 << diff
+        if (win & bit) != 0u64 {
+            return false
+        }
+        c.server_windows[found] = win | bit
+        c.server_last_seens[found] = now_sec
+        return true
+    }
+    if c.server_sids.len() >= SS_UDP_MAX_SERVER_SESSIONS {
+        // Only evict entries strictly older than the NAT timeout; never drop
+        // fresh sessions (that would reopen their replay windows).
+        let keep_sids: Vec<Vec<u8>> = []
+        let keep_max: Vec<u64> = []
+        let keep_win: Vec<u64> = []
+        let keep_seen: Vec<u64> = []
+        for j in 0..c.server_sids.len() {
+            let ls = c.server_last_seens[j]
+            let expired = now_sec > ls && (now_sec - ls) > SS_UDP_SERVER_SESSION_TTL
+            if !expired {
+                keep_sids.push(ss_copy_range(c.server_sids[j].view_of(), 0u64, 8u64))
+                keep_max.push(c.server_max_pids[j])
+                keep_win.push(c.server_windows[j])
+                keep_seen.push(ls)
+            }
+        }
+        c.server_sids = keep_sids
+        c.server_max_pids = keep_max
+        c.server_windows = keep_win
+        c.server_last_seens = keep_seen
+        if c.server_sids.len() >= SS_UDP_MAX_SERVER_SESSIONS {
+            return false
+        }
+    }
+    c.server_sids.push(ss_copy_range(ssid, 0u64, 8u64))
+    c.server_max_pids.push(pid)
+    c.server_windows.push(1u64)
+    c.server_last_seens.push(now_sec)
+    true
+}
+
+priv fn ss_udp_classic_decrypt(mut c: SsUdpClient, packet: [u8], mut out: std.bytes.Bytes) fails { SsError } {
+    if packet.len < c.key_len + 16u64 {
+        fail .Truncated
+    }
+    let salt = ss_copy_range(packet, 0u64, c.key_len)
+    let sub = ss_classic_subkey(c.key.view_of(), salt.view_of(), c.key_len)?
+    let sealed = ss_copy_range(packet, c.key_len, packet.len)
+    let tmp = std.bytes.Bytes.with_capacity(packet.len - c.key_len - 16u64)
+    let nonce: [u8; 12] = [0u8; 12]
+    ss_aead_open(c.proto, sub.view_of(), nonce, sealed.view_of(), mut tmp)?
+    let tv = tmp.view_of()
+    match ss_socks5_addr_len(tv, 0u64) {
+        Option.Some(al) => {
+            if al <= tv.len {
+                if al < tv.len {
+                    out.push_bytes(tv[al..tv.len])
+                }
+            } else {
+                out.push_bytes(tv)
+            }
+        },
+        Option.None => out.push_bytes(tv),
+    }
+}
+
+priv fn ss_udp_2022_decrypt(mut c: SsUdpClient, packet: [u8], mut out: std.bytes.Bytes) needs { std.sys.Clock } fails { SsError } {
+    if packet.len < 32u64 {
+        fail .Truncated
+    }
+    let sep_enc = ss_arr16_from(packet[0u64..16u64])
+    let sep_plain = ss_aes_ecb_decrypt(c.proto, c.key.view_of(), sep_enc)
+    let ssid = ss_copy_range(sep_plain, 0u64, 8u64)
+    let pid = std.bytes.load_u64_be(sep_plain, 8u64)
+    if std.crypto.ct_eq(ssid.view_of(), c.client_sid.view_of()) {
+        fail .BadHeader
+    }
+    let sub = ss2022_subkey(c.key.view_of(), ssid.view_of(), c.key_len)
+    let nonce: [u8; 12] = [0u8; 12]
+    for i in 0..12u64 {
+        nonce[i] = sep_plain[4u64 + i]
+    }
+    let sealed = ss_copy_range(packet, 16u64, packet.len)
+    let body = std.bytes.Bytes.with_capacity(packet.len - 32u64)
+    ss_aead_open(c.proto, sub.view_of(), nonce, sealed.view_of(), mut body)?
+    let bv = body.view_of()
+    if bv.len < 19u64 {
+        fail .BadHeader
+    }
+    if bv[0] != 1u8 {
+        fail .BadHeader
+    }
+    let ts = std.bytes.load_u64_be(bv, 1u64)
+    let now = ss_effective_now(c.timestamp)
+    if !ss_timestamp_ok(ts, now) {
+        fail .BadTimestamp
+    }
+    let csid_in = bv[9u64..17u64]
+    if !std.crypto.ct_eq(csid_in, c.client_sid.view_of()) {
+        fail .BadHeader
+    }
+    let pad_len = std.bytes.load_u16_be(bv, 17u64).to_u64()
+    let addr_at = 19u64 + pad_len
+    if addr_at >= bv.len {
+        fail .BadHeader
+    }
+    let addr_len = match ss_socks5_addr_len(bv, addr_at) {
+        Option.Some(n) => n,
+        Option.None => fail .BadHeader,
+    }
+    let payload_at = addr_at + addr_len
+    if payload_at > bv.len {
+        fail .BadHeader
+    }
+    if !ss_udp_accept_server_packet(mut c, ssid.view_of(), pid, now) {
+        fail .BadHeader
+    }
+    if payload_at < bv.len {
+        out.push_bytes(bv[payload_at..bv.len])
+    }
+}
+
+// Appends the application payload to `out`. Shadowsocks 2022 validates the
+// server main header, timestamp, embedded client session ID, address and
+// replay window, and strips the address. Classic AEAD strips a leading valid
+// SOCKS5 address from the decrypted plaintext when one is present.
+pub fn SsUdpClient.decrypt(mut c: SsUdpClient, packet: [u8], mut out: std.bytes.Bytes) needs { std.sys.Clock } fails { SsError } {
+    if is_ss2022(c.proto) {
+        ss_udp_2022_decrypt(mut c, packet, mut out)?
+    } else {
+        ss_udp_classic_decrypt(mut c, packet, mut out)?
+    }
+}
+
+// One-shot stateless UDP helper for health probes. `target_wire` is the
+// SOCKS5 address of the destination and `payload` is application data.
+pub fn ss_udp_encrypt_once(proto: SsProto, password: str, target_wire: [u8], payload: [u8], rand_bytes: [u8]) -> Vec<u8> needs { std.sys.Clock } fails { SsError } {
+    let c = SsUdpClient.new(proto, password, rand_bytes)?
+    c.encrypt_with_target(target_wire, payload, rand_bytes)?
+}

@@ -1,0 +1,1143 @@
+namespace bcore
+
+// ---------------------------------------------------------------------------
+// Worker A test helpers (prefixed ts_ to avoid collisions in the shared bcore namespace)
+// ---------------------------------------------------------------------------
+
+priv fn ts_v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> TargetAddr {
+    TargetAddr { host: .V4 { addr: std.sys.Ipv4Addr.from_octets([a, b, c, d]) }, port: port }
+}
+
+priv fn ts_dom(name: str, port: u16) -> TargetAddr {
+    TargetAddr { host: .Domain { name: name.clone() }, port: port }
+}
+
+priv fn ts_v6(ip: std.sys.Ipv6Addr, port: u16) -> TargetAddr {
+    TargetAddr { host: .V6 { addr: ip }, port: port }
+}
+
+priv fn ts_trojan_error_name(e: TrojanError) -> str {
+    match e {
+        .BadHash => "BadHash",
+        .BadCommand => "BadCommand",
+        .Truncated => "Truncated",
+        .BadAddress => "BadAddress",
+        .PayloadTooLarge => "PayloadTooLarge",
+    }
+}
+
+priv fn ts_trojan_req_tag(buf: [u8], pw: str) -> str {
+    try {
+        let _ = decode_trojan_request(buf, pw)?
+        "Ok"
+    } catch {
+        err => ts_trojan_error_name(err),
+    }
+}
+
+priv fn ts_trojan_udp_tag(buf: [u8]) -> str {
+    try {
+        let _ = decode_trojan_udp_packet(buf)?
+        "Ok"
+    } catch {
+        err => ts_trojan_error_name(err),
+    }
+}
+
+priv fn ts_socks_error_name(e: SocksError) -> str {
+    match e {
+        .Truncated => "Truncated",
+        .BadVersion => "BadVersion",
+        .BadAtyp => "BadAtyp",
+        .BadDomain => "BadDomain",
+        .UnsupportedAuth => "UnsupportedAuth",
+        .AuthFailed => "AuthFailed",
+        .UnsupportedCmd => "UnsupportedCmd",
+        .BadReserved => "BadReserved",
+        .BadReply => "BadReply",
+    }
+}
+
+priv fn ts_socks_addr_tag(buf: [u8]) -> str {
+    try {
+        let _ = decode_socks5_addr(buf)?
+        "Ok"
+    } catch {
+        err => ts_socks_error_name(err),
+    }
+}
+
+priv fn ts_socks_udp_tag(buf: [u8]) -> str {
+    try {
+        let _ = decode_socks5_udp_datagram(buf)?
+        "Ok"
+    } catch {
+        err => ts_socks_error_name(err),
+    }
+}
+
+priv fn ts_step_needmore(s: Socks5Step) -> bool {
+    match s {
+        .NeedMore => true,
+        _ => false,
+    }
+}
+
+priv fn ts_http_needmore(p: HttpConnectParse) -> bool {
+    match p {
+        .NeedMore => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Trojan password hashing
+// ---------------------------------------------------------------------------
+
+test "trojan password sha224 hex and constant-time hash validation" {
+    // Reference vectors computed with Python:
+    // hashlib.sha224(b"password").hexdigest()
+    assert trojan_password_hex("password") == "d63dc919e201d7bc4c825630d2cf25fdc93d4b2f0d46706d29038d01"
+    // hashlib.sha224(b"").hexdigest()
+    assert trojan_password_hex("") == "d14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f"
+    // hashlib.sha224("密码".encode("utf-8")).hexdigest()
+    assert trojan_password_hex("密码") == "1b38e8ba576f53bb071297a79992bd9dd18ea3a74c0a7fb1cd7fa710"
+
+    let h = trojan_password_hash("password")
+    assert h.len == 56
+    let expected: [u8] = "d63dc919e201d7bc4c825630d2cf25fdc93d4b2f0d46706d29038d01"
+    for i in 0..56u64 {
+        assert h[i] == expected[i]
+    }
+    assert validate_trojan_hash(expected, "password")
+
+    // Extra bytes after the 56-byte hash must be ignored by validation.
+    let longer = std.bytes.Bytes.with_capacity(64u64)
+    longer.push_bytes(h)
+    longer.push_str("\r\n")
+    assert validate_trojan_hash(longer.view_of(), "password")
+
+    let expected_slice: [u8] = expected
+    assert !validate_trojan_hash(expected_slice[0..55u64], "password")
+    assert !validate_trojan_hash(expected_slice[0..0u64], "password")
+    assert !validate_trojan_hash(expected, "wrong")
+    assert !validate_trojan_hash(expected, "")
+
+    let wrong = std.bytes.Bytes.with_capacity(56u64)
+    wrong.push_bytes(h)
+    let wv = wrong.slice_mut(0u64, 1u64)
+    wv[0] = wv[0] ^ 0x01u8
+    assert !validate_trojan_hash(wrong.view_of(), "password")
+
+    // Protocol mandates lowercase hex ASCII; uppercase must be rejected.
+    let upper: [u8] = "D63DC919E201D7BC4C825630D2CF25FDC93D4B2F0D46706D29038D01"
+    assert !validate_trojan_hash(upper, "password")
+}
+
+// ---------------------------------------------------------------------------
+// Trojan TCP / UDP ASSOCIATE request framing
+// ---------------------------------------------------------------------------
+
+test "trojan request encode decode roundtrip ipv4 ipv6 domain" {
+    let pw = "password"
+    let payload = std.bytes.of_str("hello-trojan")
+
+    // IPv4 CONNECT: 56 hash + 2 CRLF + 1 cmd + 7 addr + 2 CRLF + 12 payload = 80
+    let out4 = std.bytes.Bytes.with_capacity(128u64)
+    encode_trojan_request(pw, TROJAN_CMD_CONNECT, ts_v4(93u8, 184u8, 216u8, 34u8, 443u16), payload.view_of(), mut out4)
+    let v4 = out4.view_of()
+    assert v4.len == 80u64
+    assert v4[56] == 13u8 && v4[57] == 10u8
+    assert v4[58] == TROJAN_CMD_CONNECT
+    assert v4[59] == 0x01u8
+    assert v4[60] == 93u8 && v4[63] == 34u8
+    assert std.bytes.load_u16_be(v4, 64u64) == 443u16
+    assert v4[66] == 13u8 && v4[67] == 10u8
+    // Hash ASCII starts with "d6" = 0x64 0x36
+    assert std.bytes.load_u16_be(v4, 0u64) == 0x6436u16
+    let req4 = decode_trojan_request(v4, pw)?
+    assert req4.cmd == TROJAN_CMD_CONNECT
+    assert req4.payload_from == 68u64
+    assert req4.payload_len == 12u64
+    assert req4.consumed == 80u64
+    assert std.text.from_utf8_slice(v4[req4.payload_from..req4.payload_from + req4.payload_len])? == "hello-trojan"
+    assert req4.target.port == 443u16
+    match req4.target.host {
+        .V4 { addr } => assert addr.octets() == [93u8, 184u8, 216u8, 34u8],
+        _ => assert false,
+    }
+
+    // Domain CONNECT with empty payload: 56 + 2 + 1 + 15 + 2 = 76
+    let outd = std.bytes.Bytes.with_capacity(128u64)
+    encode_trojan_request(pw, TROJAN_CMD_CONNECT, ts_dom("example.com", 8443u16), [], mut outd)
+    let vd = outd.view_of()
+    assert vd.len == 76u64
+    assert vd[59] == 0x03u8 && vd[60] == 11u8
+    let reqd = decode_trojan_request(vd, pw)?
+    assert reqd.cmd == TROJAN_CMD_CONNECT
+    assert reqd.payload_from == 76u64
+    assert reqd.payload_len == 0u64
+    assert reqd.consumed == 76u64
+    assert reqd.target.port == 8443u16
+    match reqd.target.host {
+        .Domain { name } => assert name == "example.com",
+        _ => assert false,
+    }
+
+    // IPv6 UDP ASSOCIATE: 56 + 2 + 1 + 19 + 2 + 3 = 83
+    let out6 = std.bytes.Bytes.with_capacity(128u64)
+    let ip6 = std.sys.Ipv6Addr.parse("2001:db8::1")?
+    let udp_payload = std.bytes.of_str("dns")
+    encode_trojan_request(pw, TROJAN_CMD_UDP_ASSOCIATE, ts_v6(ip6, 53u16), udp_payload.view_of(), mut out6)
+    let v6 = out6.view_of()
+    assert v6.len == 83u64
+    assert v6[58] == TROJAN_CMD_UDP_ASSOCIATE && v6[59] == 0x04u8
+    assert std.bytes.load_u16_be(v6, 76u64) == 53u16
+    let req6 = decode_trojan_request(v6, pw)?
+    assert req6.cmd == TROJAN_CMD_UDP_ASSOCIATE
+    assert req6.payload_from == 80u64
+    assert req6.payload_len == 3u64
+    assert req6.consumed == 83u64
+    assert std.text.from_utf8_slice(v6[80u64..83u64])? == "dns"
+    assert req6.target.port == 53u16
+    match req6.target.host {
+        .V6 { addr } => assert addr.text() == "2001:db8::1",
+        _ => assert false,
+    }
+}
+
+test "trojan request decode rejects truncation bad hash cmd framing and address" {
+    let good = std.bytes.Bytes.with_capacity(128u64)
+    let payload = std.bytes.of_str("xyz")
+    encode_trojan_request("password", TROJAN_CMD_CONNECT, ts_v4(1u8, 2u8, 3u8, 4u8, 80u16), payload.view_of(), mut good)
+    let gv = good.view_of()
+    assert gv.len == 71u64 // 56 + 2 + 1 + 7 + 2 + 3
+
+    assert ts_trojan_req_tag(gv[0u64..0u64], "password") == "Truncated"
+    assert ts_trojan_req_tag(gv[0u64..55u64], "password") == "Truncated"
+    // Hash is complete and valid, but header CRLF/cmd/address/terminator pieces are missing.
+    assert ts_trojan_req_tag(gv[0u64..56u64], "password") == "Truncated"
+    assert ts_trojan_req_tag(gv[0u64..57u64], "password") == "Truncated"
+    assert ts_trojan_req_tag(gv[0u64..58u64], "password") == "Truncated"
+    assert ts_trojan_req_tag(gv[0u64..59u64], "password") == "Truncated"
+    assert ts_trojan_req_tag(gv[0u64..66u64], "password") == "Truncated"
+    assert ts_trojan_req_tag(gv[0u64..67u64], "password") == "Truncated"
+    // Frame cut exactly before payload is a valid empty-payload request.
+    assert ts_trojan_req_tag(gv[0u64..68u64], "password") == "Ok"
+
+    // Wrong password / modified hash byte.
+    assert ts_trojan_req_tag(gv, "wrong") == "BadHash"
+    let bad_hash = std.bytes.Bytes.with_capacity(128u64)
+    bad_hash.push_bytes(gv)
+    let bh = bad_hash.slice_mut(10u64, 11u64)
+    bh[0] = bh[0] ^ 0x20u8
+    assert ts_trojan_req_tag(bad_hash.view_of(), "password") == "BadHash"
+
+    // Wrong CRLF between hash and cmd.
+    let bad_crlf = std.bytes.Bytes.with_capacity(128u64)
+    bad_crlf.push_bytes(gv)
+    let bc = bad_crlf.slice_mut(56u64, 58u64)
+    bc[0] = 88u8
+    bc[1] = 88u8
+    assert ts_trojan_req_tag(bad_crlf.view_of(), "password") == "BadHash"
+
+    // Bad command bytes (0x02 / 0x00), including the unsupported 0x02 value.
+    let bad_cmd = std.bytes.Bytes.with_capacity(128u64)
+    bad_cmd.push_bytes(gv)
+    let cmd_s = bad_cmd.slice_mut(58u64, 59u64)
+    cmd_s[0] = 0x02u8
+    assert ts_trojan_req_tag(bad_cmd.view_of(), "password") == "BadCommand"
+    let cmd_s2 = bad_cmd.slice_mut(58u64, 59u64)
+    cmd_s2[0] = 0x00u8
+    assert ts_trojan_req_tag(bad_cmd.view_of(), "password") == "BadCommand"
+
+    // Wrong second CRLF (address terminator).
+    let bad_end = std.bytes.Bytes.with_capacity(128u64)
+    bad_end.push_bytes(gv)
+    let be = bad_end.slice_mut(66u64, 68u64)
+    be[0] = 88u8
+    be[1] = 88u8
+    assert ts_trojan_req_tag(bad_end.view_of(), "password") == "BadAddress"
+
+    // Build a valid prefix through cmd so malformed addresses can be tested directly.
+    let h = trojan_password_hash("password")
+    let hdr = std.bytes.Bytes.with_capacity(64u64)
+    hdr.push_bytes(h)
+    hdr.push_str("\r\n")
+    hdr.push_byte(TROJAN_CMD_CONNECT)
+
+    // Unsupported ATYP.
+    let bad_atyp = std.bytes.Bytes.with_capacity(64u64)
+    bad_atyp.push_bytes(hdr.view_of())
+    bad_atyp.push_byte(0x05u8)
+    bad_atyp.push_u16_be(80u16)
+    bad_atyp.push_str("\r\n")
+    assert ts_trojan_req_tag(bad_atyp.view_of(), "password") == "BadAddress"
+
+    // Zero-length domain.
+    let bad_dom = std.bytes.Bytes.with_capacity(64u64)
+    bad_dom.push_bytes(hdr.view_of())
+    bad_dom.push_byte(0x03u8)
+    bad_dom.push_byte(0x00u8)
+    bad_dom.push_u16_be(80u16)
+    bad_dom.push_str("\r\n")
+    assert ts_trojan_req_tag(bad_dom.view_of(), "password") == "BadAddress"
+
+    // Domain length prefix longer than available bytes -> truncation.
+    let trunc_dom = std.bytes.Bytes.with_capacity(64u64)
+    trunc_dom.push_bytes(hdr.view_of())
+    trunc_dom.push_byte(0x03u8)
+    trunc_dom.push_byte(0x05u8)
+    trunc_dom.push_str("ab")
+    assert ts_trojan_req_tag(trunc_dom.view_of(), "password") == "Truncated"
+
+    // Invalid UTF-8 domain -> BadAddress.
+    let bad_utf8 = std.bytes.Bytes.with_capacity(64u64)
+    bad_utf8.push_bytes(hdr.view_of())
+    bad_utf8.push_byte(0x03u8)
+    bad_utf8.push_byte(0x01u8)
+    bad_utf8.push_byte(0xffu8)
+    bad_utf8.push_u16_be(80u16)
+    bad_utf8.push_str("\r\n")
+    assert ts_trojan_req_tag(bad_utf8.view_of(), "password") == "BadAddress"
+}
+
+// ---------------------------------------------------------------------------
+// Trojan UDP framing
+// ---------------------------------------------------------------------------
+
+test "trojan udp packet framing roundtrip and multi-packet buffer" {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let p1 = std.bytes.of_str("query-one")
+    encode_trojan_udp_packet(ts_v4(8u8, 8u8, 8u8, 8u8, 53u16), p1.view_of(), mut out)
+    let v1 = out.view_of()
+    // IPv4 addr (7) + length (2) + CRLF (2) + 9 payload = 20
+    assert v1.len == 20u64
+    assert v1[0] == 0x01u8 && v1[1] == 8u8 && v1[4] == 8u8
+    assert std.bytes.load_u16_be(v1, 5u64) == 53u16
+    assert std.bytes.load_u16_be(v1, 7u64) == 9u16
+    assert v1[9] == 13u8 && v1[10] == 10u8
+    assert std.text.from_utf8_slice(v1[11u64..20u64])? == "query-one"
+
+    let p2 = std.bytes.of_str("two")
+    encode_trojan_udp_packet(ts_dom("example.org", 5353u16), p2.view_of(), mut out)
+    let p3: [u8] = []
+    encode_trojan_udp_packet(ts_v6(std.sys.Ipv6Addr.parse("::1")?, 443u16), p3, mut out)
+
+    let allv = out.view_of()
+    // packet1 20 + packet2 (15 addr + 4 + 3 = 22? 1+1+11+2=15, +4+3=22) + packet3 (19+4=23) = 65
+    assert allv.len == 65u64
+
+    let pk1 = decode_trojan_udp_packet(allv)?
+    assert pk1.consumed == 20u64
+    assert pk1.payload.len() == 9u64
+    assert std.text.from_utf8_slice(pk1.payload.view_of())? == "query-one"
+    assert pk1.target.port == 53u16
+    match pk1.target.host {
+        .V4 { addr } => assert addr.text() == "8.8.8.8",
+        _ => assert false,
+    }
+
+    let pk2 = decode_trojan_udp_packet(allv[20u64..allv.len])?
+    assert pk2.consumed == 22u64
+    assert pk2.payload.len() == 3u64
+    assert std.text.from_utf8_slice(pk2.payload.view_of())? == "two"
+    assert pk2.target.port == 5353u16
+    match pk2.target.host {
+        .Domain { name } => assert name == "example.org",
+        _ => assert false,
+    }
+
+    let off3 = 20u64 + 22u64
+    let pk3 = decode_trojan_udp_packet(allv[off3..allv.len])?
+    assert pk3.consumed == 23u64
+    assert off3 + pk3.consumed == allv.len
+    assert pk3.payload.len() == 0u64
+    assert pk3.target.port == 443u16
+    match pk3.target.host {
+        .V6 { addr } => assert addr.text() == "::1",
+        _ => assert false,
+    }
+}
+
+test "trojan udp packet errors and payload size bounds" {
+    // Oversized payload (> 65535) writes nothing at all.
+    let big: Vec<u8> = Vec.filled(65536u64, 0x61u8)
+    let out_big = std.bytes.Bytes.with_capacity(70000u64)
+    out_big.push_str("keep")
+    encode_trojan_udp_packet(ts_v4(1u8, 1u8, 1u8, 1u8, 53u16), big.view_of(), mut out_big)
+    let ob = out_big.view_of()
+    assert ob.len == 4u64
+    assert std.text.from_utf8_slice(ob)? == "keep"
+
+    // Exact maximum payload 65535 encodes and decodes.
+    let maxp: Vec<u8> = Vec.filled(65535u64, 0x62u8)
+    let out_max = std.bytes.Bytes.with_capacity(70000u64)
+    encode_trojan_udp_packet(ts_v4(1u8, 1u8, 1u8, 1u8, 53u16), maxp.view_of(), mut out_max)
+    let mv = out_max.view_of()
+    assert mv.len == 65546u64
+    assert std.bytes.load_u16_be(mv, 7u64) == 65535u16
+    let pk = decode_trojan_udp_packet(mv)?
+    assert pk.consumed == 65546u64
+    assert pk.payload.len() == 65535u64
+    assert pk.payload.byte(0u64) == 0x62u8 && pk.payload.byte(65534u64) == 0x62u8
+
+    // Decode errors.
+    assert ts_trojan_udp_tag([]) == "Truncated"
+    let b1 = std.bytes.Bytes.with_capacity(32u64)
+    b1.push_byte(0x01u8)
+    b1.push_byte(8u8)
+    b1.push_byte(8u8)
+    b1.push_byte(8u8)
+    assert ts_trojan_udp_tag(b1.view_of()) == "Truncated"
+
+    let b2 = std.bytes.Bytes.with_capacity(32u64)
+    encode_socks5_addr(ts_v4(8u8, 8u8, 8u8, 8u8, 53u16), mut b2)
+    b2.push_byte(0x00u8)
+    b2.push_byte(0x01u8)
+    assert ts_trojan_udp_tag(b2.view_of()) == "Truncated"
+
+    // Length field exceeds available payload bytes.
+    let b3 = std.bytes.Bytes.with_capacity(32u64)
+    encode_socks5_addr(ts_v4(8u8, 8u8, 8u8, 8u8, 53u16), mut b3)
+    b3.push_u16_be(5u16)
+    b3.push_str("\r\n")
+    b3.push_str("abc")
+    assert ts_trojan_udp_tag(b3.view_of()) == "Truncated"
+
+    // Missing CRLF after length field.
+    let b4 = std.bytes.Bytes.with_capacity(32u64)
+    encode_socks5_addr(ts_v4(8u8, 8u8, 8u8, 8u8, 53u16), mut b4)
+    b4.push_u16_be(3u16)
+    b4.push_byte(88u8)
+    b4.push_byte(88u8)
+    b4.push_str("abc")
+    assert ts_trojan_udp_tag(b4.view_of()) == "BadAddress"
+
+    // Bad address ATYP / invalid domain.
+    let b5 = std.bytes.Bytes.with_capacity(16u64)
+    b5.push_byte(0x09u8)
+    b5.push_u16_be(53u16)
+    assert ts_trojan_udp_tag(b5.view_of()) == "BadAddress"
+
+    let b6 = std.bytes.Bytes.with_capacity(16u64)
+    b6.push_byte(0x03u8)
+    b6.push_byte(0x02u8)
+    b6.push_byte(0xffu8)
+    b6.push_byte(0xfeu8)
+    b6.push_u16_be(53u16)
+    b6.push_u16_be(0u16)
+    b6.push_str("\r\n")
+    assert ts_trojan_udp_tag(b6.view_of()) == "BadAddress"
+}
+
+// ---------------------------------------------------------------------------
+// SOCKS5 address codec
+// ---------------------------------------------------------------------------
+
+test "socks5 address encode decode ipv4 ipv6 domain and errors" {
+    // IPv4
+    let b4 = std.bytes.Bytes.with_capacity(32u64)
+    encode_socks5_addr(ts_v4(127u8, 0u8, 0u8, 1u8, 1080u16), mut b4)
+    let v4 = b4.view_of()
+    assert v4.len == 7u64
+    assert v4[0] == 0x01u8 && v4[1] == 127u8 && v4[4] == 1u8
+    assert std.bytes.load_u16_be(v4, 5u64) == 1080u16
+    let dec4 = decode_socks5_addr(v4)?
+    let (d4, c4) = dec4
+    assert c4 == 7u64 && d4.port == 1080u16
+    match d4.host {
+        .V4 { addr } => assert addr.text() == "127.0.0.1",
+        _ => assert false,
+    }
+
+    // Decoding consumes exactly the address even when trailing bytes exist.
+    let trail = std.bytes.Bytes.with_capacity(32u64)
+    trail.push_bytes(v4)
+    trail.push_str("tail")
+    let dec4b = decode_socks5_addr(trail.view_of())?
+    let (_, c4b) = dec4b
+    assert c4b == 7u64
+
+    // Domain (port 0 is allowed)
+    let bd = std.bytes.Bytes.with_capacity(32u64)
+    encode_socks5_addr(ts_dom("a.bc", 0u16), mut bd)
+    let vd = bd.view_of()
+    assert vd.len == 8u64
+    assert vd[0] == 0x03u8 && vd[1] == 4u8
+    assert vd[2] == 97u8 && vd[5] == 99u8
+    assert vd[6] == 0u8 && vd[7] == 0u8
+    let decd = decode_socks5_addr(vd)?
+    let (dd, cd) = decd
+    assert cd == 8u64 && dd.port == 0u16
+    match dd.host {
+        .Domain { name } => assert name == "a.bc",
+        _ => assert false,
+    }
+
+    // IPv6
+    let b6 = std.bytes.Bytes.with_capacity(32u64)
+    encode_socks5_addr(ts_v6(std.sys.Ipv6Addr.parse("2001:db8::1")?, 65535u16), mut b6)
+    let v6 = b6.view_of()
+    assert v6.len == 19u64
+    assert v6[0] == 0x04u8 && v6[1] == 0x20u8 && v6[2] == 0x01u8
+    assert v6[16] == 1u8 && v6[17] == 0xffu8 && v6[18] == 0xffu8
+    let dec6 = decode_socks5_addr(v6)?
+    let (d6, c6) = dec6
+    assert c6 == 19u64 && d6.port == 65535u16
+    match d6.host {
+        .V6 { addr } => assert addr.text() == "2001:db8::1",
+        _ => assert false,
+    }
+
+    // Errors
+    assert ts_socks_addr_tag([]) == "Truncated"
+    assert ts_socks_addr_tag([0x01u8, 1u8, 2u8, 3u8]) == "Truncated"
+    assert ts_socks_addr_tag([0x01u8, 1u8, 2u8, 3u8, 4u8]) == "Truncated"
+    assert ts_socks_addr_tag([0x03u8]) == "Truncated"
+    assert ts_socks_addr_tag([0x03u8, 0u8, 0u8, 80u8]) == "BadDomain"
+    assert ts_socks_addr_tag([0x03u8, 3u8, 97u8, 98u8]) == "Truncated"
+    assert ts_socks_addr_tag([0x03u8, 1u8, 0xffu8, 0u8, 80u8]) == "BadDomain"
+    assert ts_socks_addr_tag([0x04u8, 0u8, 0u8]) == "Truncated"
+    assert ts_socks_addr_tag([0x09u8, 0u8]) == "BadAtyp"
+    assert ts_socks_addr_tag([0x00u8, 0u8]) == "BadAtyp"
+}
+
+// ---------------------------------------------------------------------------
+// SOCKS5 UDP datagram
+// ---------------------------------------------------------------------------
+
+test "socks5 udp datagram encapsulation and errors" {
+    let payload = std.bytes.of_str("dns-payload")
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    encode_socks5_udp_datagram(ts_v4(1u8, 1u8, 1u8, 1u8, 53u16), payload.view_of(), mut out)
+    let v = out.view_of()
+    // 3 header bytes + IPv4 addr 7 + 11 payload = 21
+    assert v.len == 21u64
+    assert v[0] == 0u8 && v[1] == 0u8 && v[2] == 0u8
+    assert v[3] == 0x01u8 && v[4] == 1u8 && v[7] == 1u8
+    assert std.bytes.load_u16_be(v, 8u64) == 53u16
+    assert std.text.from_utf8_slice(v[10u64..21u64])? == "dns-payload"
+    let dg = decode_socks5_udp_datagram(v)?
+    assert dg.frag == 0u8
+    assert dg.payload.len() == 11u64
+    assert std.text.from_utf8_slice(dg.payload.view_of())? == "dns-payload"
+    assert dg.target.port == 53u16
+    match dg.target.host {
+        .V4 { addr } => assert addr.text() == "1.1.1.1",
+        _ => assert false,
+    }
+
+    // Domain with empty payload.
+    let od = std.bytes.Bytes.with_capacity(64u64)
+    encode_socks5_udp_datagram(ts_dom("example.com", 5353u16), [], mut od)
+    let vd = od.view_of()
+    assert vd.len == 18u64 // 3 + (1+1+11+2 = 15)
+    let dgd = decode_socks5_udp_datagram(vd)?
+    assert dgd.frag == 0u8 && dgd.payload.len() == 0u64
+    assert dgd.target.port == 5353u16
+    match dgd.target.host {
+        .Domain { name } => assert name == "example.com",
+        _ => assert false,
+    }
+
+    // IPv6 datagram.
+    let o6 = std.bytes.Bytes.with_capacity(64u64)
+    let p6 = std.bytes.of_str("v6")
+    encode_socks5_udp_datagram(ts_v6(std.sys.Ipv6Addr.parse("::1")?, 443u16), p6.view_of(), mut o6)
+    let v6 = o6.view_of()
+    assert v6.len == 3u64 + 19u64 + 2u64
+    let dg6 = decode_socks5_udp_datagram(v6)?
+    assert std.text.from_utf8_slice(dg6.payload.view_of())? == "v6"
+    match dg6.target.host {
+        .V6 { addr } => assert addr.text() == "::1",
+        _ => assert false,
+    }
+
+    // Errors.
+    assert ts_socks_udp_tag([]) == "Truncated"
+    assert ts_socks_udp_tag([0x00u8, 0u8]) == "Truncated"
+    // RSV must be zero.
+    assert ts_socks_udp_tag([0x01u8, 0u8, 0u8, 0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]) == "BadReserved"
+    // FRAG != 0 is rejected.
+    assert ts_socks_udp_tag([0x00u8, 0u8, 0x01u8, 0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]) == "BadReserved"
+    assert ts_socks_udp_tag([0x00u8, 0u8, 0x00u8]) == "Truncated"
+    assert ts_socks_udp_tag([0x00u8, 0u8, 0x00u8, 0x09u8]) == "BadAtyp"
+    assert ts_socks_udp_tag([0x00u8, 0u8, 0x00u8, 0x03u8, 0x00u8, 0u8, 80u8]) == "BadDomain"
+}
+
+// ---------------------------------------------------------------------------
+// SOCKS5 outbound state machine
+// ---------------------------------------------------------------------------
+
+test "socks5 no-auth connect byte by byte and sticky bytes" {
+    let t = ts_dom("example.com", 443u16)
+    let c = Socks5Client.new(.None)
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    c.start(t, false, mut out)
+    let reqv = out.view_of()
+    // 05 01 00 + ATYP3 + len 11 + domain + port 443 = 3 + 15 = 18
+    assert reqv.len == 18u64
+    assert reqv[0] == 0x05u8 && reqv[1] == 0x01u8 && reqv[2] == 0x00u8
+    assert reqv[3] == 0x03u8 && reqv[4] == 11u8
+    assert std.bytes.load_u16_be(reqv, 16u64) == 443u16
+    assert std.text.from_utf8_slice(reqv[5u64..16u64])? == "example.com"
+
+    // Reply: VER=5 REP=0 RSV=0 ATYP=4 IPv6 ::1 port 1080
+    let reply = std.bytes.Bytes.with_capacity(32u64)
+    reply.push_byte(0x05u8)
+    reply.push_byte(0x00u8)
+    reply.push_byte(0x00u8)
+    reply.push_byte(0x04u8)
+    reply.push_bytes([0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+    reply.push_u16_be(1080u16)
+    let rv = reply.view_of()
+    assert rv.len == 22u64
+
+    let acc = std.bytes.Bytes.with_capacity(64u64)
+    let out2 = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0..rv.len {
+        acc.push_byte(rv[i])
+        let step = c.on_data(acc.view_of(), mut out2)?
+        if i + 1u64 < rv.len {
+            assert ts_step_needmore(step)
+            assert out2.is_empty()
+        } else {
+            match step {
+                .Ready { bound, consumed } => {
+                    assert consumed == 22u64
+                    assert out2.is_empty()
+                    match bound {
+                        .Some(b) => {
+                            assert b.port == 1080u16
+                            match b.host {
+                                .V6 { addr } => assert addr.text() == "::1",
+                                _ => assert false,
+                            }
+                        },
+                        .None => assert false,
+                    }
+                },
+                _ => assert false,
+            }
+        }
+    }
+
+    // Sticky early tunnel bytes after the reply: consumed covers only the reply.
+    let c2 = Socks5Client.new(.None)
+    let out3 = std.bytes.Bytes.with_capacity(32u64)
+    c2.start(ts_v4(1u8, 2u8, 3u8, 4u8, 80u16), false, mut out3)
+    let sticky = std.bytes.Bytes.with_capacity(64u64)
+    sticky.push_bytes(rv)
+    sticky.push_str("EARLY")
+    let out4 = std.bytes.Bytes.with_capacity(16u64)
+    let step2 = c2.on_data(sticky.view_of(), mut out4)?
+    let sv = sticky.view_of()
+    match step2 {
+        .Ready { bound, consumed } => {
+            assert consumed == 22u64
+            match bound {
+                .Some(b) => assert b.port == 1080u16,
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    assert std.text.from_utf8_slice(sv[22u64..27u64])? == "EARLY"
+
+    // Byte-by-byte cumulative feeding with trailing early tunnel bytes appended
+    // to the final cumulative buffer; consumed still covers only the reply.
+    let c3 = Socks5Client.new(.None)
+    let out5 = std.bytes.Bytes.with_capacity(32u64)
+    c3.start(ts_dom("cum.test", 80u16), false, mut out5)
+    let acc3 = std.bytes.Bytes.with_capacity(64u64)
+    let out6 = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0..rv.len {
+        acc3.push_byte(rv[i])
+        if i + 1u64 < rv.len {
+            let st = c3.on_data(acc3.view_of(), mut out6)?
+            assert ts_step_needmore(st)
+        } else {
+            acc3.push_str("NEXT")
+            let st = c3.on_data(acc3.view_of(), mut out6)?
+            match st {
+                .Ready { bound, consumed } => {
+                    assert consumed == 22u64
+                    let av3 = acc3.view_of()
+                    assert std.text.from_utf8_slice(av3[consumed..av3.len])? == "NEXT"
+                    match bound {
+                        .Some(b) => assert b.port == 1080u16,
+                        .None => assert false,
+                    }
+                },
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "socks5 cumulative buffer repeated prefix regression" {
+    let c = Socks5Client.new(.UserPass { username: "u", password: "p" })
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    c.start(ts_v4(1u8, 1u8, 1u8, 1u8, 80u16), false, mut out)
+
+    // Greeting reply: server selects no-auth method 0x00, emits CONNECT request.
+    let acc = std.bytes.Bytes.with_capacity(64u64)
+    acc.push_byte(0x05u8)
+    acc.push_byte(0x00u8)
+    let out2 = std.bytes.Bytes.with_capacity(32u64)
+    let step1 = c.on_data(acc.view_of(), mut out2)?
+    assert ts_step_needmore(step1)
+    let cv = out2.view_of()
+    assert cv.len == 10u64 && cv[0] == 0x05u8 && cv[1] == 0x01u8
+
+    // Append the success reply whose first two bytes (05 00) are identical to
+    // the earlier greeting reply. The cumulative buffer now contains a repeated
+    // prefix: [05 00] [05 00 00 01 01 01 01 01 00 50] (12 bytes total).
+    acc.push_byte(0x05u8)
+    acc.push_byte(0x00u8)
+    acc.push_byte(0x00u8)
+    acc.push_byte(0x01u8)
+    acc.push_byte(1u8)
+    acc.push_byte(1u8)
+    acc.push_byte(1u8)
+    acc.push_byte(1u8)
+    acc.push_byte(0u8)
+    acc.push_byte(80u8)
+    let out3 = std.bytes.Bytes.with_capacity(16u64)
+    let step2 = c.on_data(acc.view_of(), mut out3)?
+    match step2 {
+        .Ready { bound, consumed } => {
+            assert consumed == 12u64
+            assert acc.len() == 12u64
+            match bound {
+                .Some(b) => {
+                    assert b.port == 80u16
+                    match b.host {
+                        .V4 { addr } => assert addr.text() == "1.1.1.1",
+                        _ => assert false,
+                    }
+                },
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    assert out3.is_empty()
+}
+
+test "socks5 username password auth flow stepwise" {
+    let t = ts_v4(10u8, 0u8, 0u8, 5u8, 8080u16)
+    let c = Socks5Client.new(.UserPass { username: "alice", password: "s3cret" })
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    c.start(t, false, mut out)
+    let gv = out.view_of()
+    assert gv.len == 4u64
+    assert gv[0] == 0x05u8 && gv[1] == 0x02u8 && gv[2] == 0x00u8 && gv[3] == 0x02u8
+
+    let acc = std.bytes.Bytes.with_capacity(128u64)
+    let out2 = std.bytes.Bytes.with_capacity(64u64)
+    acc.push_byte(0x05u8)
+    let s1 = c.on_data(acc.view_of(), mut out2)?
+    assert ts_step_needmore(s1) && out2.is_empty()
+    acc.push_byte(0x02u8)
+    let s2 = c.on_data(acc.view_of(), mut out2)?
+    assert ts_step_needmore(s2)
+    let av = out2.view_of()
+    // RFC 1929: 01 ulen "alice" plen "s3cret" = 14 bytes
+    assert av.len == 14u64
+    assert av[0] == 0x01u8 && av[1] == 5u8
+    assert std.text.from_utf8_slice(av[2u64..7u64])? == "alice"
+    assert av[7] == 6u8
+    assert std.text.from_utf8_slice(av[8u64..14u64])? == "s3cret"
+
+    // Auth reply byte by byte, then the CONNECT request is emitted.
+    out2.clear()
+    acc.push_byte(0x01u8)
+    let s3 = c.on_data(acc.view_of(), mut out2)?
+    assert ts_step_needmore(s3) && out2.is_empty()
+    acc.push_byte(0x00u8)
+    let s4 = c.on_data(acc.view_of(), mut out2)?
+    assert ts_step_needmore(s4)
+    let cv = out2.view_of()
+    assert cv.len == 10u64
+    assert cv[0] == 0x05u8 && cv[1] == 0x01u8 && cv[2] == 0x00u8 && cv[3] == 0x01u8
+    assert cv[4] == 10u8 && cv[7] == 5u8
+    assert std.bytes.load_u16_be(cv, 8u64) == 8080u16
+
+    // Server reply byte by byte, cumulative buffer includes greeting+auth+reply.
+    out2.clear()
+    let reply = std.bytes.Bytes.with_capacity(32u64)
+    reply.push_byte(0x05u8)
+    reply.push_byte(0x00u8)
+    reply.push_byte(0x00u8)
+    reply.push_byte(0x01u8)
+    reply.push_bytes([1u8, 2u8, 3u8, 4u8])
+    reply.push_u16_be(9999u16)
+    let rv = reply.view_of()
+    assert rv.len == 10u64
+    for i in 0..rv.len {
+        acc.push_byte(rv[i])
+        let step = c.on_data(acc.view_of(), mut out2)?
+        if i + 1u64 < rv.len {
+            assert ts_step_needmore(step)
+        } else {
+            match step {
+                .Ready { bound, consumed } => {
+                    assert consumed == 14u64
+                    assert acc.len() == 14u64
+                    match bound {
+                        .Some(b) => {
+                            assert b.port == 9999u16
+                            match b.host {
+                                .V4 { addr } => assert addr.text() == "1.2.3.4",
+                                _ => assert false,
+                            }
+                        },
+                        .None => assert false,
+                    }
+                },
+                _ => assert false,
+            }
+        }
+    }
+
+    // Server may select "no authentication" even when user/pass was offered.
+    let c0 = Socks5Client.new(.UserPass { username: "u", password: "p" })
+    let o0 = std.bytes.Bytes.with_capacity(32u64)
+    c0.start(ts_v4(1u8, 1u8, 1u8, 1u8, 80u16), false, mut o0)
+    let acc0 = std.bytes.Bytes.with_capacity(16u64)
+    acc0.push_byte(0x05u8)
+    acc0.push_byte(0x00u8)
+    let out0 = std.bytes.Bytes.with_capacity(32u64)
+    let st0 = c0.on_data(acc0.view_of(), mut out0)?
+    assert ts_step_needmore(st0)
+    let o0v = out0.view_of()
+    assert o0v.len == 10u64 && o0v[0] == 0x05u8 && o0v[1] == 0x01u8
+}
+
+test "socks5 udp associate bound parsing and error paths" {
+    // UDP ASSOCIATE request: 05 03 00 01 00000000 0000 (10 bytes)
+    let c = Socks5Client.new(.None)
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    c.start(ts_v4(0u8, 0u8, 0u8, 0u8, 0u16), true, mut out)
+    let req = out.view_of()
+    assert req.len == 10u64
+    assert req[0] == 0x05u8 && req[1] == 0x03u8 && req[2] == 0x00u8 && req[3] == 0x01u8
+    assert req[4] == 0u8 && req[7] == 0u8 && req[8] == 0u8 && req[9] == 0u8
+
+    // Reply with domain bound address "relay.test": 3 + (1+1+10+2 = 14) = 17
+    let reply = std.bytes.Bytes.with_capacity(64u64)
+    reply.push_byte(0x05u8)
+    reply.push_byte(0x00u8)
+    reply.push_byte(0x00u8)
+    reply.push_byte(0x03u8)
+    reply.push_byte(10u8)
+    reply.push_str("relay.test")
+    reply.push_u16_be(1080u16)
+    let out2 = std.bytes.Bytes.with_capacity(16u64)
+    let step = c.on_data(reply.view_of(), mut out2)?
+    match step {
+        .Ready { bound, consumed } => {
+            assert consumed == 17u64
+            match bound {
+                .Some(b) => {
+                    assert b.port == 1080u16
+                    match b.host {
+                        .Domain { name } => assert name == "relay.test",
+                        _ => assert false,
+                    }
+                },
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    // on_data before start -> BadReply
+    let c_init = Socks5Client.new(.None)
+    let init_tag = try {
+        let oi = std.bytes.Bytes.with_capacity(8u64)
+        let _ = c_init.on_data([0x05u8, 0u8], mut oi)?
+        "Ok"
+    } catch {
+        err => ts_socks_error_name(err),
+    }
+    assert init_tag == "BadReply"
+
+    // on_data after Ready -> BadReply
+    let again_tag = try {
+        let oa = std.bytes.Bytes.with_capacity(8u64)
+        let _ = c.on_data(reply.view_of(), mut oa)?
+        "Ok"
+    } catch {
+        err => ts_socks_error_name(err),
+    }
+    assert again_tag == "BadReply"
+
+    // Greeting bad version.
+    let cg = Socks5Client.new(.UserPass { username: "u", password: "p" })
+    let og = std.bytes.Bytes.with_capacity(16u64)
+    cg.start(ts_v4(1u8, 1u8, 1u8, 1u8, 80u16), false, mut og)
+    let tag_greet_ver = try {
+        let o = std.bytes.Bytes.with_capacity(16u64)
+        let _ = cg.on_data([0x04u8, 0x02u8], mut o)?
+        "Ok"
+    } catch {
+        err => ts_socks_error_name(err),
+    }
+    assert tag_greet_ver == "BadVersion"
+
+    // Greeting selects an unsupported method.
+    let cu = Socks5Client.new(.UserPass { username: "u", password: "p" })
+    let ou = std.bytes.Bytes.with_capacity(16u64)
+    cu.start(ts_v4(1u8, 1u8, 1u8, 1u8, 80u16), false, mut ou)
+    let tag_unsup = try {
+        let o = std.bytes.Bytes.with_capacity(16u64)
+        let _ = cu.on_data([0x05u8, 0xffu8], mut o)?
+        "Ok"
+    } catch {
+        err => ts_socks_error_name(err),
+    }
+    assert tag_unsup == "UnsupportedAuth"
+
+    // Auth reply failure status.
+    let ca = Socks5Client.new(.UserPass { username: "u", password: "p" })
+    let oa = std.bytes.Bytes.with_capacity(16u64)
+    ca.start(ts_v4(1u8, 1u8, 1u8, 1u8, 80u16), false, mut oa)
+    let acca = std.bytes.Bytes.with_capacity(16u64)
+    acca.push_byte(0x05u8)
+    acca.push_byte(0x02u8)
+    let outa = std.bytes.Bytes.with_capacity(16u64)
+    let sa = ca.on_data(acca.view_of(), mut outa)?
+    assert ts_step_needmore(sa)
+    acca.push_byte(0x01u8)
+    acca.push_byte(0x01u8)
+    let tag_auth = try {
+        let o = std.bytes.Bytes.with_capacity(16u64)
+        let _ = ca.on_data(acca.view_of(), mut o)?
+        "Ok"
+    } catch {
+        err => ts_socks_error_name(err),
+    }
+    assert tag_auth == "AuthFailed"
+
+    // Auth reply bad version.
+    let cv = Socks5Client.new(.UserPass { username: "u", password: "p" })
+    let ov = std.bytes.Bytes.with_capacity(16u64)
+    cv.start(ts_v4(1u8, 1u8, 1u8, 1u8, 80u16), false, mut ov)
+    let accv = std.bytes.Bytes.with_capacity(16u64)
+    accv.push_byte(0x05u8)
+    accv.push_byte(0x02u8)
+    let outv = std.bytes.Bytes.with_capacity(16u64)
+    let sv = cv.on_data(accv.view_of(), mut outv)?
+    assert ts_step_needmore(sv)
+    accv.push_byte(0x02u8)
+    accv.push_byte(0x00u8)
+    let tag_auth_ver = try {
+        let o = std.bytes.Bytes.with_capacity(16u64)
+        let _ = cv.on_data(accv.view_of(), mut o)?
+        "Ok"
+    } catch {
+        err => ts_socks_error_name(err),
+    }
+    assert tag_auth_ver == "BadVersion"
+
+    // Reply errors: bad version, bad RSV, bad ATYP, truncated reply -> NeedMore, failure reply.
+    let ce = Socks5Client.new(.None)
+    let oe = std.bytes.Bytes.with_capacity(16u64)
+    ce.start(ts_v4(1u8, 1u8, 1u8, 1u8, 80u16), false, mut oe)
+    let tag_rep_ver = try {
+        let o = std.bytes.Bytes.with_capacity(16u64)
+        let _ = ce.on_data([0x04u8, 0x00u8, 0x00u8, 0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], mut o)?
+        "Ok"
+    } catch {
+        err => ts_socks_error_name(err),
+    }
+    assert tag_rep_ver == "BadVersion"
+
+    let cr = Socks5Client.new(.None)
+    let orv = std.bytes.Bytes.with_capacity(16u64)
+    cr.start(ts_v4(1u8, 1u8, 1u8, 1u8, 80u16), false, mut orv)
+    let tag_rep_rsv = try {
+        let o = std.bytes.Bytes.with_capacity(16u64)
+        let _ = cr.on_data([0x05u8, 0x00u8, 0x01u8, 0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], mut o)?
+        "Ok"
+    } catch {
+        err => ts_socks_error_name(err),
+    }
+    assert tag_rep_rsv == "BadReserved"
+
+    let ct = Socks5Client.new(.None)
+    let ot = std.bytes.Bytes.with_capacity(16u64)
+    ct.start(ts_v4(1u8, 1u8, 1u8, 1u8, 80u16), false, mut ot)
+    let tag_rep_atyp = try {
+        let o = std.bytes.Bytes.with_capacity(16u64)
+        let _ = ct.on_data([0x05u8, 0x00u8, 0x00u8, 0x09u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], mut o)?
+        "Ok"
+    } catch {
+        err => ts_socks_error_name(err),
+    }
+    assert tag_rep_atyp == "BadAtyp"
+
+    let cpart = Socks5Client.new(.None)
+    let opart = std.bytes.Bytes.with_capacity(16u64)
+    cpart.start(ts_v4(1u8, 1u8, 1u8, 1u8, 80u16), false, mut opart)
+    let opart2 = std.bytes.Bytes.with_capacity(16u64)
+    let spart = cpart.on_data([0x05u8, 0x00u8, 0x00u8, 0x01u8, 0u8, 0u8], mut opart2)?
+    assert ts_step_needmore(spart)
+
+    let cfail = Socks5Client.new(.None)
+    let ofail = std.bytes.Bytes.with_capacity(16u64)
+    cfail.start(ts_v4(1u8, 1u8, 1u8, 1u8, 80u16), false, mut ofail)
+    let ofail2 = std.bytes.Bytes.with_capacity(16u64)
+    let sfail = cfail.on_data([0x05u8, 0x05u8, 0x00u8, 0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], mut ofail2)?
+    match sfail {
+        .Failed { rep } => assert rep == 0x05u8,
+        _ => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP CONNECT
+// ---------------------------------------------------------------------------
+
+test "http connect request builder variants and crlf filtering" {
+    let req = build_http_connect_request(ts_dom("example.com", 443u16), "", "", [])
+    let s = std.text.from_utf8_slice(req.view_of())?
+    assert s == "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"
+
+    let req2 = build_http_connect_request(
+        ts_v4(192u8, 0u8, 2u8, 10u8, 8080u16),
+        "user",
+        "pass",
+        ["User-Agent: bcore/1", "X-Test: one", "X-Bad: a\r\nInjected: yes", "X-LF: a\nb", ""],
+    )
+    let s2 = std.text.from_utf8_slice(req2.view_of())?
+    assert s2 == "CONNECT 192.0.2.10:8080 HTTP/1.1\r\nHost: 192.0.2.10:8080\r\nProxy-Authorization: Basic dXNlcjpwYXNz\r\nUser-Agent: bcore/1\r\nX-Test: one\r\n\r\n"
+    assert !s2.contains("Injected")
+    assert !s2.contains("X-Bad")
+    assert !s2.contains("X-LF")
+
+    // IPv6 host is bracketed in both request line and Host header.
+    let ip6 = std.sys.Ipv6Addr.parse("2001:db8::1")?
+    let host6 = http_connect_target_host(ts_v6(ip6, 443u16))
+    assert host6 == "[2001:db8::1]"
+    let req6 = build_http_connect_request(ts_v6(ip6, 443u16), "", "", [])
+    let s6 = std.text.from_utf8_slice(req6.view_of())?
+    assert s6 == "CONNECT [2001:db8::1]:443 HTTP/1.1\r\nHost: [2001:db8::1]:443\r\n\r\n"
+
+    let hostd = http_connect_target_host(ts_dom("d.test", 1u16))
+    assert hostd == "d.test"
+    let host4 = http_connect_target_host(ts_v4(1u8, 2u8, 3u8, 4u8, 1u16))
+    assert host4 == "1.2.3.4"
+
+    // Empty username means no Proxy-Authorization even if password is present.
+    let req3 = build_http_connect_request(ts_dom("x", 80u16), "", "pass", [])
+    let s3 = std.text.from_utf8_slice(req3.view_of())?
+    assert !s3.contains("Proxy-Authorization")
+    assert s3 == "CONNECT x:80 HTTP/1.1\r\nHost: x:80\r\n\r\n"
+
+    // Password may be empty with non-empty username.
+    let req4 = build_http_connect_request(ts_dom("x", 80u16), "user", "", [])
+    let s4 = std.text.from_utf8_slice(req4.view_of())?
+    assert s4.contains("Proxy-Authorization: Basic dXNlcjo=")
+}
+
+test "http connect response parser status consumed partial and malformed" {
+    let head = "HTTP/1.1 200 Connection established\r\nProxy-Agent: test\r\n\r\n"
+    let raw = std.bytes.Bytes.with_capacity(64u64)
+    raw.push_str(head)
+    raw.push_str("EARLY")
+    let v = raw.view_of()
+    let hlen = std.text.len(head)
+    match parse_http_connect_response(v) {
+        .Connected { status, consumed } => {
+            assert status == 200u16
+            assert consumed == hlen
+            assert std.text.from_utf8_slice(v[consumed..v.len])? == "EARLY"
+        },
+        _ => assert false,
+    }
+
+    let min = std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\n")
+    match parse_http_connect_response(min.view_of()) {
+        .Connected { status, consumed } => assert status == 200u16 && consumed == 19u64,
+        _ => assert false,
+    }
+
+    let r204 = std.bytes.of_str("HTTP/1.0 204 No Content\r\n\r\n")
+    match parse_http_connect_response(r204.view_of()) {
+        .Connected { status, consumed } => assert status == 204u16 && consumed == 27u64,
+        _ => assert false,
+    }
+
+    let r299 = std.bytes.of_str("HTTP/1.1 299 Custom\r\nX-A: 1\r\n\r\n")
+    match parse_http_connect_response(r299.view_of()) {
+        .Connected { status, consumed } => {
+            assert status == 299u16
+            assert consumed == std.text.len("HTTP/1.1 299 Custom\r\nX-A: 1\r\n\r\n")
+        },
+        _ => assert false,
+    }
+
+    // Non-2xx statuses are Failed with the parsed status.
+    let f407 = std.bytes.of_str("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\n\r\n")
+    match parse_http_connect_response(f407.view_of()) {
+        .Failed { status } => assert status == 407u16,
+        _ => assert false,
+    }
+    let f302 = std.bytes.of_str("HTTP/1.1 302 Found\r\nLocation: x\r\n\r\n")
+    match parse_http_connect_response(f302.view_of()) {
+        .Failed { status } => assert status == 302u16,
+        _ => assert false,
+    }
+    let f500 = std.bytes.of_str("HTTP/1.0 500 Oops\r\n\r\n")
+    match parse_http_connect_response(f500.view_of()) {
+        .Failed { status } => assert status == 500u16,
+        _ => assert false,
+    }
+
+    // Any strict prefix of a complete header block is NeedMore.
+    let full = "HTTP/1.1 200 Connection established\r\nX: y\r\n\r\n"
+    let fb: [u8] = full
+    for i in 0..fb.len {
+        assert ts_http_needmore(parse_http_connect_response(fb[0..i]))
+    }
+
+    // Malformed status lines -> Failed { status: 0 }.
+    let b1 = std.bytes.of_str("BOGUS\r\n\r\n")
+    match parse_http_connect_response(b1.view_of()) {
+        .Failed { status } => assert status == 0u16,
+        _ => assert false,
+    }
+    let b2 = std.bytes.of_str("HTTP/1.1 abc Bad\r\n\r\n")
+    match parse_http_connect_response(b2.view_of()) {
+        .Failed { status } => assert status == 0u16,
+        _ => assert false,
+    }
+    let b3 = std.bytes.of_str("HTTP/1.1 20 OK\r\n\r\n")
+    match parse_http_connect_response(b3.view_of()) {
+        .Failed { status } => assert status == 0u16,
+        _ => assert false,
+    }
+    let b4 = std.bytes.of_str("HTTP/1.1 2000 X\r\n\r\n")
+    match parse_http_connect_response(b4.view_of()) {
+        .Failed { status } => assert status == 0u16,
+        _ => assert false,
+    }
+    let b5 = std.bytes.of_str("HTTPX 200 OK\r\n\r\n")
+    match parse_http_connect_response(b5.view_of()) {
+        .Failed { status } => assert status == 0u16,
+        _ => assert false,
+    }
+
+    // Header block without terminator up to the cap stays NeedMore; beyond it fails.
+    let cap_ok: Vec<u8> = Vec.filled(65536u64, 0x41u8)
+    assert ts_http_needmore(parse_http_connect_response(cap_ok.view_of()))
+    let cap_bad: Vec<u8> = Vec.filled(65537u64, 0x41u8)
+    match parse_http_connect_response(cap_bad.view_of()) {
+        .Failed { status } => assert status == 0u16,
+        _ => assert false,
+    }
+}

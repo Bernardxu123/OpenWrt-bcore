@@ -218,6 +218,40 @@ pub fn FakeIpPool.default_198_18() -> FakeIpPool {
     FakeIpPool.new(0xc6120000u32, 16u8, 1u32)
 }
 
+pub fn parse_fake_ipv4_cidr(range: str) -> Option<(u32, u8)> {
+    let parts = range.trim().split("/")
+    if parts.len() != 2u64 {
+        return .None
+    }
+    let ip_opt: Option<std.sys.Ipv4Addr> = try {
+        Option.Some(std.sys.Ipv4Addr.parse(parts[0].trim())?)
+    } catch {
+        std.Malformed { at: _ } => Option.None,
+    }
+    let .Some(ip) = ip_opt else { return .None }
+    let prefix_opt: Option<u64> = try {
+        Option.Some(std.num.parse_u64(parts[1].trim())?)
+    } catch {
+        std.Malformed { at: _ } => Option.None,
+        std.Overflow {} => Option.None,
+    }
+    let .Some(prefix) = prefix_opt else { return .None }
+    if prefix > 32u64 {
+        return .None
+    }
+    .Some((ip.bits(), prefix.to_u8()))
+}
+
+pub fn fake_ip_pool_from_range(range: str, ttl: u32) -> FakeIpPool {
+    match parse_fake_ipv4_cidr(range) {
+        .Some((base, prefix)) => {
+            let p = FakeIpPool.new(base, prefix, ttl)
+            if p.span >= 4u32 { p } else { FakeIpPool.new(0xc6120000u32, 16u8, ttl) }
+        },
+        .None => FakeIpPool.new(0xc6120000u32, 16u8, ttl),
+    }
+}
+
 pub fn FakeIpPool.contains_ip(p: FakeIpPool, ip: std.sys.Ipv4Addr) -> bool {
     (ip.bits() & p.mask) == p.base
 }
@@ -369,6 +403,39 @@ priv fn policy_pattern_matches(pattern: str, domain: str, sets: Map<str, RuleSet
         return domain_has_suffix(domain, pattern[2..pattern.len()].clone())
     }
     std.text.eq_ignore_ascii_case(pattern, domain)
+}
+
+pub fn encode_dns_servfail(req: [u8]) -> Vec<u8> {
+    if req.len < 12u64 {
+        return []
+    }
+    let q_opt: Option<DnsQuestion> = try {
+        Option.Some(parse_dns_question(req)?)
+    } catch {
+        DnsError.Truncated {} => Option.None,
+        DnsError.MalformedName {} => Option.None,
+        DnsError.CompressionLoop {} => Option.None,
+        DnsError.Unsupported {} => Option.None,
+    }
+    let b = std.bytes.Bytes.with_capacity(req.len + 16u64)
+    let id = std.bytes.load_u16_be(req, 0u64)
+    let req_flags = std.bytes.load_u16_be(req, 2u64)
+    let flags: u16 = 0x8082u16 | (req_flags & 0x7900u16)
+    b.push_u16_be(id)
+    b.push_u16_be(flags)
+    if q_opt is .Some(q) {
+        b.push_u16_be(1u16)
+        b.push_u16_be(0u16)
+        b.push_u16_be(0u16)
+        b.push_u16_be(0u16)
+        b.push_bytes(req[12..q.question_end])
+    } else {
+        b.push_u16_be(0u16)
+        b.push_u16_be(0u16)
+        b.push_u16_be(0u16)
+        b.push_u16_be(0u16)
+    }
+    b.into_vec()
 }
 
 pub fn DnsPolicy.pick_upstreams(p: DnsPolicy, domain: str, sets: Map<str, RuleSetData>) -> Vec<str> {

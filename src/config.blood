@@ -9,6 +9,12 @@ pub struct ListenerConfig {
     pub users: Vec<ProxyUser>
 }
 
+pub struct HttpUpgradeOpts {
+    pub path: str
+    pub host: str
+    pub headers: Vec<str>
+}
+
 pub struct ProxyNodeConfig {
     pub name: str
     pub kind: str
@@ -38,6 +44,20 @@ pub struct ProxyNodeConfig {
     pub obfs_password: str
     pub obfs_min_size: u16
     pub obfs_max_size: u16
+    pub dialer_proxy: str
+    pub username: str
+    pub udp_relay_mode: str
+    pub congestion_controller: str
+    pub reduce_rtt: bool
+    pub heartbeat_interval: u32
+    pub httpupgrade_opts: HttpUpgradeOpts
+    // tsubasa v2 Streams outbound fields (Wave 5.2)
+    pub tsubasa_cfg: Option<TsubasaConfig>
+    pub tsubasa_endpoints: Vec<TsubasaEndpoint>
+    pub tsubasa_also: Vec<str>
+    pub tsubasa_psk_cache: str
+    pub tsubasa_psk_configured: bool
+    pub tsubasa_error: str
 }
 
 pub struct ProxyNameReplace {
@@ -50,6 +70,7 @@ pub struct ProxyProviderConfig {
     pub kind: str
     pub path: str
     pub url: str
+    pub proxy: str
     pub filter: str
     pub exclude_filter: str
     pub interval_s: u32
@@ -73,6 +94,9 @@ pub struct RuleProviderConfig {
     pub behavior: str
     pub format: str
     pub path: str
+    pub url: str
+    pub proxy: str
+    pub interval_s: u32
     pub inline_payload: Vec<str>
 }
 
@@ -89,6 +113,7 @@ pub struct DnsConfig {
     pub fake_ip_filter_rules: Vec<FakeIpFilterRule>
     pub ns_policies: Vec<NameserverPolicyEntry>
     pub nameservers: Vec<str>
+    pub default_nameservers: Vec<str>
 }
 
 pub struct CoreConfig {
@@ -171,6 +196,8 @@ priv fn parse_group_kind(s: str) -> GroupKind {
         .UrlTest
     } else if low == "fallback" {
         .Fallback
+    } else if low == "load-balance" || low == "loadbalance" {
+        .LoadBalance
     } else {
         .Select
     }
@@ -219,6 +246,7 @@ priv fn parse_dns_section(doc: yaml.Doc, root: yaml.NodeId) -> DnsConfig {
         fake_ip_filter_rules: [],
         ns_policies: [],
         nameservers: [],
+        default_nameservers: [],
     }
     let .Some(dn) = doc_get(doc, root, "dns") else { return cfg }
     if doc_get(doc, dn, "enable") is .Some(v) { cfg.enable = doc_bool(doc, v, false) }
@@ -249,7 +277,114 @@ priv fn parse_dns_section(doc: yaml.Doc, root: yaml.NodeId) -> DnsConfig {
         }
     }
     if doc_get(doc, dn, "nameserver") is .Some(v) { cfg.nameservers = doc_str_list(doc, v) }
+    if doc_get(doc, dn, "default-nameserver") is .Some(v) { cfg.default_nameservers = doc_str_list(doc, v) }
     cfg
+}
+
+priv fn tsubasa_parse_duration_ns(raw: str, fallback_ns: u64) -> Option<u64> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .Some(fallback_ns)
+    }
+    if s == "0" {
+        return .Some(0u64)
+    }
+    let low = std.text.ascii_lower_str(s)
+    let (num_s, mult): (str, u64) = if low.ends_with("ms") && low.len() > 2u64 {
+        (low[0u64..low.len() - 2u64].clone(), 1_000_000u64)
+    } else if low.ends_with("s") && low.len() > 1u64 {
+        (low[0u64..low.len() - 1u64].clone(), 1_000_000_000u64)
+    } else if low.ends_with("m") && low.len() > 1u64 {
+        (low[0u64..low.len() - 1u64].clone(), 60_000_000_000u64)
+    } else if low.ends_with("h") && low.len() > 1u64 {
+        (low[0u64..low.len() - 1u64].clone(), 3_600_000_000_000u64)
+    } else {
+        return .None
+    }
+    let n_opt: Option<u64> = try {
+        Option.Some(std.num.parse_u64(num_s.trim())?)
+    } catch {
+        std.Malformed { at: _ } => Option.None,
+        std.Overflow {} => Option.None,
+    }
+    let .Some(n) = n_opt else { return .None }
+    .Some(n * mult)
+}
+
+priv fn tsubasa_parse_size(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    if s.is_empty() || s == "0" {
+        return .Some(0u64)
+    }
+    let low = std.text.ascii_lower_str(s)
+    let (num_s, mult): (str, u64) = if low.ends_with("k") && low.len() > 1u64 {
+        (low[0u64..low.len() - 1u64].clone(), 1024u64)
+    } else if low.ends_with("m") && low.len() > 1u64 {
+        (low[0u64..low.len() - 1u64].clone(), 1024u64 * 1024u64)
+    } else if low.ends_with("g") && low.len() > 1u64 {
+        (low[0u64..low.len() - 1u64].clone(), 1024u64 * 1024u64 * 1024u64)
+    } else {
+        return .None
+    }
+    let n_opt: Option<u64> = try {
+        Option.Some(std.num.parse_u64(num_s.trim())?)
+    } catch {
+        std.Malformed { at: _ } => Option.None,
+        std.Overflow {} => Option.None,
+    }
+    let .Some(n) = n_opt else { return .None }
+    .Some(n * mult)
+}
+
+priv fn tsubasa_parse_window(raw: str) -> Option<(bool, u64, u64)> {
+    let s = raw.trim()
+    if s.is_empty() || s == "0" || s == "auto" || s == "none" {
+        return .Some((false, 0u64, 0u64))
+    }
+    let parts = s.split("-")
+    if parts.len() != 2u64 {
+        return .None
+    }
+    let lo_opt: Option<u64> = try {
+        Option.Some(std.num.parse_u64(parts[0].trim())?)
+    } catch {
+        std.Malformed { at: _ } => Option.None,
+        std.Overflow {} => Option.None,
+    }
+    let hi_opt: Option<u64> = try {
+        Option.Some(std.num.parse_u64(parts[1].trim())?)
+    } catch {
+        std.Malformed { at: _ } => Option.None,
+        std.Overflow {} => Option.None,
+    }
+    let .Some(lo) = lo_opt else { return .None }
+    let .Some(hi) = hi_opt else { return .None }
+    if lo == 0u64 && hi == 0u64 {
+        return .Some((false, 0u64, 0u64))
+    }
+    if hi < lo || hi <= 28u64 {
+        return .None
+    }
+    let low_u = if lo > 28u64 { lo - 28u64 } else { 1u64 }
+    let high_u = hi - 28u64
+    if high_u < low_u {
+        return .None
+    }
+    .Some((true, low_u, high_u))
+}
+
+priv fn tsubasa_parse_policy_str(raw: str) -> Option<TsubasaPolicy> {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low.is_empty() || low == "auto" {
+        return .Some(.Auto)
+    }
+    if low == "pad" || low == "padup" || low == "pad-up" {
+        return .Some(.PadUp)
+    }
+    if low == "split" {
+        return .Some(.Split)
+    }
+    .None
 }
 
 priv fn parse_proxy_node(doc: yaml.Doc, item: yaml.NodeId) -> ProxyNodeConfig {
@@ -288,8 +423,15 @@ priv fn parse_proxy_node(doc: yaml.Doc, item: yaml.NodeId) -> ProxyNodeConfig {
     let obfs_max = if doc_get(doc, r, "obfs-max-packet-size") is .Some(v) { doc_u64(doc, v, 1200u64).to_u16() } else { 1200u16 }
     let scv = if doc_get(doc, r, "skip-cert-verify") is .Some(v) { doc_bool(doc, v, false) } else { false }
     let ca_file = if doc_get(doc, r, "ca-file") is .Some(v) { doc_str(doc, v) } else { "" }
-    let udp = if doc_get(doc, r, "udp") is .Some(v) { doc_bool(doc, v, false) } else { false }
+    let udp = if doc_get(doc, r, "udp") is .Some(v) { doc_bool(doc, v, false) } else if kind == "tsubasa" { true } else { false }
     let cipher = if doc_get(doc, r, "cipher") is .Some(v) { std.text.ascii_lower_str(doc_str(doc, v)) } else { "" }
+    let dialer_proxy = if doc_get(doc, r, "dialer-proxy") is .Some(v) { doc_str(doc, v) } else { "" }
+    let username = if doc_get(doc, r, "username") is .Some(v) { doc_str(doc, v) } else { "" }
+    let udp_relay_mode = if doc_get(doc, r, "udp-relay-mode") is .Some(v) { std.text.ascii_lower_str(doc_str(doc, v)) } else { "native" }
+    let congestion_controller = if doc_get(doc, r, "congestion-controller") is .Some(v) { std.text.ascii_lower_str(doc_str(doc, v)) } else { "cubic" }
+    let reduce_rtt = if doc_get(doc, r, "reduce-rtt") is .Some(v) { doc_bool(doc, v, false) } else { false }
+    let heartbeat_interval = if doc_get(doc, r, "heartbeat-interval") is .Some(v) { doc_u64(doc, v, 10000u64).to_u32() } else { 10000u32 }
+    let hu_opts = parse_httpupgrade_opts(doc, r)
     let (ws_path, ws_host, early, ed_hdr) = match doc_get(doc, r, "ws-opts") {
         .Some(wo) => {
             let p = if doc_get(doc, wo, "path") is .Some(v) { doc_str(doc, v) } else { "/" }
@@ -313,6 +455,155 @@ priv fn parse_proxy_node(doc: yaml.Doc, item: yaml.NodeId) -> ProxyNodeConfig {
             (move p, move h, ed, move eh)
         },
         .None => ("/", "", 0u32, "Sec-WebSocket-Protocol"),
+    }
+    let tsubasa_cfg: Option<TsubasaConfig> = .None
+    let tsubasa_also: Vec<str> = []
+    let tsubasa_psk_cache = ""
+    let tsubasa_psk_configured = false
+    let tsubasa_err = ""
+    if kind == "tsubasa" {
+        let psk_raw = if doc_get(doc, r, "psk") is .Some(v) { doc_str(doc, v) } else { "" }
+        let psk_trim = psk_raw.trim()
+        let psk_hex_opt: Option<[u8; 32]> = if !psk_trim.is_empty() { tsubasa_parse_psk_hex(psk_trim) } else { .None }
+        let psk_bytes: [u8; 32] = [0u8; 32]
+        if !psk_trim.is_empty() {
+            match psk_hex_opt {
+                .Some(pb) => {
+                    psk_bytes = pb
+                    tsubasa_psk_configured = true
+                },
+                .None => { tsubasa_err = "invalid tsubasa psk: expected 64 hex chars" },
+            }
+        } else if password.is_empty() {
+            tsubasa_err = "tsubasa requires psk or password"
+        }
+        tsubasa_psk_cache = if doc_get(doc, r, "psk-cache") is .Some(v) {
+            let cp = doc_str(doc, v)
+            if cp.trim().is_empty() { "/etc/nikki/tsubasa-psk-cache" } else { cp }
+        } else { "/etc/nikki/tsubasa-psk-cache" }
+        tsubasa_also = if doc_get(doc, r, "also") is .Some(v) { doc_str_list(doc, v) } else { [] }
+        let tcfg = TsubasaConfig.default(psk_bytes)
+        if doc_get(doc, r, "mtu") is .Some(v) { tcfg.mtu = doc_u64(doc, v, 1452u64) }
+        if doc_get(doc, r, "paths") is .Some(v) { tcfg.paths = doc_u64(doc, v, 1u64) }
+        if doc_get(doc, r, "fec") is .Some(v) { tcfg.fec = doc_bool(doc, v, false) }
+        if doc_get(doc, r, "obfs") is .Some(v) { tcfg.obfs = doc_bool(doc, v, false) }
+        if doc_get(doc, r, "obfs-prefix") is .Some(v) {
+            let op = std.text.ascii_lower_str(doc_str(doc, v))
+            if op == "tls" {
+                tcfg.obfs_tls = true
+            } else if op == "none" || op.is_empty() {
+                tcfg.obfs_tls = false
+            } else {
+                tsubasa_err = "unsupported tsubasa obfs-prefix: $op"
+            }
+        }
+        if tcfg.obfs_tls && !tcfg.obfs {
+            tsubasa_err = "tsubasa obfs-prefix requires obfs: true"
+        }
+        if doc_get(doc, r, "keepalive") is .Some(v) {
+            let ka_raw = doc_str(doc, v)
+            match tsubasa_parse_duration_ns(ka_raw, 15_000_000_000u64) {
+                .Some(ns) => { tcfg.keepalive_ns = ns },
+                .None => { tsubasa_err = "invalid tsubasa keepalive: $ka_raw" },
+            }
+        }
+        if doc_get(doc, r, "conn-window") is .Some(v) {
+            let cw_raw = doc_str(doc, v)
+            match tsubasa_parse_size(cw_raw) {
+                .Some(sz) => { if sz > 0u64 { tcfg.conn_window = sz } else { tsubasa_err = "invalid tsubasa conn-window: $cw_raw" } },
+                .None => { tsubasa_err = "invalid tsubasa conn-window: $cw_raw" },
+            }
+        }
+        if doc_get(doc, r, "stream-window") is .Some(v) {
+            let sw_raw = doc_str(doc, v)
+            match tsubasa_parse_size(sw_raw) {
+                .Some(sz) => { if sz > 0u64 { tcfg.stream_window = sz } else { tsubasa_err = "invalid tsubasa stream-window: $sw_raw" } },
+                .None => { tsubasa_err = "invalid tsubasa stream-window: $sw_raw" },
+            }
+        }
+        if doc_get(doc, r, "window") is .Some(v) {
+            let w_raw = doc_str(doc, v)
+            match tsubasa_parse_window(w_raw) {
+                .Some(wt) => {
+                    let (en, lo, hi) = wt
+                    tcfg.avoid_enabled = en
+                    tcfg.avoid_low = lo
+                    tcfg.avoid_high = hi
+                },
+                .None => { tsubasa_err = "invalid tsubasa window: $w_raw" },
+            }
+        }
+        if doc_get(doc, r, "policy") is .Some(v) {
+            let p_raw = doc_str(doc, v)
+            match tsubasa_parse_policy_str(p_raw) {
+                .Some(pol) => { tcfg.policy = pol },
+                .None => { tsubasa_err = "invalid tsubasa policy: $p_raw" },
+            }
+        }
+        // Reject fields whose Mihomo semantics are outside Wave 5 scope.
+        if doc_get(doc, r, "look") is .Some(_) { tsubasa_err = "unsupported tsubasa field: look" }
+        if doc_get(doc, r, "look-name") is .Some(_) { tsubasa_err = "unsupported tsubasa field: look-name" }
+        if doc_get(doc, r, "hello") is .Some(_) { tsubasa_err = "unsupported tsubasa field: hello" }
+        if doc_get(doc, r, "rests") is .Some(_) { tsubasa_err = "unsupported tsubasa field: rests" }
+        if doc_get(doc, r, "hop") is .Some(_) { tsubasa_err = "unsupported tsubasa field: hop" }
+        if doc_get(doc, r, "autotune") is .Some(_) { tsubasa_err = "unsupported tsubasa field: autotune" }
+        if doc_get(doc, r, "calibrate") is .Some(_) { tsubasa_err = "unsupported tsubasa field: calibrate" }
+        if doc_get(doc, r, "calibrate-sizes") is .Some(_) { tsubasa_err = "unsupported tsubasa field: calibrate-sizes" }
+        if doc_get(doc, r, "calibrate-min") is .Some(_) { tsubasa_err = "unsupported tsubasa field: calibrate-min" }
+        if doc_get(doc, r, "calibrate-max") is .Some(_) { tsubasa_err = "unsupported tsubasa field: calibrate-max" }
+        if doc_get(doc, r, "calibrate-repeat") is .Some(_) { tsubasa_err = "unsupported tsubasa field: calibrate-repeat" }
+        if doc_get(doc, r, "calibrate-timeout") is .Some(_) { tsubasa_err = "unsupported tsubasa field: calibrate-timeout" }
+        if doc_get(doc, r, "calibrate-interval") is .Some(_) { tsubasa_err = "unsupported tsubasa field: calibrate-interval" }
+        if doc_get(doc, r, "pmtu") is .Some(_) { tsubasa_err = "unsupported tsubasa field: pmtu" }
+        if doc_get(doc, r, "servers") is .Some(_) { tsubasa_err = "unsupported tsubasa field: servers" }
+        // Mihomo-compatible no-op tuning fields still must be type-valid.
+        if doc_get(doc, r, "fec-gen") is .Some(v) { if doc.as_u64(doc_resolve(doc, v)) is .None { tsubasa_err = "invalid tsubasa fec-gen" } }
+        if doc_get(doc, r, "fec-min") is .Some(v) { if doc.as_u64(doc_resolve(doc, v)) is .None { tsubasa_err = "invalid tsubasa fec-min" } }
+        if doc_get(doc, r, "fec-max") is .Some(v) { if doc.as_u64(doc_resolve(doc, v)) is .None { tsubasa_err = "invalid tsubasa fec-max" } }
+        if doc_get(doc, r, "reorder-depth") is .Some(v) { if doc.as_u64(doc_resolve(doc, v)) is .None { tsubasa_err = "invalid tsubasa reorder-depth" } }
+        if doc_get(doc, r, "harq") is .Some(v) { if doc.as_bool(doc_resolve(doc, v)) is .None { tsubasa_err = "invalid tsubasa harq" } }
+        if doc_get(doc, r, "tail-repair") is .Some(v) { if doc.as_bool(doc_resolve(doc, v)) is .None { tsubasa_err = "invalid tsubasa tail-repair" } }
+        if doc_get(doc, r, "reorder") is .Some(v) { if doc.as_bool(doc_resolve(doc, v)) is .None { tsubasa_err = "invalid tsubasa reorder" } }
+        if doc_get(doc, r, "cc") is .Some(v) { if doc.as_bool(doc_resolve(doc, v)) is .None { tsubasa_err = "invalid tsubasa cc" } }
+        if doc_get(doc, r, "fec-flush") is .Some(v) {
+            match doc.as_str(doc_resolve(doc, v)) {
+                .Some(s) => { if tsubasa_parse_duration_ns(s, 0u64) is .None { tsubasa_err = "invalid tsubasa fec-flush" } },
+                .None => { tsubasa_err = "invalid tsubasa fec-flush" },
+            }
+        }
+        if doc_get(doc, r, "fec-adapt") is .Some(v) {
+            match doc.as_str(doc_resolve(doc, v)) {
+                .Some(s) => { if tsubasa_parse_duration_ns(s, 0u64) is .None { tsubasa_err = "invalid tsubasa fec-adapt" } },
+                .None => { tsubasa_err = "invalid tsubasa fec-adapt" },
+            }
+        }
+        if doc_get(doc, r, "reorder-hold") is .Some(v) {
+            match doc.as_str(doc_resolve(doc, v)) {
+                .Some(s) => { if tsubasa_parse_duration_ns(s, 0u64) is .None { tsubasa_err = "invalid tsubasa reorder-hold" } },
+                .None => { tsubasa_err = "invalid tsubasa reorder-hold" },
+            }
+        }
+        if doc_get(doc, r, "stream-send-buffer") is .Some(v) {
+            match doc.as_str(doc_resolve(doc, v)) {
+                .Some(s) => { if tsubasa_parse_size(s) is .None { tsubasa_err = "invalid tsubasa stream-send-buffer" } },
+                .None => { tsubasa_err = "invalid tsubasa stream-send-buffer" },
+            }
+        }
+        if doc_get(doc, r, "max-rate") is .Some(v) {
+            let rv = doc_resolve(doc, v)
+            if doc.as_str(rv) is .None && doc.as_u64(rv) is .None {
+                tsubasa_err = "invalid tsubasa max-rate"
+            }
+        }
+        if doc_get(doc, r, "fec-target") is .Some(v) {
+            let rv = doc_resolve(doc, v)
+            if doc.as_f64(rv) is .None {
+                tsubasa_err = "invalid tsubasa fec-target"
+            }
+        }
+        if tsubasa_also.len() > 15u64 { tsubasa_err = "tsubasa also supports at most 15 entries" }
+        if doc_get(doc, r, "udp") is .Some(v) { tcfg.udp = doc_bool(doc, v, true) }
+        tsubasa_cfg = .Some(move tcfg)
     }
     ProxyNodeConfig {
         name: move name,
@@ -343,7 +634,49 @@ priv fn parse_proxy_node(doc: yaml.Doc, item: yaml.NodeId) -> ProxyNodeConfig {
         obfs_password: move obfs_pw,
         obfs_min_size: obfs_min,
         obfs_max_size: obfs_max,
+        dialer_proxy: move dialer_proxy,
+        username: move username,
+        udp_relay_mode: move udp_relay_mode,
+        congestion_controller: move congestion_controller,
+        reduce_rtt: reduce_rtt,
+        heartbeat_interval: heartbeat_interval,
+        httpupgrade_opts: move hu_opts,
+        tsubasa_cfg: move tsubasa_cfg,
+        tsubasa_endpoints: [],
+        tsubasa_also: move tsubasa_also,
+        tsubasa_psk_cache: move tsubasa_psk_cache,
+        tsubasa_psk_configured: tsubasa_psk_configured,
+        tsubasa_error: move tsubasa_err,
     }
+}
+
+priv fn parse_httpupgrade_opts(doc: yaml.Doc, node_id: yaml.NodeId) -> HttpUpgradeOpts {
+    let opts = HttpUpgradeOpts { path: "/", host: "", headers: [] }
+    let hu_opt = match doc_get(doc, node_id, "httpupgrade-opts") {
+        .Some(v) => Option.Some(v),
+        .None => doc_get(doc, node_id, "http-upgrade-opts"),
+    }
+    let .Some(hu) = hu_opt else { return opts }
+    if doc_get(doc, hu, "path") is .Some(v) {
+        let p = doc_str(doc, v)
+        if !p.is_empty() { opts.path = move p }
+    }
+    if doc_get(doc, hu, "host") is .Some(v) {
+        opts.host = doc_str(doc, v)
+    }
+    if doc_get(doc, hu, "headers") is .Some(hs) {
+        let entries = map_entries_keys(doc, hs)
+        for i in 0..entries.len() {
+            let (k, val) = entries[i]
+            let sv = doc_str(doc, val)
+            if k == "Host" || k == "host" {
+                if opts.host.is_empty() { opts.host = sv.clone() }
+            }
+            let line = "$k: $sv"
+            opts.headers.push(move line)
+        }
+    }
+    opts
 }
 
 priv fn parse_group_node(doc: yaml.Doc, item: yaml.NodeId) -> ProxyGroup {
@@ -359,6 +692,7 @@ priv fn parse_group_node(doc: yaml.Doc, item: yaml.NodeId) -> ProxyGroup {
     if doc_get(doc, r, "expected-status") is .Some(v) { g.expected_status = doc_u64(doc, v, 204u64).to_u16() }
     if doc_get(doc, r, "max-failed-times") is .Some(v) { g.max_failed_times = doc_u64(doc, v, 2u64).to_u32() }
     if doc_get(doc, r, "url") is .Some(v) { g.url = doc_str(doc, v) }
+    if doc_get(doc, r, "strategy") is .Some(v) { g.strategy = std.text.ascii_lower_str(doc_str(doc, v)) }
     if doc_get(doc, r, "proxies") is .Some(v) {
         g.members = doc_str_list(doc, v)
         if !g.members.is_empty() {
@@ -439,6 +773,7 @@ pub fn parse_config_yaml(text: str) -> CoreConfig fails { yaml.Error } {
             fake_ip_filter_rules: [],
             ns_policies: [],
             nameservers: [],
+            default_nameservers: [],
         },
         proxies: [],
         proxy_providers: [],
@@ -503,6 +838,7 @@ pub fn parse_config_yaml(text: str) -> CoreConfig fails { yaml.Error } {
             let kind = if doc_get(doc, val, "type") is .Some(v) { doc_str(doc, v) } else { "" }
             let path = if doc_get(doc, val, "path") is .Some(v) { doc_str(doc, v) } else { "" }
             let url = if doc_get(doc, val, "url") is .Some(v) { doc_str(doc, v) } else { "" }
+            let proxy = if doc_get(doc, val, "proxy") is .Some(v) { doc_str(doc, v) } else { "" }
             let filter = if doc_get(doc, val, "filter") is .Some(v) { doc_str(doc, v) } else { "" }
             let ex = if doc_get(doc, val, "exclude-filter") is .Some(v) { doc_str(doc, v) } else { "" }
             let iv = if doc_get(doc, val, "interval") is .Some(v) { doc_u64(doc, v, 86400u64).to_u32() } else { 86400u32 }
@@ -531,6 +867,7 @@ pub fn parse_config_yaml(text: str) -> CoreConfig fails { yaml.Error } {
                 kind: move kind,
                 path: move path,
                 url: move url,
+                proxy: move proxy,
                 filter: move filter,
                 exclude_filter: move ex,
                 interval_s: iv,
@@ -582,11 +919,14 @@ pub fn parse_config_yaml(text: str) -> CoreConfig fails { yaml.Error } {
             let behavior = if doc_get(doc, val, "behavior") is .Some(v) { doc_str(doc, v) } else { "" }
             let format = if doc_get(doc, val, "format") is .Some(v) { doc_str(doc, v) } else { "" }
             let path = if doc_get(doc, val, "path") is .Some(v) { doc_str(doc, v) } else { "" }
+            let url = if doc_get(doc, val, "url") is .Some(v) { doc_str(doc, v) } else { "" }
+            let proxy = if doc_get(doc, val, "proxy") is .Some(v) { doc_str(doc, v) } else { "" }
+            let interval_s = if doc_get(doc, val, "interval") is .Some(v) { doc_u64(doc, v, 86400u64).to_u32() } else { 86400u32 }
             let payload = match doc_get(doc, val, "payload") {
                 .Some(pl) => doc_str_list(doc, pl),
                 .None => [],
             }
-            cfg.rule_providers.push(RuleProviderConfig { name: name.clone(), kind: move kind, behavior: move behavior, format: move format, path: move path, inline_payload: move payload })
+            cfg.rule_providers.push(RuleProviderConfig { name: name.clone(), kind: move kind, behavior: move behavior, format: move format, path: move path, url: move url, proxy: move proxy, interval_s: interval_s, inline_payload: move payload })
         }
     }
     if doc_get(doc, root, "rules") is .Some(rs) {
@@ -624,6 +964,138 @@ priv fn collect_rule_set_refs(c: Cond, mut out: Vec<str>) {
     }
 }
 
+pub fn provider_group_filter_matches(filter: str, exclude_filter: str, name: str) -> bool {
+    if !filter.is_empty() {
+        let re = compile_opt_regex(filter)
+        if !opt_regex_matches(re, filter, name) {
+            return false
+        }
+    }
+    if !exclude_filter.is_empty() {
+        let rex = compile_opt_regex(exclude_filter)
+        if opt_regex_matches(rex, exclude_filter, name) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tsubasa_ip_ok(host: str, port: u16) -> bool {
+    try {
+        let _ = std.sys.SocketAddr.parse_ip(host, port)?
+        true
+    } catch {
+        std.Malformed { at: _ } => false,
+    }
+}
+
+pub fn tsubasa_parse_endpoint_str(raw: str, default_port: u16) -> Option<TsubasaEndpoint> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    if s.starts_with("[") {
+        let close_opt: Option<u64> = try { Option.Some(s.find("]")?) } catch { std.NotFound {} => Option.None }
+        let .Some(close) = close_opt else { return .None }
+        let host = s[1u64..close].clone()
+        let rest = s[close + 1u64..s.len()].clone()
+        let port = if rest.is_empty() {
+            default_port
+        } else if rest.starts_with(":") {
+            let po: Option<u64> = try { Option.Some(std.num.parse_u64(rest[1u64..rest.len()].trim())?) } catch { std.Malformed { at: _ } => Option.None, std.Overflow {} => Option.None }
+            let .Some(pn) = po else { return .None }
+            if pn < 1u64 || pn > 65535u64 { return .None }
+            pn.to_u16()
+        } else {
+            return .None
+        }
+        if !tsubasa_ip_ok(host, port) { return .None }
+        return .Some(TsubasaEndpoint { addr: host, port: port })
+    }
+    let col_count = s.split(":").len() - 1u64
+    if col_count == 1u64 {
+        let parts = s.split(":")
+        let host = parts[0].trim()
+        let po: Option<u64> = try { Option.Some(std.num.parse_u64(parts[1].trim())?) } catch { std.Malformed { at: _ } => Option.None, std.Overflow {} => Option.None }
+        let .Some(pn) = po else { return .None }
+        if pn < 1u64 || pn > 65535u64 { return .None }
+        let port = pn.to_u16()
+        if !tsubasa_ip_ok(host, port) { return .None }
+        return .Some(TsubasaEndpoint { addr: host, port: port })
+    }
+    if !tsubasa_ip_ok(s, default_port) {
+        return .None
+    }
+    .Some(TsubasaEndpoint { addr: s, port: default_port })
+}
+
+pub fn resolve_tsubasa_nodes(mut cfg: CoreConfig) needs { std.sys.Fs, std.sys.Dns, std.sys.Stdio } {
+    for i in 0..cfg.proxies.len() {
+        if cfg.proxies[i].kind != "tsubasa" {
+            continue
+        }
+        let node = cfg.proxies[i].clone()
+        let .Some(tcfg0) = node.tsubasa_cfg else { continue }
+        let tcfg = tcfg0
+        if !node.tsubasa_psk_configured {
+            match tsubasa_load_or_derive_psk(node.password.clone(), node.tsubasa_psk_cache.clone()) {
+                .Some(pb) => {
+                    tcfg.psk = pb
+                    cfg.proxies[i].tsubasa_cfg = .Some(move tcfg)
+                    cfg.proxies[i].tsubasa_psk_configured = true
+                },
+                .None => {
+                    cfg.proxies[i].tsubasa_error = "tsubasa psk derivation failed".clone()
+                    std.sys.Stdio.eprintln("bcore: tsubasa psk derivation failed (${node.name})")
+                },
+            }
+        }
+        let eps: Vec<TsubasaEndpoint> = []
+        // Primary server: numeric IP is used directly; hostnames are resolved once
+        // before the event loop starts (never on the hot path).
+        let srv = node.server.trim()
+        let primary: Option<TsubasaEndpoint> = parse_tsubasa_primary_server(srv, node.port)
+        if primary is .None && !srv.is_empty() {
+            let addrs: Option<Vec<str>> = try {
+                Option.Some(std.sys.Dns.resolve(srv)?)
+            } catch {
+                err => Option.None,
+            }
+            if addrs is .Some(list) {
+                for j in 0..list.len() {
+                    let ip = list[j].trim()
+                    if tsubasa_ip_ok(ip, node.port) {
+                        primary = .Some(TsubasaEndpoint { addr: ip.clone(), port: node.port })
+                        break
+                    }
+                }
+            }
+        }
+        match primary {
+            .Some(ep) => eps.push(move ep),
+            .None => std.sys.Stdio.eprintln("bcore: tsubasa server resolve failed (${node.name}: ${node.server})"),
+        }
+        for j in 0..node.tsubasa_also.len() {
+            match tsubasa_parse_endpoint_str(node.tsubasa_also[j].clone(), node.port) {
+                .Some(ep) => {
+                    if eps.len() < TSUBASA_MAX_ENDPOINTS {
+                        eps.push(move ep)
+                    }
+                },
+                .None => std.sys.Stdio.eprintln("bcore: tsubasa also entry ignored (${node.name}): ${node.tsubasa_also[j]}"),
+            }
+        }
+        cfg.proxies[i].tsubasa_endpoints = move eps
+    }
+}
+
+pub fn parse_tsubasa_primary_server(host: str, port: u16) -> Option<TsubasaEndpoint> {
+    if !tsubasa_ip_ok(host, port) {
+        return .None
+    }
+    .Some(TsubasaEndpoint { addr: host.clone(), port: port })
+}
+
 pub fn validate_config(cfg: CoreConfig) -> ConfigReport {
     let errs: Vec<str> = []
     let targets: Set<str> = Set.new()
@@ -631,6 +1103,38 @@ pub fn validate_config(cfg: CoreConfig) -> ConfigReport {
     let _ = targets.insert("REJECT")
     for i in 0..cfg.proxies.len() {
         let _ = targets.insert(cfg.proxies[i].name.clone())
+    }
+    let probe_map: Map<str, ProxyNodeConfig> = Map.new()
+    for i in 0..cfg.proxies.len() {
+        probe_map.insert(cfg.proxies[i].name.clone(), cfg.proxies[i].clone())
+    }
+    for i in 0..cfg.proxies.len() {
+        if !cfg.proxies[i].dialer_proxy.is_empty() {
+            match resolve_dialer_chain(probe_map, cfg.proxies[i].name.clone()) {
+                .Ok(_) => (),
+                .Err(e) => errs.push("${cfg.proxies[i].name}: ${dialer_chain_error_msg(e)}"),
+            }
+        }
+        if cfg.proxies[i].kind == "tsubasa" {
+            let n = cfg.proxies[i]
+            if !n.tsubasa_error.is_empty() {
+                errs.push("${n.name}: ${n.tsubasa_error}")
+            }
+            if n.server.is_empty() || n.port == 0u16 {
+                errs.push("${n.name}: tsubasa requires server and port")
+            }
+            if !n.dialer_proxy.is_empty() {
+                errs.push("${n.name}: tsubasa dialer-proxy is unsupported")
+            }
+            match n.tsubasa_cfg {
+                .Some(tc) => {
+                    if tsubasa_config_validate(tc) is .Some(te) {
+                        errs.push("${n.name}: ${tsubasa_error_msg(te)}")
+                    }
+                },
+                .None => errs.push("${n.name}: tsubasa configuration is missing"),
+            }
+        }
     }
     for i in 0..cfg.groups.len() {
         let _ = targets.insert(cfg.groups[i].name.clone())

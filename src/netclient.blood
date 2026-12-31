@@ -1,0 +1,673 @@
+namespace bcore
+
+// Synchronous (bounded-timeout) HTTP/HTTPS/DoT client helpers used for
+// provider refreshes and encrypted DNS upstreams. Reuses the pure-Blood
+// HTTP/1.1 codecs (http_client.blood) and TLS 1.3 client (tls13.blood).
+
+pub enum NetClientError {
+    ResolveFailed
+    ConnectFailed
+    TrustFailed
+    RngFailed
+    TlsFailed
+    SendFailed
+    RecvFailed
+    Timeout
+    BadUrl
+    UnsupportedScheme
+    Incomplete
+    TooLarge
+    TooManyRedirects
+    BadDotFrame
+    BadStatus
+    BadContentType
+}
+
+pub fn net_client_error_msg(e: NetClientError) -> str {
+    match e {
+        .ResolveFailed => "resolve failed",
+        .ConnectFailed => "connect failed",
+        .TrustFailed => "trust store failed",
+        .RngFailed => "rng failed",
+        .TlsFailed => "tls failed",
+        .SendFailed => "send failed",
+        .RecvFailed => "recv failed",
+        .Timeout => "timeout",
+        .BadUrl => "bad url",
+        .UnsupportedScheme => "unsupported scheme",
+        .Incomplete => "incomplete response",
+        .TooLarge => "response too large",
+        .TooManyRedirects => "too many redirects",
+        .BadDotFrame => "bad dot frame",
+        .BadStatus => "bad http status",
+        .BadContentType => "bad content type",
+    }
+}
+
+pub struct FetchOutcome {
+    pub ok: bool
+    pub status: u16
+    pub body: Vec<u8>
+    pub content_type: str
+    pub location: str
+    pub error: str
+    pub hops: u32
+    pub final_url: str
+}
+
+priv fn deadline_from(timeout_ms: u32) -> u64 needs { std.sys.Clock } {
+    let ms: u64 = if timeout_ms == 0u32 { 5000u64 } else { timeout_ms.to_u64() }
+    std.sys.Clock.now() + ms * 1_000_000u64
+}
+
+priv fn resolve_host_sync(host: str, port: u16) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
+    let as_ip: Option<std.sys.SocketAddr> = try {
+        Option.Some(std.sys.SocketAddr.parse_ip(host, port)?)
+    } catch {
+        std.Malformed { at: _ } => Option.None,
+    }
+    if as_ip is .Some(sa) {
+        return .Some(sa)
+    }
+    let addrs: Vec<str> = try {
+        std.sys.Dns.resolve(host)?
+    } catch {
+        err => return .None,
+    }
+    for i in 0..addrs.len() {
+        let parsed: Option<std.sys.SocketAddr> = try {
+            Option.Some(std.sys.SocketAddr.parse_ip(addrs[i], port)?)
+        } catch {
+            std.Malformed { at: _ } => Option.None,
+        }
+        if parsed is .Some(sa) {
+            return .Some(sa)
+        }
+    }
+    .None
+}
+
+priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    if raw >= 0 {
+        let f = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move f)
+    }
+}
+
+priv fn wait_ready(mut poll: std.sys.Poller, mut timers: std.sys.TimerHeap, mut ready: Vec<std.sys.PollEvent>, deadline_ns: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            return false
+        }
+        let wait_ns = deadline_ns - now
+        ready.clear()
+        let res: Option<u64> = try {
+            Option.Some(std.sys.Poll.wait_timers(mut poll, mut timers, mut ready, .Some(wait_ns))?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => Option.None,
+        }
+        let .Some(_) = res else { return false }
+        if !ready.is_empty() {
+            return true
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            return false
+        }
+    }
+}
+
+priv fn register_read(mut poll: std.sys.Poller, raw: i32) -> bool needs { std.sys.Poll } {
+    let tok = std.sys.Token { raw: 1u64 }
+    try {
+        std.sys.Poll.register(mut poll, raw, tok, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+}
+
+priv fn register_write(mut poll: std.sys.Poller, raw: i32) -> bool needs { std.sys.Poll } {
+    let tok = std.sys.Token { raw: 1u64 }
+    try {
+        std.sys.Poll.register(mut poll, raw, tok, std.sys.Interest.of(.Writable))?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+}
+
+pub struct SyncConn {
+    pub raw: i32
+    pub poll: std.sys.Poller
+    pub timers: std.sys.TimerHeap
+    pub ready: Vec<std.sys.PollEvent>
+}
+
+pub fn SyncConn.close(mut c: SyncConn) needs { std.sys.Net, std.sys.Poll } {
+    close_raw_fd(c.raw)
+    std.sys.Poll.close(mut c.poll) ?? ()
+}
+
+pub fn connect_sync(saddr: std.sys.SocketAddr, deadline_ns: u64) -> Option<SyncConn> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let poll = try { std.sys.Poll.open()? } catch { std.sys.IoError { kind: _, path: _ } => return .None }
+    let timers = std.sys.TimerHeap.new()
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+    let cs_opt: Option<std.os.TcpConnectStart> = try {
+        Option.Some(std.sys.Net.connect_start(saddr)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => Option.None,
+    }
+    let .Some(cs) = cs_opt else {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .None
+    }
+    match move cs {
+        .Connected { fd } => {
+            let raw = std.os.into_raw(move fd)
+            .Some(SyncConn { raw: raw, poll: move poll, timers: move timers, ready: move ready })
+        },
+        .InProgress { fd } => {
+            let raw = std.os.into_raw(move fd)
+            if !register_write(mut poll, raw) {
+                close_raw_fd(raw)
+                std.sys.Poll.close(mut poll) ?? ()
+                return .None
+            }
+            let got = wait_ready(mut poll, mut timers, mut ready, deadline_ns)
+            std.sys.Poll.deregister(mut poll, raw) ?? ()
+            if !got {
+                close_raw_fd(raw)
+                std.sys.Poll.close(mut poll) ?? ()
+                return .None
+            }
+            let f = std.os.from_raw(raw)
+            let fin_ok = try {
+                let _ = std.sys.Net.connect_finish(f)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            let _ = std.os.into_raw(move f)
+            if !fin_ok {
+                close_raw_fd(raw)
+                std.sys.Poll.close(mut poll) ?? ()
+                return .None
+            }
+            .Some(SyncConn { raw: raw, poll: move poll, timers: move timers, ready: move ready })
+        },
+    }
+}
+
+priv fn raw_send_once(raw: i32, tx: std.bytes.Bytes, off: u64) -> i32 needs { std.sys.Net } {
+    let f = std.os.from_raw(raw)
+    let out: i32 = try {
+        std.sys.Net.send_from(f, tx, off)?.to_i32()
+    } catch {
+        err => match err.kind {
+            .WouldBlock => -1,
+            _ => -2,
+        },
+    }
+    let _ = std.os.into_raw(move f)
+    out
+}
+
+priv fn raw_recv_once(raw: i32, mut dst: std.bytes.Bytes, max_bytes: u64) -> i32 needs { std.sys.Net } {
+    let f = std.os.from_raw(raw)
+    let out: i32 = try {
+        std.sys.Net.recv_upto(f, mut dst, max_bytes)?.to_i32()
+    } catch {
+        err => match err.kind {
+            .WouldBlock => -1,
+            _ => -2,
+        },
+    }
+    let _ = std.os.into_raw(move f)
+    out
+}
+
+pub fn conn_write_all(mut c: SyncConn, data: [u8], deadline_ns: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    if data.len == 0u64 {
+        return true
+    }
+    if !register_write(mut c.poll, c.raw) {
+        return false
+    }
+    let tx = std.bytes.Bytes.from_vec(data.to_vec())
+    let ok = loop (off: u64 = 0u64) {
+        if off >= tx.len() {
+            break true
+        }
+        let r = raw_send_once(c.raw, tx, off)
+        if r > 0 {
+            continue(off + r.to_u64())
+        }
+        if r == -1 {
+            if !wait_ready(mut c.poll, mut c.timers, mut c.ready, deadline_ns) {
+                break false
+            }
+            continue(off)
+        }
+        break false
+    }
+    std.sys.Poll.deregister(mut c.poll, c.raw) ?? ()
+    ok
+}
+
+pub fn conn_read_once(mut c: SyncConn, mut dst: std.bytes.Bytes, max_bytes: u64, deadline_ns: u64) -> i32 needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    // Returns >0 bytes read, 0 on EOF, -1 on timeout, -2 on error.
+    if !register_read(mut c.poll, c.raw) {
+        return -2
+    }
+    let out: i32 = loop {
+        let r = raw_recv_once(c.raw, mut dst, max_bytes)
+        if r >= 0 {
+            break r
+        }
+        if r == -1 {
+            if !wait_ready(mut c.poll, mut c.timers, mut c.ready, deadline_ns) {
+                break -1
+            }
+            continue
+        }
+        break -2
+    }
+    std.sys.Poll.deregister(mut c.poll, c.raw) ?? ()
+    out
+}
+pub fn http_exchange_plain(host: str, port: u16, req: [u8], deadline_ns: u64, max_bytes: u64) -> Result<Vec<u8>, NetClientError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let .Some(saddr) = resolve_host_sync(host, port) else { return .Err(NetClientError.ResolveFailed) }
+    let .Some(c0) = connect_sync(saddr, deadline_ns) else { return .Err(NetClientError.ConnectFailed) }
+    let c = c0
+    if !conn_write_all(mut c, req, deadline_ns) {
+        c.close()
+        return .Err(NetClientError.SendFailed)
+    }
+    let resp = std.bytes.Bytes.with_capacity(4096)
+    let ok = loop (guard: u32 = 0u32) {
+        if guard >= 512u32 { break false }
+        let nr = conn_read_once(mut c, mut resp, 16384u64, deadline_ns)
+        if nr == -1 { break resp.len() > 0u64 }
+        if nr == 0 { break resp.len() > 0u64 }
+        if nr < 0 { break false }
+        if resp.len() >= max_bytes { break true }
+        continue(guard + 1u32)
+    }
+    c.close()
+    if !ok { return .Err(NetClientError.Timeout) }
+    .Ok(resp.into_vec())
+}
+
+pub fn tls_exchange_once(host: str, port: u16, sni: str, ca_file: str, skip_verify: bool, alpn: [str], req: [u8], deadline_ns: u64, max_bytes: u64) -> Result<Vec<u8>, NetClientError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, std.sys.Stdio } {
+    let .Some(saddr) = resolve_host_sync(host, port) else { return .Err(NetClientError.ResolveFailed) }
+    let .Some(c0) = connect_sync(saddr, deadline_ns) else { return .Err(NetClientError.ConnectFailed) }
+    let c = c0
+    let roots = if skip_verify {
+        tls.TrustStore.new()
+    } else {
+        let r = try {
+            load_trust_store(ca_file)?
+        } catch {
+            err => {
+                c.close()
+                return .Err(NetClientError.TrustFailed)
+            },
+        }
+        r
+    }
+    let seed_vec: Option<Vec<u8>> = try {
+        Option.Some(std.sys.Random.bytes(32u64)?)
+    } catch {
+        std.os.Errno { code: _ } => Option.None,
+    }
+    let .Some(sv) = seed_vec else {
+        c.close()
+        return .Err(NetClientError.RngFailed)
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { seed[i] = sv[i] }
+    let now_ts = std.sys.Clock.wall()
+    let params = default_tls_params(sni, .Chrome, alpn.to_vec(), skip_verify, ca_file.clone())
+    let hs_tx = std.bytes.Bytes.with_capacity(4096)
+    let start_res: Result<Tls13Client, Tls13Error> = try {
+        .Ok(tls13_client_start(params, move roots, seed, now_ts, mut hs_tx)?)
+    } catch {
+        err => .Err(err),
+    }
+    let tc = match start_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            c.close()
+            return .Err(NetClientError.TlsFailed)
+        },
+    }
+    let tls_c = tc
+    if !conn_write_all(mut c, hs_tx.view_of(), deadline_ns) {
+        tls_c.wipe()
+        c.close()
+        return .Err(NetClientError.SendFailed)
+    }
+    let rx = std.bytes.Bytes.with_capacity(16384)
+    let plain = std.bytes.Bytes.with_capacity(8192)
+    let hs_tx2 = std.bytes.Bytes.with_capacity(4096)
+    let est_ok = loop (guard: u32 = 0u32) {
+        if guard >= 64u32 { break false }
+        let step_opt: Option<TlsStep> = try {
+            Option.Some(tls_c.step(mut rx, mut hs_tx2)?)
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("bcore: tls handshake failed: ${tls13_error_msg(err)}")
+                Option.None
+            },
+        }
+        let .Some(step) = step_opt else { break false }
+        if !hs_tx2.is_empty() {
+            let ok_w = conn_write_all(mut c, hs_tx2.view_of(), deadline_ns)
+            hs_tx2.clear()
+            if !ok_w { break false }
+        }
+        if step is .Established { break true }
+        let nr = conn_read_once(mut c, mut rx, 16384u64, deadline_ns)
+        if nr == -1 {
+            if std.sys.Clock.now() >= deadline_ns { break false }
+            continue(guard + 1u32)
+        }
+        if nr <= 0 { break false }
+        continue(guard + 1u32)
+    }
+    if !est_ok {
+        tls_c.wipe()
+        c.close()
+        return .Err(NetClientError.TlsFailed)
+    }
+    let req_tx = std.bytes.Bytes.with_capacity(req.len + 64u64)
+    let seal_ok = try {
+        tls_c.seal(req, mut req_tx)?
+        true
+    } catch {
+        err => false,
+    }
+    if !seal_ok || !conn_write_all(mut c, req_tx.view_of(), deadline_ns) {
+        tls_c.wipe()
+        c.close()
+        return .Err(NetClientError.SendFailed)
+    }
+    let resp = std.bytes.Bytes.with_capacity(4096)
+    let loop_tx = std.bytes.Bytes.with_capacity(1024)
+    let read_ok = loop (guard: u32 = 0u32) {
+        if guard >= 512u32 { break false }
+        let nr = conn_read_once(mut c, mut rx, 16384u64, deadline_ns)
+        if nr == -1 { break resp.len() > 0u64 }
+        if nr <= 0 { break resp.len() > 0u64 }
+        let open_opt: Option<TlsOpenResult> = try {
+            Option.Some(tls_c.open(mut rx, mut resp, mut loop_tx)?)
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("bcore: tls open failed: ${tls13_error_msg(err)}")
+                Option.None
+            },
+        }
+        let .Some(ores) = open_opt else { break false }
+        if resp.len() >= max_bytes { break true }
+        if ores is .PeerClosed { break true }
+        if std.sys.Clock.now() >= deadline_ns { break resp.len() > 0u64 }
+        continue(guard + 1u32)
+    }
+    tls_c.wipe()
+    c.close()
+    if !read_ok {
+        return .Err(NetClientError.RecvFailed)
+    }
+    .Ok(resp.into_vec())
+}
+
+pub fn http_fetch_once(url: str, ca_file: str, skip_verify: bool, timeout_ms: u32, max_bytes: u64) -> Result<Vec<u8>, NetClientError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, std.sys.Stdio } {
+    let u = try {
+        parse_http_url(url)?
+    } catch {
+        err => return .Err(NetClientError.BadUrl),
+    }
+    let path = if u.path.is_empty() { "/".clone() } else { u.path.clone() }
+    let host_header = if (u.scheme == "https" && u.port == 443u16) || (u.scheme == "http" && u.port == 80u16) {
+        u.host.clone()
+    } else {
+        "${u.host}:${u.port}"
+    }
+    let req = http_build_request("GET", u.host, u.port, path, ["User-Agent: bcore/0.1", "Host: $host_header"], [])
+    let deadline = deadline_from(timeout_ms)
+    if u.scheme == "https" {
+        tls_exchange_once(u.host, u.port, u.host, ca_file, skip_verify, ["http/1.1"], req, deadline, max_bytes)
+    } else if u.scheme == "http" {
+        http_exchange_plain(u.host, u.port, req, deadline, max_bytes)
+    } else {
+        return .Err(NetClientError.UnsupportedScheme)
+    }
+}
+
+pub fn fetch_http_sync(url: str, ca_file: str, skip_verify: bool, timeout_ms: u32, max_bytes: u64) -> FetchOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, std.sys.Stdio } {
+    let out = FetchOutcome { ok: false, status: 0u16, body: [], content_type: "", location: "", error: "", hops: 0u32, final_url: url.clone() }
+    let cur = url.clone()
+    loop (guard: u32 = 0u32) {
+        if guard >= 6u32 {
+            out.error = "too many redirects"
+            break
+        }
+        let raw_res = http_fetch_once(cur, ca_file, skip_verify, timeout_ms, max_bytes)
+        match raw_res {
+            .Err(e) => {
+                out.error = net_client_error_msg(e)
+                break
+            },
+            .Ok(raw) => {
+                let parsed: Option<HttpResponse> = try {
+                    parse_http_response(raw.view_of(), max_bytes)?
+                } catch {
+                    err => .None,
+                }
+                let .Some(resp) = parsed else {
+                    out.error = "incomplete or too large http response"
+                    break
+                }
+                out.status = resp.status
+                out.content_type = resp.content_type.clone()
+                out.location = resp.location.clone()
+                out.body = resp.body.clone()
+                out.final_url = cur.clone()
+                out.hops = guard
+                if http_is_redirect(resp.status) && !resp.location.is_empty() && guard < 5u32 {
+                    let base = try {
+                        parse_http_url(cur)?
+                    } catch {
+                        err => {
+                            out.error = "bad redirect base"
+                            break
+                        },
+                    }
+                    let next_u = try {
+                        resolve_http_redirect(base, resp.location)?
+                    } catch {
+                        err => {
+                            out.error = "bad redirect"
+                            break
+                        },
+                    }
+                    let p = if next_u.path.is_empty() { "/".clone() } else { next_u.path.clone() }
+                    let def_port = (next_u.scheme == "https" && next_u.port == 443u16) || (next_u.scheme == "http" && next_u.port == 80u16)
+                    cur = if def_port { "${next_u.scheme}://${next_u.host}${p}" } else { "${next_u.scheme}://${next_u.host}:${next_u.port}${p}" }
+                    continue(guard + 1u32)
+                }
+                out.ok = resp.status >= 200u16 && resp.status < 300u16
+                if !out.ok && out.error.is_empty() {
+                    out.error = "http status ${resp.status}"
+                }
+                break
+            },
+        }
+    }
+    out
+}
+
+pub fn dot_query_sync(host: str, port: u16, sni: str, ca_file: str, skip_verify: bool, dns_wire: [u8], timeout_ms: u32) -> Result<Vec<u8>, NetClientError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, std.sys.Stdio } {
+    let deadline = deadline_from(timeout_ms)
+    let req = encode_dot_frame(dns_wire)
+    let raw = tls_exchange_once(host, port, sni, ca_file, skip_verify, ["dot"], req, deadline, 65536u64)?
+    let decoded = try {
+        decode_dot_frame(raw.view_of())?
+    } catch {
+        err => return .Err(NetClientError.BadDotFrame),
+    }
+    match decoded {
+        .Some((wire, _)) => .Ok(wire),
+        .None => return .Err(NetClientError.Incomplete),
+    }
+}
+
+pub fn doh_query_sync(url: str, ca_file: str, skip_verify: bool, dns_wire: [u8], timeout_ms: u32) -> Result<Vec<u8>, NetClientError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, std.sys.Stdio } {
+    doh_query_sync_to(url, "", ca_file, skip_verify, dns_wire, timeout_ms)
+}
+
+pub fn doh_query_sync_to(url: str, connect_host: str, ca_file: str, skip_verify: bool, dns_wire: [u8], timeout_ms: u32) -> Result<Vec<u8>, NetClientError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, std.sys.Stdio } {
+    let body = encode_doh_post_body(dns_wire)
+    let u = try {
+        parse_http_url(url)?
+    } catch {
+        err => return .Err(NetClientError.BadUrl),
+    }
+    let path = if u.path.is_empty() { "/".clone() } else { u.path.clone() }
+    let host_header = if (u.scheme == "https" && u.port == 443u16) || (u.scheme == "http" && u.port == 80u16) { u.host.clone() } else { "${u.host}:${u.port}" }
+    let req = http_build_request("POST", u.host, u.port, path, ["User-Agent: bcore/0.1", "Host: $host_header", "Accept: application/dns-message", "Content-Type: application/dns-message"], body.view_of())
+    let deadline = deadline_from(timeout_ms)
+    let dial_host = if connect_host.is_empty() { u.host.clone() } else { connect_host.clone() }
+    let raw = if u.scheme == "https" {
+        tls_exchange_once(dial_host, u.port, u.host, ca_file, skip_verify, ["http/1.1"], req, deadline, 65536u64)?
+    } else {
+        http_exchange_plain(dial_host, u.port, req, deadline, 65536u64)?
+    }
+    let parsed: Option<HttpResponse> = try {
+        parse_http_response(raw.view_of(), 65536u64)?
+    } catch {
+        err => .None,
+    }
+    let .Some(resp) = parsed else { return .Err(NetClientError.Incomplete) }
+    if resp.status != 200u16 {
+        return .Err(NetClientError.BadStatus)
+    }
+    if !resp.content_type.is_empty() && !is_dns_message_content_type(resp.content_type) {
+        return .Err(NetClientError.BadContentType)
+    }
+    if resp.body.is_empty() {
+        return .Err(NetClientError.Incomplete)
+    }
+    .Ok(resp.body.clone())
+}
+
+pub fn bootstrap_resolve_a_sync(default_servers: [str], host: str, timeout_ms: u32) -> Option<std.sys.Ipv4Addr> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    // Resolve a DoT/DoH upstream hostname using only plain-IP default-nameserver
+    // entries, avoiding recursive use of encrypted upstreams.
+    let deadline = deadline_from(timeout_ms)
+    for i in 0..default_servers.len() {
+        let raw_srv = default_servers[i].trim()
+        if raw_srv.is_empty() || raw_srv.starts_with("tls://") || raw_srv.starts_with("https://") {
+            continue
+        }
+        let .Some(saddr) = parse_dns_upstream_addr(raw_srv) else { continue }
+        let fam: std.sys.IpFamily = if saddr.is_v6() { .V6 } else { .V4 }
+        let poll = try { std.sys.Poll.open()? } catch { std.sys.IoError { kind: _, path: _ } => continue }
+        let timers = std.sys.TimerHeap.new()
+        let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        let fd_opt: Option<std.os.Fd> = try { Option.Some(std.sys.Net.socket(fam, .Datagram)?) } catch { std.sys.IoError { kind: _, path: _ } => Option.None }
+        let .Some(ufd) = fd_opt else {
+            std.sys.Poll.close(mut poll) ?? ()
+            continue
+        }
+        let raw = std.os.into_raw(move ufd)
+        let q = encode_dns_a_query(0x2244u16, host)
+        let f = std.os.from_raw(raw)
+        let sent = try {
+            let _ = std.sys.Net.send_to(f, saddr, q.view_of())?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+        let _ = std.os.into_raw(move f)
+        if !sent {
+            close_raw_fd(raw)
+            std.sys.Poll.close(mut poll) ?? ()
+            continue
+        }
+        if !register_read(mut poll, raw) {
+            close_raw_fd(raw)
+            std.sys.Poll.close(mut poll) ?? ()
+            continue
+        }
+        let got = wait_ready(mut poll, mut timers, mut ready, deadline)
+        let result: Option<std.sys.Ipv4Addr> = if got {
+            let buf = std.bytes.Bytes.with_capacity(2048)
+            let f2 = std.os.from_raw(raw)
+            let r_ok = try {
+                let info = std.sys.Net.recv_from(f2, mut buf, 2048u64)?
+                info.len >= 12u64
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            let _ = std.os.into_raw(move f2)
+            if r_ok { extract_dns_first_a(buf.view_of()) } else { Option.None }
+        } else {
+            Option.None
+        }
+        std.sys.Poll.deregister(mut poll, raw) ?? ()
+        close_raw_fd(raw)
+        std.sys.Poll.close(mut poll) ?? ()
+        if result is .Some(ip) {
+            return .Some(ip)
+        }
+    }
+    .None
+}
+
+pub fn udp_exchange_sync(saddr: std.sys.SocketAddr, payload: [u8], timeout_ms: u32) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = deadline_from(timeout_ms)
+    let fam: std.sys.IpFamily = if saddr.is_v6() { .V6 } else { .V4 }
+    let poll = try { std.sys.Poll.open()? } catch { std.sys.IoError { kind: _, path: _ } => return .None }
+    let timers = std.sys.TimerHeap.new()
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let fd_opt: Option<std.os.Fd> = try { Option.Some(std.sys.Net.socket(fam, .Datagram)?) } catch { std.sys.IoError { kind: _, path: _ } => Option.None }
+    let .Some(ufd) = fd_opt else {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .None
+    }
+    let raw = std.os.into_raw(move ufd)
+    let f = std.os.from_raw(raw)
+    let sent = try {
+        let _ = std.sys.Net.send_to(f, saddr, payload)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    let _ = std.os.into_raw(move f)
+    if !sent || !register_read(mut poll, raw) {
+        close_raw_fd(raw)
+        std.sys.Poll.close(mut poll) ?? ()
+        return .None
+    }
+    let got = wait_ready(mut poll, mut timers, mut ready, deadline)
+    let out: Option<Vec<u8>> = if got {
+        let buf = std.bytes.Bytes.with_capacity(4096u64)
+        let f2 = std.os.from_raw(raw)
+        let r_ok = try {
+            let info = std.sys.Net.recv_from(f2, mut buf, 4096u64)?
+            info.len > 0u64
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+        let _ = std.os.into_raw(move f2)
+        if r_ok { Option.Some(buf.into_vec()) } else { Option.None }
+    } else {
+        Option.None
+    }
+    std.sys.Poll.deregister(mut poll, raw) ?? ()
+    close_raw_fd(raw)
+    std.sys.Poll.close(mut poll) ?? ()
+    out
+}
