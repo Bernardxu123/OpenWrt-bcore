@@ -15,23 +15,23 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-58E6C4?style=flat-square&amp;labelColor=0B1220" alt="开源协议：MIT" height="20"></a>
-  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.28-FFB454?style=flat-square&amp;labelColor=0B1220" alt="Blood：0.0.28" height="20"></a>
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.29-FFB454?style=flat-square&amp;labelColor=0B1220" alt="Blood：0.0.29" height="20"></a>
   <img src="https://img.shields.io/badge/Target-Linux%20ARM64-7CC4FF?style=flat-square&amp;labelColor=0B1220" alt="目标平台：Linux ARM64" height="20">
   <a href="#实机验证"><img src="https://img.shields.io/badge/Live%20RSS-~9--13%20MiB-FFB454?style=flat-square&amp;labelColor=0B1220" alt="活跃 RSS：约 9–13 MiB" height="20"></a>
   <a href="#当前边界与非目标"><img src="https://img.shields.io/badge/Status-experimental-FF7A8A?style=flat-square&amp;labelColor=0B1220" alt="状态：实验性" height="20"></a>
 </p>
 
 > [!WARNING]
-> **实验性项目 — 未经安全审计。** bcore 是用 [Blood](https://github.com/anomalyco/blood) `0.0.28` 编写的实验性代理内核。Blood `0.0.28` 的 `std.crypto` 与 `tls` 包仍处于 **pre-alpha** 阶段，**尚未经过安全审计**。在未了解相关风险前，请勿将 bcore 用于保护敏感或生产流量。
+> **实验性项目 — 未经安全审计。** bcore 是用 [Blood](https://github.com/anomalyco/blood) `0.0.29` 编写的实验性代理内核。Blood `0.0.29` 的 `std.crypto` 与 `tls` 包仍处于 **pre-alpha** 阶段，**尚未经过安全审计**。在未了解相关风险前，请勿将 bcore 用于保护敏感或生产流量。
 
 **OpenWrt-bcore** 是 **bcore** 的公开仓库。bcore 是一个纯 Blood 编写的单线程轻量代理内核，专为 **OpenWrt + [nikki](https://github.com/morytyann/OpenWrt-nikki)** 打造，兼容 Clash/Mihomo YAML 配置与 **zashboard** 面板（`external-ui` + WebSocket API）。
 
-发布版二进制是一个 **3.26 MiB（3,420,736 B）** 的完全静态 ARM64 musl 可执行文件，仅链接 musl 与一个很小的 Linux UDP TPROXY POSIX shim — 不依赖 OpenSSL、BoringSSL、ngtcp2 等任何 C 密码学/TLS/QUIC 库。它**不含任何 ARMv8.2+ 指令**，可运行在 Cortex-A53 / Airoha AN7581 级别的 ARM64 路由器上。`0.2.2` 版本在 `bcore -v` 中输出 `Mihomo Meta bcore-0.2.2`，在 `/version` 中返回 `bcore-0.2.2`；OpenWrt-nikki 的 LuCI 页面会直接把它显示为**核心版本**。
+发布版二进制是一个 **2.82 MiB（2,953,312 B）** 的完全静态 ARM64 musl 可执行文件，仅链接 musl 与一个很小的 Linux UDP TPROXY POSIX shim — 不依赖 OpenSSL、BoringSSL、ngtcp2 等任何 C 密码学/TLS/QUIC 库。它**不含任何 ARMv8.2+ 指令**，可运行在 Cortex-A53 / Airoha AN7581 级别的 ARM64 路由器上。`0.2.3` 版本在 `bcore -v` 中输出 `Mihomo Meta bcore-0.2.3`，在 `/version` 中返回 `bcore-0.2.3`；OpenWrt-nikki 的 LuCI 页面会直接把它显示为**核心版本**。
 
 ## 目录
 
 - [核心亮点](#核心亮点)
-- [0.2.2 优化重点](#022-优化重点)
+- [0.2.3 优化重点](#023-优化重点)
 - [协议与能力矩阵](#协议与能力矩阵)
 - [OpenWrt-nikki 安装、旁路验证与回滚](#openwrt-nikki-安装旁路验证与回滚)
 - [Tsubasa v2 Streams 路由器部署](#tsubasa-v2-streams-路由器部署)
@@ -58,15 +58,14 @@
 
 ---
 
-## 0.2.2 优化重点
+## 0.2.3 优化重点
 
-`0.2.2` 在 `0.2.1-opt` 的内存/栈帧瘦身与 FEC SIMD 基础上，专项修复 Tsubasa 客户端对官方 `tsubasa-tun v314.03` 真网连接的大窗口死锁与 CPU 开销。
+`0.2.3` 将构建工具链升级到 **Blood `0.0.29`**，并延续 `0.2.2` 的 Tsubasa v2 Streams 真网修复。
 
-- **大窗口死锁修复**：乱序重组由「segment 数硬顶 256」改为相邻/重叠区间传递合并并按 `stream_window` 字节限界，彻底消除 `2M/512K` 等放大窗口下载百余 KB 后崩塌至 ~0.01 Mbps 的死锁（`1M/256K` 与 `2M/512K` 均可拉满 50 MiB）。
-- **AES-256-CTR 与热路径优化**：obfs 的 AES-256-CTR 改用 T-table 轮函数并缓存派生后的 `obfs_rk`（消除逐包 SHA-256 与轮密钥展开）；顺序流数据直写 `recv_ready`；`settled_watermark` 推进线性化；拷贝统一走批量 `push_bytes`。A53 微基准单包 `obfs_unwrap`+`aead_open`（1449 B）由约 **188 µs 降至 102 µs（约 -46%）**。
-- **吞吐与内存实测**：在 4× Cortex-A53 / 无 swap / PPPoE 1492 路由器上直连官方 `tsubasa-tun v314.03`（`obfs=tls`、`mtu: 1452`），下载 VPS 本地 50 MiB 文件：`1M/256K` 与 `2M/512K`（含 FEC 开/关、多台节点）全部 HTTP 200 收满 50 MiB，快档吞吐 **14–29 Mbps**（`2M/512K` 最高 **~29.3 Mbps**），`MiB/CPU·s` 从 **1.14** 提升至 **3.5–5.5**（典型快档），Tsubasa 传输期 `VmRSS` 峰值 **约 4.4–5.3 MB**，`Udp RcvbufErrors` 增量 **0**。Tsubasa 节点在 YAML 中的 `conn-window` / `stream-window` 推荐 `2M` / `512K`。
-- **0.2.1-opt 基线保留**：延续 `0.2.1-opt` 的 `ProxyMeta`/`ConnSlot` 瘦身（每槽 -240 B）、`GF(256)` FEC NEON `tbl` 加速（主机 encode ≈7.9×、recover ≈4.6×）与 API 预认证 / TPROXY `MSG_TRUNC` 加固。
-- **验证结果**：**221/221** 项 Blood 测试通过（含新增大窗口段合并与重叠去重回归测试）；`blood check --all-errors` 通过；静态 stripped ARM64 发布产物 `3,420,736 B`，禁用 ARMv8.2+ 指令数为 0。
+- **Blood 0.0.29 工具链与依赖刷新**：`yaml` / `trie` / `cache` / `regex` / `tls` 锁定至 `v0.0.29`；`yaml.parse` 更名为 `yaml.Doc.parse`；为 `std.os.from_raw` 补齐 `std.os.Libc` 能力声明与离线测试层。
+- **更小体积、更低内存**：ARM64 stripped 静态产物由 `3,420,736 B` 降至 **`2,953,312 B`（约 2.82 MiB，-14.0%）**，现网稳态 `VmRSS` 约 **7.8 MB**。
+- **Tsubasa `v314.03` 对齐（继承 0.2.2）**：乱序重组由 256 段硬顶改为按 `stream_window` 字节限界的区间传递合并，消除 `2M/512K` 大窗口死锁；obfs AES-256-CTR 使用 T-table 轮函数与 `obfs_rk` 缓存（单包 `obfs_unwrap + aead_open` 约 **-46%**）；顺序流直写 `recv_ready`；`settled_watermark` 线性推进。真网 `2M/512K` 完整收满 50 MiB，快档约 14–29 Mbps，`Udp RcvbufErrors` 增量 0。
+- **验证结果**：**221/221** 项 Blood 测试通过；`blood check --all-errors` 通过；静态 stripped ARM64 产物 `2,953,312 B`，禁用 ARMv8.2+ 指令数为 0。
 
 ---
 
@@ -121,7 +120,7 @@ ssh root@<ROUTER_IP> 'sha256sum /tmp/bcore && chmod 755 /tmp/bcore && /tmp/bcore
 预期输出：
 
 ```text
-Mihomo Meta bcore-0.2.2
+Mihomo Meta bcore-0.2.3
 ```
 
 ### 2. 替换前先校验现网配置
@@ -161,7 +160,7 @@ netstat -lntu | grep -E ":(7890|7891|7892|1053|9090)\b"
 '
 ```
 
-LuCI 状态页的“核心版本”此时应显示 **`bcore-0.2.2`**。在确认新内核稳定前，请保留 `/tmp/mihomo.bak`（或复制到 PC）。
+LuCI 状态页的“核心版本”此时应显示 **`bcore-0.2.3`**。在确认新内核稳定前，请保留 `/tmp/mihomo.bak`（或复制到 PC）。
 
 ### 4. 旁路冒烟验证（不修改现网 profile）
 
@@ -298,7 +297,7 @@ rules:
 - **本版暂不做 HTTP/2、gRPC 与 XHTTP。** 为保持内核小而精、易维护，主动跳过 Route B；仅当出现真实 XHTTP-only 节点并确有必要时，才重新考虑最小 XHTTP packet-up 子集。
 - **Tsubasa 范围刻意收窄。** 仅客户端出站（净室实现）：无 ML-KEM-768 后量子交换、无 QUIC look、无短帧、无服务端 Listener、TUN、Mesh 或 relay。事件循环集成中每个出站会话使用单个 UDP socket（`paths: 1`）；`server` 域名在事件循环启动前只解析一次；Provider 热重载不会重新解析 DNS 或为 `tsubasa` 节点预派生 PSK。
 - **TUIC 高级选项目前仅解析、不生效：** 为配置兼容性接受 `congestion-controller` 与 `reduce-rtt`，TUIC UDP 走的仍是已实现的 native/quic 中继路径。
-- **Blood `0.0.28` 的密码学/TLS 仍为 pre-alpha 且未经审计。** 请把 bcore 视作实验性项目；在未理解风险前，不要承载敏感或生产流量。
+- **Blood `0.0.29` 的密码学/TLS 仍为 pre-alpha 且未经审计。** 请把 bcore 视作实验性项目；在未理解风险前，不要承载敏感或生产流量。
 - **v0.2.1-opt 未引入 EIP93 硬件加密卸载、多 worker 线程或 UDP 复用。** EIP93 `AF_ALG` 经评估无实测收益（探针挂起）；多 worker 与 UDP 复用前置条件/隔离 soak 不满足；继续以单线程纯 Blood 软件回退为基线。
 - **部分 Mihomo 高级语义仍不完整。** 例如某些路径下 HTTPS 探测 URL 仍按 80 端口处理，`expected-status` / `max-failed-times` 未完整执行，未实现 TLS 会话恢复，部分协议发送侧边界场景仍做了简化。
 - **VLESS / VMess / AnyTLS 不提供 TPROXY UDP。** 代理 UDP TPROXY 支持 `DIRECT` / `REJECT` / Hysteria2 / Shadowsocks / Trojan / TUIC / Tsubasa；其他出站协议的 UDP 会记录日志并跳过。
@@ -307,9 +306,9 @@ rules:
 
 ## 密码学与 FFI 边界
 
-- **零外部 C 密码学、TLS、QUIC 库** — 不使用 OpenSSL、BoringSSL、LibreSSL 或 ngtcp2。密码学原语、TLS 1.3、REALITY、QUIC/HTTP3 与 Tsubasa 均在 Blood 中基于 Blood `std.crypto` 与 `tls`（`0.0.28`）实现。
+- **零外部 C 密码学、TLS、QUIC 库** — 不使用 OpenSSL、BoringSSL、LibreSSL 或 ngtcp2。密码学原语、TLS 1.3、REALITY、QUIC/HTTP3 与 Tsubasa 均在 Blood 中基于 Blood `std.crypto` 与 `tls`（`0.0.29`）实现。
 - **Linux 上仅有一个 C 源文件：** [`src/tproxy_shim.c`](src/tproxy_shim.c)，用于 UDP TPROXY 的小型 POSIX socket shim（`IP_TRANSPARENT` / `IPV6_TRANSPARENT`、`IP_RECVORIGDSTADDR` 与 `recvmsg` 控制消息解析）。
-- **安全状态：** Blood `0.0.28` 的 `std.crypto` 与 `tls` 仍为 pre-alpha 且未经安全审计。在上游密码学栈完成审计前，应预期存在侧信道、内存安全与协议边界风险。
+- **安全状态：** Blood `0.0.29` 的 `std.crypto` 与 `tls` 仍为 pre-alpha 且未经安全审计。在上游密码学栈完成审计前，应预期存在侧信道、内存安全与协议边界风险。
 
 ---
 
@@ -319,9 +318,9 @@ rules:
 
 | 指标 | 实测 / 验证结果 |
 |---|---|
-| 发布二进制 | `3,420,736 B`（strip 后，**3.26 MiB**），ARM64 静态 musl（`bcore-0.2.2`） |
+| 发布二进制 | `2,953,312 B`（strip 后，**2.82 MiB**），ARM64 静态 musl（`bcore-0.2.3`） |
 | 运行检查 | **221/221** Blood 测试；`blood check --all-errors` 通过；profile `-t` 通过；禁用 ARMv8.2+ 指令数为 0（`CRYPTO_OPT` 单独报告，HWCAP 门控） |
-| 实机部署 | 真实 OpenWrt 路由器上的 OpenWrt-nikki 内核；`GET /version` 返回 `bcore-0.2.2`；核心日志无 `fatal`/`panic` |
+| 实机部署 | 真实 OpenWrt 路由器上的 OpenWrt-nikki 内核；`GET /version` 返回 `bcore-0.2.3`；核心日志无 `fatal`/`panic` |
 | Tsubasa 真网 50 MiB | `1M/256K` 与 `2M/512K` 全部完整收满（HTTP 200）；快档 **14–29 Mbps**（`2M/512K` 最高 ~29.3 Mbps）；`MiB/CPU·s` **3.5–5.5**（优化前 1.14） |
 | Tsubasa 资源占用 | 传输期 `VmRSS` 峰值 **约 4.4–5.3 MB**；`Udp RcvbufErrors` 增量 **0**；整机常态运行 `VmRSS` 约 8 MiB |
 | Tsubasa NTP 安全 | 墙钟仅用于握手时间戳 / ±120 s 校验；重传、超时、keepalive 与空闲定时器均使用单调时钟 |
@@ -332,7 +331,7 @@ rules:
 
 ### 前置条件
 
-- [Blood](https://github.com/anomalyco/blood) **`0.0.28`**（`blood --version`）。
+- [Blood](https://github.com/anomalyco/blood) **`0.0.29`**（`blood --version`）。
 - Clang 16+ 与一个 C 链接器（用于唯一的 TPROXY C shim）。
 - 依赖（`yaml`、`trie`、`cache`、`regex`、`tls`）在 `package.blood` 中声明，并由 `package.lock` 锁定。
 - 交叉编译需要本地**不纳入版本管理**的 `sysroot-arm64/` musl sysroot（Alpine v3.21 `aarch64` musl 与 gcc 运行时对象），以及 `llvm-strip`、`llvm-objdump`、`readelf`。
@@ -344,7 +343,7 @@ blood check --all-errors
 blood test
 ```
 
-在 Blood `0.0.28` 上的预期结果：
+在 Blood `0.0.29` 上的预期结果：
 
 - `blood check --all-errors`：`ok: check`
 - `blood test`：**`221/221`** 通过（`picked=221 passed=221 failed=0`）
@@ -377,7 +376,7 @@ dist/bcore-aarch64-linux-musl.stripped
 ```text
 bcore -f config.yaml -d /path/to/workdir        # 启动
 bcore -t -f config.yaml -d /path/to/workdir     # 仅校验配置
-bcore -v                                        # 输出：Mihomo Meta bcore-0.2.2
+bcore -v                                        # 输出：Mihomo Meta bcore-0.2.3
 bcore --probe-tls example.com --fp chrome       # 独立 TLS 握手 / CA 信任探测
 ```
 
@@ -386,7 +385,7 @@ bcore --probe-tls example.com --fp chrome       # 独立 TLS 握手 / CA 信任�
 | `-f <path>` | 配置文件 YAML 路径 |
 | `-d <dir>` | 工作目录（`external-ui`、Provider 与 `.mrs` 的相对路径以此为基准） |
 | `-t` | 校验配置后退出（0 = 有效） |
-| `-v`, `--version` | 输出 `Mihomo Meta bcore-0.2.2`，供 OpenWrt-nikki 版本识别 |
+| `-v`, `--version` | 输出 `Mihomo Meta bcore-0.2.3`，供 OpenWrt-nikki 版本识别 |
 | `--ca-file <pem>` | 自定义 CA 根证书包，用于 TLS 校验 |
 | `--probe-tls <host>` | 通过 TLS 1.3 连接 `<host>:443` 并报告握手 / 校验结果 |
 | `--path <path>` | 与 `--probe-tls` 配合的 HTTP 请求路径（默认 `/`） |
@@ -401,6 +400,7 @@ bcore --probe-tls example.com --fp chrome       # 独立 TLS 握手 / CA 信任�
 
 预编译的静态 ARM64 musl 二进制发布在 [GitHub Releases](https://github.com/Bernardxu123/OpenWrt-bcore/releases)；二进制不提交进 Git。路由器部署附件为 `bcore-aarch64-linux-musl.stripped`（可选 `bcore.exe` 为 Windows x64 主机版，用于本地配置校验）。完整版本历史见 [CHANGELOG.md](CHANGELOG.md)。
 
+- **v0.2.3 (`bcore-0.2.3`)** — Blood 0.0.29 工具链升级、二进制 -14.0% 至约 2.82 MiB、稳态 `VmRSS` 约 7.8 MB、保留 Tsubasa v314.03 修复、221 项测试。
 - **v0.2.2 (`bcore-0.2.2`)** — Tsubasa 对齐 `tsubasa-tun v314.03` 真网优化、大窗口死锁修复、AES-256-CTR T-table 加速（单包 obfs+AEAD -46%）、221 项测试。
 - **v0.2.1 (`bcore-0.2.1-opt`)** — 内存/栈帧/代码瘦身、GF(256) FEC SIMD、热路径削减、209 项测试。
 - **v0.2.0 (`bcore-0.2.0-tsubasa`)** — 主力协议补全、非阻塞 DNS + Provider 热重载、Tsubasa v2 Streams、200 项测试。
@@ -414,7 +414,7 @@ bcore --probe-tls example.com --fp chrome       # 独立 TLS 握手 / CA 信任�
 ```text
 assets/                  README 横幅与中英文切换 SVG
 main.blood               CLI 入口、监听器、配置引导
-package.blood            Blood 包清单（依赖锁定到 Blood v0.0.28）
+package.blood            Blood 包清单（依赖锁定到 Blood v0.0.29）
 package.lock             锁定的 Blood 包依赖
 TSUBASA_SPEC_LOCK.md     Tsubasa v2 Streams 线协议锁定（Phase 0）
 CHANGELOG.md             版本历史
@@ -463,7 +463,7 @@ MIT License，详见 [LICENSE](LICENSE)。与 [mihomo](https://github.com/MetaCu
 
 ## 致谢
 
-- [Blood](https://github.com/anomalyco/blood) — 语言、编译器、`std`，以及 `yaml`、`trie`、`cache`、`regex`、`tls` 包（`v0.0.28`）。
+- [Blood](https://github.com/anomalyco/blood) — 语言、编译器、`std`，以及 `yaml`、`trie`、`cache`、`regex`、`tls` 包（`v0.0.29`）。
 - [mihomo](https://github.com/MetaCubeX/mihomo) 与 Clash — 配置 schema、API 语义与参考内核行为。
 - [OpenWrt-nikki](https://github.com/morytyann/OpenWrt-nikki) — bcore 所面向的 OpenWrt 透明代理集成。
 - [zashboard](https://github.com/Zephyruso/zashboard) — 由 bcore `external-ui` 与 WebSocket API 托管的面板 UI。

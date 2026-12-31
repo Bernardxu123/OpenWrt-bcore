@@ -2,6 +2,22 @@
 
 本文件记录 OpenWrt-bcore（bcore）的公开版本变更。版本号与 `bcore -v` / API `/version` 的对应关系见各版本说明。
 
+## [0.2.3] - 2027-01-01
+
+版本标识：`bcore-0.2.3`（`bcore -v` 输出 `Mihomo Meta bcore-0.2.3`；`/version` 返回 `bcore-0.2.3`）。
+
+本版将构建工具链升级到 **Blood `0.0.29`**，继承 `0.2.2` 的 Tsubasa 对齐 `tsubasa-tun v314.03` 与大窗口死锁修复，并进一步削减二进制体积与运行内存。
+
+- **Blood 0.0.29 迁移**：锁定依赖同步至 `v0.0.29`（`yaml`、`trie`、`cache`、`regex`、`tls`），`yaml.parse` 更名 `yaml.Doc.parse`，为 `std.os.from_raw` 补齐 `std.os.Libc` 能力声明与离线测试层。
+- **体积与内存**：ARM64 stripped 静态产物由 `3,420,736 B` 降至 **`2,953,312 B`（约 2.82 MiB，-14.0%）**；现网稳态 `VmRSS` 约 **7.8 MB**，单线程事件循环不变。
+- **Tsubasa 基线保留**：对齐官方 `tsubasa-tun v314.03` 的大窗口流重组死锁修复、AES-256-CTR T-table 轮函数与 `obfs_rk` 缓存（单包 `obfs_unwrap + aead_open` 约 -46%）、顺序快路径与线性水位推进全部保留。
+
+### 验证
+
+- `blood check --all-errors` 通过；`blood test` **221/221** 全绿。
+- ARM64 静态构建审计：`PT_INTERP`/`DT_NEEDED` 均无、无动态段；禁用 ARMv8.2+/LSE/dot 指令数 = **0**。
+- 主路由实机部署：`GET /version` 返回 `bcore-0.2.3`，核心日志无 `fatal`/`panic`，现网 18 组 / 50 规则 / 129 代理加载正常。
+
 ## [0.2.2] - 2027-01-01
 
 版本标识：`bcore-0.2.2`（`bcore -v` 输出 `Mihomo Meta bcore-0.2.2`；`/version` 返回 `bcore-0.2.2`）。
