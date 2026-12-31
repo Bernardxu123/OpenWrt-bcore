@@ -538,10 +538,6 @@ pub fn AsyncDnsUpstream.take_response(mut d: AsyncDnsUpstream) -> Vec<u8> {
     out
 }
 
-pub fn AsyncDnsUpstream.current_target(d: AsyncDnsUpstream) -> Option<AsyncDnsTarget> {
-    d.current.clone()
-}
-
 pub fn AsyncDnsUpstream.want_write(d: AsyncDnsUpstream) -> bool {
     match d.phase {
         .Connecting | .Sending => true,

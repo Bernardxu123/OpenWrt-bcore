@@ -1109,10 +1109,6 @@ pub fn quic_poll_retransmit(mut q: QuicClient, now_ns: u64, rand_bytes: [u8]) ->
     resend
 }
 
-pub fn quic_client_start(params: TlsClientParams, move roots: tls.TrustStore, seed: [u8; 32], now: std.time.Timestamp, peer_addr: std.sys.SocketAddr, auth_pw: str, obfs_mode: str, obfs_pw: str, obfs_min: u16, obfs_max: u16, target_addr_str: str) -> (QuicClient, Vec<Vec<u8>>) fails { Tls13Error } {
-    quic_client_start_at(params, move roots, seed, now, 0u64, peer_addr, auth_pw, obfs_mode, obfs_pw, obfs_min, obfs_max, target_addr_str)?
-}
-
 pub fn quic_client_start_at(params: TlsClientParams, move roots: tls.TrustStore, seed: [u8; 32], now: std.time.Timestamp, now_ns: u64, peer_addr: std.sys.SocketAddr, auth_pw: str, obfs_mode: str, obfs_pw: str, obfs_min: u16, obfs_max: u16, target_addr_str: str) -> (QuicClient, Vec<Vec<u8>>) fails { Tls13Error } {
     quic_client_start_at_impl(params, move roots, 0u64, seed, now, now_ns, peer_addr, auth_pw, obfs_mode, obfs_pw, obfs_min, obfs_max, target_addr_str)?
 }
@@ -1653,10 +1649,6 @@ pub fn quic_core_stream_ids(q: QuicClient) -> Vec<u64> {
     q.rx_streams.keys_view().to_vec()
 }
 
-pub fn quic_send_app_data(mut q: QuicClient, data: [u8], rand_bytes: [u8]) -> Vec<Vec<u8>> fails { Hy2Error } {
-    quic_send_app_data_at(mut q, data, rand_bytes, 0u64)?
-}
-
 pub fn quic_send_app_data_at(mut q: QuicClient, data: [u8], rand_bytes: [u8], now_ns: u64) -> Vec<Vec<u8>> fails { Hy2Error } {
     let out: Vec<Vec<u8>> = []
     if q.phase != .Ready || !q.c_ap.valid {
@@ -1686,10 +1678,6 @@ pub fn quic_send_hy2_udp(mut q: QuicClient, session_id: u32, packet_id: u16, add
     let msg = std.bytes.Bytes.with_capacity(payload.len + addr.len() + 16)
     encode_hy2_udp_message(session_id, packet_id, 0u8, 1u8, addr, payload, mut msg)?
     quic_core_send_datagram(mut q, msg.view_of(), rand_bytes)?
-}
-
-pub fn quic_on_datagram(mut q: QuicClient, wire: [u8], rand_bytes: [u8], mut out_app: std.bytes.Bytes) -> Vec<Vec<u8>> fails { Tls13Error } {
-    quic_on_datagram_at(mut q, wire, rand_bytes, 0u64, mut out_app)?
 }
 
 priv fn maybe_step_init_hs(mut q: QuicClient) fails { Tls13Error } {
@@ -1769,8 +1757,18 @@ pub fn quic_on_datagram_at(mut q: QuicClient, wire: [u8], rand_bytes: [u8], now_
 /// and emits Initial/Handshake ACK + client Finished datagrams. Protocol
 /// adapters run between this and `quic_core_finish`.
 pub fn quic_core_ingest(mut q: QuicClient, rv: [u8], rand_bytes: [u8], now_ns: u64) -> QuicIngestResult fails { Tls13Error } {
-    let dec = std.bytes.Bytes.with_capacity(2048u64)
-    quic_core_ingest_dec(mut q, rv, mut dec, rand_bytes, now_ns)?
+    let dec = std.mem.replace(mut q.rx_dec, std.bytes.Bytes.new())
+    dec.clear()
+    let res: Result<QuicIngestResult, Tls13Error> = try {
+        .Ok(quic_core_ingest_dec(mut q, rv, mut dec, rand_bytes, now_ns)?)
+    } catch {
+        err => .Err(err),
+    }
+    q.rx_dec = move dec
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
 }
 
 priv fn quic_core_ingest_dec(mut q: QuicClient, rv: [u8], mut dec: std.bytes.Bytes, rand_bytes: [u8], now_ns: u64) -> QuicIngestResult fails { Tls13Error } {
@@ -2042,17 +2040,6 @@ pub fn quic_core_finish(mut q: QuicClient, rand_bytes: [u8], now_ns: u64, got_ap
         }
         for d in move one { out_dgrams.push(move d) }
     }
-}
-
-/// Protocol-agnostic single-shot receive helper (raw wire, no Hysteria2 obfs).
-pub fn quic_core_on_datagram_at(mut q: QuicClient, wire: [u8], rand_bytes: [u8], now_ns: u64) -> Vec<Vec<u8>> fails { Tls13Error } {
-    if wire.len > q.max_rx_wire { q.max_rx_wire = wire.len }
-    let res = quic_core_ingest(mut q, wire, rand_bytes, now_ns)?
-    let got_ap = res.got_ap_pn
-    let remind = res.remind_ack
-    let out_dgrams: Vec<Vec<u8>> = move res.dgrams
-    quic_core_finish(mut q, rand_bytes, now_ns, got_ap, remind, mut out_dgrams)?
-    out_dgrams
 }
 
 /// Hysteria2 adapter state machine (H3 CONNECT auth status + TCP tunnel

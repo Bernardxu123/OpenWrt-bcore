@@ -31,9 +31,6 @@ namespace bcore
 pub const TSUBASA_VERSION: u8 = 2u8
 pub const TSUBASA_CAP_STREAMS: u64 = 8u64
 pub const TSUBASA_CAP_UDP: u64 = 16u64
-pub const TSUBASA_HEADER_LEN: u64 = 12u64
-pub const TSUBASA_TAG_LEN: u64 = 16u64
-pub const TSUBASA_DATA_OVERHEAD: u64 = 28u64
 pub const TSUBASA_OBFS_OVERHEAD: u64 = 17u64
 pub const TSUBASA_MAX_PATHS: u64 = 16u64
 pub const TSUBASA_MAX_ENDPOINTS: u64 = 16u64
@@ -279,10 +276,6 @@ pub fn tsubasa_endpoint_scheduler_current(s: TsubasaEndpointScheduler) -> Option
     .Some(TsubasaEndpoint { addr: s.endpoints[s.active].addr.clone(), port: s.endpoints[s.active].port })
 }
 
-pub fn tsubasa_endpoint_scheduler_mark_success(mut s: TsubasaEndpointScheduler) {
-    s.active_failures = 0u32
-}
-
 pub fn tsubasa_endpoint_scheduler_select_path(mut s: TsubasaEndpointScheduler) -> u8 {
     let p = s.paths
     if p <= 1u64 {
@@ -362,12 +355,6 @@ pub fn TsubasaRng.next_u32(mut r: TsubasaRng) -> u32 {
     let b: [u8; 4] = [0u8; 4]
     r.fill(mut b)
     std.bytes.load_u32_be(b, 0u64)
-}
-
-pub fn TsubasaRng.next_u8(mut r: TsubasaRng) -> u8 {
-    let b: [u8; 1] = [0u8; 1]
-    r.fill(mut b)
-    b[0]
 }
 
 // Inclusive range [lo, hi].
@@ -1494,13 +1481,6 @@ pub fn tsubasa_frame_push_repair(mut out: std.bytes.Bytes, first: u64, span: u64
     out.push_bytes(symbol)
 }
 
-pub fn tsubasa_frame_push_ack_rate(mut out: std.bytes.Bytes, seq: u64, ack_every: u64, delay_us: u64) {
-    out.push_byte(0x09u8)
-    tsubasa_varint_push(mut out, seq)
-    tsubasa_varint_push(mut out, ack_every)
-    tsubasa_varint_push(mut out, delay_us)
-}
-
 pub fn tsubasa_frame_push_datagram(mut out: std.bytes.Bytes, stream_id: u64, data: [u8]) {
     out.push_byte(0x0au8)
     tsubasa_varint_push(mut out, stream_id)
@@ -2309,18 +2289,6 @@ pub fn tsubasa_client_set_endpoints(mut c: TsubasaClient, endpoints: Vec<Tsubasa
     true
 }
 
-pub fn tsubasa_client_active_endpoint(c: TsubasaClient) -> u64 {
-    c.sched.active
-}
-
-pub fn tsubasa_client_active_path(c: TsubasaClient) -> u8 {
-    c.sched.path
-}
-
-pub fn tsubasa_client_current_endpoint(c: TsubasaClient) -> Option<TsubasaEndpoint> {
-    tsubasa_endpoint_scheduler_current(c.sched)
-}
-
 pub fn tsubasa_client_endpoint_at(c: TsubasaClient, idx: u64) -> Option<TsubasaEndpoint> {
     if idx >= c.sched.endpoints.len() {
         return .None
@@ -2667,16 +2635,6 @@ pub fn tsubasa_effective_max_datagram(c: TsubasaClient) -> u64 {
         return c.peer_sizes_largest
     }
     m
-}
-
-priv fn tsubasa_total_avoided(c: TsubasaClient, total: u64) -> bool {
-    if c.cfg.avoid_enabled && total >= c.cfg.avoid_low && total <= c.cfg.avoid_high {
-        return true
-    }
-    if c.peer_sizes_low > 0u64 && c.peer_sizes_high >= c.peer_sizes_low && total >= c.peer_sizes_low && total <= c.peer_sizes_high {
-        return true
-    }
-    false
 }
 
 priv fn tsubasa_avoid_pad_target(c: TsubasaClient, min_total: u64, max_total: u64) -> Option<u64> {
@@ -3068,17 +3026,6 @@ priv fn tsubasa_enqueue_numbered(mut c: TsubasaClient, frames_bytes: [u8], strea
         acked: false,
     })
     .Some(pn)
-}
-
-priv fn tsubasa_pending_wire_count(c: TsubasaClient) -> u64 {
-    let n = c.pending_repairs.len() + c.pending_handshake.len()
-    let total = n
-    for i in 0..c.unacked.len() {
-        if c.unacked[i].wire_pending {
-            total += 1u64
-        }
-    }
-    total
 }
 
 // ---------------------------------------------------------------------------
@@ -3481,10 +3428,6 @@ pub fn tsubasa_stream_fin(mut c: TsubasaClient, id: u64, now_ns: u64) fails { Ts
         fail .WrongStreamKind
     }
     c.streams[idx].send_closed = true
-}
-
-pub fn tsubasa_stream_close(mut c: TsubasaClient, id: u64, now_ns: u64) fails { TsubasaError } {
-    tsubasa_stream_fin(mut c, id, now_ns)?
 }
 
 pub fn tsubasa_stream_reset(mut c: TsubasaClient, id: u64, code: u8, now_ns: u64) fails { TsubasaError } {

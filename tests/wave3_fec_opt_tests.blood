@@ -1,0 +1,277 @@
+namespace bcore
+
+// Additive Wave3 FEC optimization tests.  They exercise the SIMD nibble-table
+// GF(256) multiply-add path against scalar arithmetic, including every nonzero
+// coefficient against every byte value, all tail lengths and max width.
+
+@overflow(wrap)
+priv fn wave3_fec_data(seed: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let st = (seed ^ 0x9e3779b97f4a7c15u64) | 1u64
+    let i = 0u64
+    while i < len {
+        let x = st ^ (st << 13u64)
+        let y = x ^ (x >> 7u64)
+        let z = y ^ (y << 17u64)
+        st = z
+        out.push((z & 0xffu64).to_u8())
+        i = i + 1u64
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn wave3_fec_fill_rng(seed: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let state = seed | 1u64
+    let i = 0u64
+    while i < len {
+        state = state ^ (state << 13u64)
+        state = state ^ (state >> 7u64)
+        state = state ^ (state << 17u64)
+        out.push((state & 0xffu64).to_u8())
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn wave3_fec_clone(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    for i in 0..data.len() {
+        out.push(data[i])
+    }
+    out
+}
+
+// Plain scalar reference of the original encode loop, used to prove the
+// vectorized encode stays bit-exact.
+priv fn wave3_fec_scalar_encode(sources: Vec<Vec<u8>>, seed: u32, legacy: bool) -> Vec<u8> {
+    let empty: Vec<u8> = []
+    let n = sources.len()
+    if n == 0u64 || n > TSUBASA_FEC_MAX_SOURCES {
+        return empty
+    }
+    let width = 0u64
+    for i in 0..n {
+        if sources[i].len() > width {
+            width = sources[i].len()
+        }
+    }
+    if width + 2u64 > TSUBASA_FEC_MAX_WIDTH {
+        return empty
+    }
+    let out: Vec<u8> = std.Vec.filled<u8>(width + 2u64, 0u8)
+    let cs = tsubasa_fec_coeffs(seed, n, legacy)
+    if cs.len() != n {
+        return empty
+    }
+    for i in 0..n {
+        let c = cs[i]
+        let src = sources[i]
+        let hi = ((src.len() >> 8u64) & 0xffu64).to_u8()
+        let lo = (src.len() & 0xffu64).to_u8()
+        out[0] = out[0] ^ tsubasa_gf_mul(c, hi)
+        out[1] = out[1] ^ tsubasa_gf_mul(c, lo)
+        for j in 0..src.len() {
+            out[2u64 + j] = out[2u64 + j] ^ tsubasa_gf_mul(c, src[j])
+        }
+    }
+    out
+}
+
+priv fn wave3_fec_roundtrip(lens: Vec<u64>, missing_count: u64, legacy: bool, seed: u64) -> bool {
+    let k = lens.len()
+    if k == 0u64 || missing_count > k {
+        return false
+    }
+    let sources: Vec<Vec<u8>> = Vec.with_capacity(k)
+    for i in 0..k {
+        sources.push(wave3_fec_data(seed.wrapping_add(i * 131u64 + 7u64), lens[i]))
+    }
+    let rep_count = missing_count + 5u64
+    let repairs: Vec<TsubasaRepair> = Vec.with_capacity(rep_count)
+    for rr in 0..rep_count {
+        let r = rep_count - 1u64 - rr
+        let rseed = tsubasa_repair_seed((seed & 0xffffffffu64).to_u32(), r.to_u32())
+        let coded = tsubasa_fec_encode(sources, rseed, legacy)
+        if coded.len() < 2u64 {
+            return false
+        }
+        repairs.push(TsubasaRepair { seed: rseed, data: move coded })
+    }
+    let perm: Vec<u64> = Vec.with_capacity(k)
+    for i in 0..k {
+        perm.push(i)
+    }
+    let rng_state = (seed.wrapping_mul(3u64) | 1u64)
+    if k > 1u64 {
+        let idx = k - 1u64
+        while idx > 0u64 {
+            let x = rng_state ^ (rng_state << 13u64)
+            let y = x ^ (x >> 7u64)
+            let z = y ^ (y << 17u64)
+            rng_state = z
+            let j = z % (idx + 1u64)
+            perm.swap(idx, j)
+            idx = idx - 1u64
+        }
+    }
+    let erased: Vec<bool> = Vec.with_capacity(k)
+    for _i in 0..k {
+        erased.push(false)
+    }
+    for i in 0..missing_count {
+        erased[perm[i]] = true
+    }
+    let opts: Vec<Option<Vec<u8>>> = Vec.with_capacity(k)
+    for i in 0..k {
+        if erased[i] {
+            opts.push(.None)
+        } else {
+            opts.push(.Some(wave3_fec_clone(sources[i].view_of())))
+        }
+    }
+    match tsubasa_fec_recover(opts, repairs, legacy) {
+        .Some(rec) => {
+            if rec.len() != k {
+                return false
+            }
+            for i in 0..k {
+                if rec[i].len() != sources[i].len() {
+                    return false
+                }
+                if rec[i].view_of() != sources[i].view_of() {
+                    return false
+                }
+            }
+            true
+        },
+        .None => false,
+    }
+}
+
+test "wave3 fec simd gf multiply exhaustive coefficients and bytes" {
+    // Source bytes are exactly 0..255, so every 16-byte vector chunk contains
+    // distinct values and all 256 byte values are covered by the SIMD path.
+    let src: Vec<u8> = Vec.with_capacity(256u64)
+    for i in 0..256u64 {
+        src.push(i.to_u8())
+    }
+    let sources: Vec<Vec<u8>> = Vec.with_capacity(1u64)
+    sources.push(move src)
+
+    // Find one non-legacy seed for every nonzero GF coefficient.
+    let seeds: [u64; 256] = [0u64; 256]
+    let found: [bool; 256] = [false; 256]
+    let covered = 0u64
+    let s = 0u64
+    while covered < 255u64 && s < 100000u64 {
+        let cs = tsubasa_fec_coeffs(s.to_u32(), 1u64, false)
+        if cs.len() == 1u64 {
+            let c = cs[0].to_u64()
+            if c != 0u64 && !found[c] {
+                found[c] = true
+                seeds[c] = s
+                covered = covered + 1u64
+            }
+        }
+        s = s + 1u64
+    }
+    assert covered == 255u64
+
+    for c in 1..256u64 {
+        assert found[c]
+        let cu = c.to_u8()
+        let cs = tsubasa_fec_coeffs(seeds[c].to_u32(), 1u64, false)
+        assert cs.len() == 1u64 && cs[0] == cu
+        let coded = tsubasa_fec_encode(sources, seeds[c].to_u32(), false)
+        assert coded.len() == 258u64
+        assert coded[0] == tsubasa_gf_mul(cu, 1u8)
+        assert coded[1] == tsubasa_gf_mul(cu, 0u8)
+        for j in 0..256u64 {
+            assert coded[2u64 + j] == tsubasa_gf_mul(cu, j.to_u8())
+        }
+    }
+}
+
+test "wave3 fec encode matches scalar reference across width tails" {
+    let lens: Vec<u64> = [0u64, 1u64, 15u64, 16u64, 17u64, 31u64, 32u64, 33u64, 47u64, 48u64, 49u64, 63u64, 64u64, 65u64, 255u64, 256u64, 257u64, 1199u64, 1200u64]
+    let sources: Vec<Vec<u8>> = Vec.with_capacity(lens.len())
+    for i in 0..lens.len() {
+        sources.push(wave3_fec_data(0x1000u64 + i * 977u64, lens[i]))
+    }
+    for legacy in [true, false] {
+        for seed in [0u32, 1u32, 0x12345678u32] {
+            let want = wave3_fec_scalar_encode(sources, seed, legacy)
+            let got = tsubasa_fec_encode(sources, seed, legacy)
+            assert got.len() == want.len()
+            assert got.view_of() == want.view_of()
+        }
+    }
+
+    // Max symbol width 65535 (source length 65533) also matches scalar encode.
+    let max_sources: Vec<Vec<u8>> = Vec.with_capacity(2u64)
+    max_sources.push(wave3_fec_fill_rng(0xdeadbeefu64, 65533u64))
+    max_sources.push(wave3_fec_fill_rng(0xcafef00du64, 65519u64))
+    let max_want = wave3_fec_scalar_encode(max_sources, 0x2468ace0u32, false)
+    let max_got = tsubasa_fec_encode(max_sources, 0x2468ace0u32, false)
+    assert max_got.len() == 65535u64
+    assert max_got.view_of() == max_want.view_of()
+}
+
+test "wave3 fec recover varied widths tails and multiple erasures" {
+    let lens_a: Vec<u64> = [0u64, 1u64, 15u64, 16u64, 17u64, 31u64, 32u64, 33u64, 47u64, 48u64, 49u64, 63u64, 64u64, 65u64, 255u64]
+    assert wave3_fec_roundtrip(lens_a, 5u64, false, 101u64)
+    assert wave3_fec_roundtrip(lens_a, 8u64, true, 202u64)
+    assert wave3_fec_roundtrip(lens_a, 15u64, false, 303u64)
+
+    let lens_b: Vec<u64> = [1200u64, 1199u64, 1185u64, 1184u64, 1183u64, 1181u64, 1169u64, 1168u64, 1167u64, 255u64, 17u64]
+    assert wave3_fec_roundtrip(lens_b, 4u64, false, 404u64)
+    assert wave3_fec_roundtrip(lens_b, 10u64, true, 505u64)
+
+    let lens_c: Vec<u64> = [3u64, 0u64, 1u64, 2u64]
+    assert wave3_fec_roundtrip(lens_c, 2u64, true, 606u64)
+    assert wave3_fec_roundtrip(lens_c, 4u64, false, 707u64)
+
+    // Max width 65535 with tails (65533, 65532, 65520, 65519).
+    let lens_max: Vec<u64> = [65533u64, 65532u64, 65520u64, 65519u64]
+    assert wave3_fec_roundtrip(lens_max, 2u64, false, 808u64)
+    assert wave3_fec_roundtrip(lens_max, 1u64, true, 909u64)
+}
+
+test "wave3 fec recover preserves singular and corrupt rejection on wide rows" {
+    let srcs: Vec<Vec<u8>> = Vec.with_capacity(4u64)
+    for i in 0..4u64 {
+        srcs.push(wave3_fec_data(0x7700u64 + i, 80u64))
+    }
+    let coded = tsubasa_fec_encode(srcs, 55u32, false)
+    assert coded.len() == 82u64
+    let dup: Vec<TsubasaRepair> = [
+        TsubasaRepair { seed: 55u32, data: wave3_fec_clone(coded.view_of()) },
+        TsubasaRepair { seed: 55u32, data: move wave3_fec_clone(coded.view_of()) },
+    ]
+    let two_missing: Vec<Option<Vec<u8>>> = [
+        .None,
+        .None,
+        .Some(wave3_fec_clone(srcs[2].view_of())),
+        .Some(wave3_fec_clone(srcs[3].view_of())),
+    ]
+    assert tsubasa_fec_recover(two_missing, dup, false).is_none()
+
+    // Bad decoded length prefix on a wide (>16) repair body.
+    let bad_data: Vec<u8> = wave3_fec_clone(coded.view_of())
+    bad_data[0] = 0xffu8
+    bad_data[1] = 0xffu8
+    let bad_rep: Vec<TsubasaRepair> = [TsubasaRepair { seed: 55u32, data: move bad_data }]
+    let one_erased: Vec<Option<Vec<u8>>> = [.None]
+    assert tsubasa_fec_recover(one_erased, bad_rep, false).is_none()
+
+    // Known source longer than a wide repair symbol is rejected.
+    let short_data: Vec<u8> = std.Vec.filled<u8>(66u64, 0x5au8)
+    let short_rep: Vec<TsubasaRepair> = [TsubasaRepair { seed: 77u32, data: move short_data }]
+    let long_known: Vec<Option<Vec<u8>>> = [
+        .Some(wave3_fec_data(0x9900u64, 80u64)),
+        .None,
+    ]
+    assert tsubasa_fec_recover(long_known, short_rep, true).is_none()
+}

@@ -1,12 +1,10 @@
 namespace bcore
 
-pub const RELAY_BUF_CAP: u64 = 16320u64
 pub const READ_CHUNK_CAP: u64 = 33_000u64
 pub const OUTBOX_HIGH_WATER: u64 = 262_144u64
 pub const OUTBOX_LOW_WATER: u64 = 131_072u64
 pub const MAX_EARLY_INBOX: u64 = 131_072u64
 pub const MAX_ACTIVE_CONNS: u64 = 4096u64
-pub const DNS_TIMEOUT_NS: u64 = 5_000_000_000u64
 pub const DNS_RETRY_TIMEOUT_NS: u64 = 1_500_000_000u64
 pub const HANDSHAKE_TIMEOUT_NS: u64 = 15_000_000_000u64
 pub const SHORT_IDLE_TIMEOUT_NS: u64 = 30_000_000_000u64
@@ -15,7 +13,6 @@ pub const UDP_SESSION_IDLE_NS: u64 = 60_000_000_000u64
 pub const MAX_UDP_SESSIONS: u64 = 1024u64
 pub const MAX_CONCURRENT_PROBES: u64 = 4u64
 pub const DEFAULT_PROBE_TIMEOUT_MS: u32 = 5000u32
-pub const BG_PROBE_INTERVAL_NS: u64 = 300_000_000_000u64
 pub const BG_PROBE_MIN_INTERVAL_NS: u64 = 120_000_000_000u64
 pub const BG_PROBE_DEFER_NS: u64 = 15_000_000_000u64
 pub const BG_PROBE_BUSY_CONNS: u64 = 24u64
@@ -28,6 +25,9 @@ pub const DNS_TCP_TOKEN: u64 = 0x8000_0000_0000_0004u64
 pub const REDIR_LISTENER_TOKEN: u64 = 0x8000_0000_0000_0005u64
 pub const TPROXY_UDP_TOKEN: u64 = 0x8000_0000_0000_0006u64
 pub const EXTRA_LISTENER_BASE: u64 = 0x8000_0000_0001_0000u64
+pub const API_HTTP_MAX_BYTES: u64 = 65_536u64
+pub const API_HTTP_MAX_HEADER_BYTES: u64 = 32_768u64
+pub const API_HTTP_MAX_BODY_BYTES: u64 = 1_048_576u64
 
 @derive(Copy, Eq)
 pub enum ProtoKind {
@@ -102,7 +102,6 @@ pub struct ProxyMeta {
     pub password: str
     pub ws_rx: std.bytes.Bytes
     pub plain_rx: std.bytes.Bytes
-    pub start_ns: u64
     pub max_failed: u32
     pub client_is_socks: bool
     pub client_is_connect: bool
@@ -112,10 +111,6 @@ pub struct ProxyMeta {
     pub ss_client: Option<SsTcpClient>
     pub socks_client: Option<Socks5Client>
     pub tuic_handle: u64
-    pub plain_tx_buf: std.bytes.Bytes
-    pub tproxy_tuic_handle: u64
-    pub tproxy_ss: Option<SsUdpClient>
-    pub tproxy_trojan_hashed: bool
     pub tsubasa_handle: u64
     pub tsubasa_stream_id: u64
     pub tsubasa_fin_sent: bool
@@ -638,6 +633,9 @@ priv fn utf8_opt(bs: [u8]) -> Option<str> {
 
 priv fn parse_api_http(buf: [u8]) -> Option<(str, str, str, str, str, str, bool, u64)> {
     let hdr_end = std.bytes.find(buf, 0u64, buf.len, "\r\n\r\n")
+    if hdr_end > API_HTTP_MAX_HEADER_BYTES {
+        return .None
+    }
     if hdr_end >= buf.len {
         return .None
     }
@@ -682,6 +680,9 @@ priv fn parse_api_http(buf: [u8]) -> Option<(str, str, str, str, str, str, bool,
         continue(eol + 2, auth, origin, clen, ws_key, is_ws)
     }
     let (auth, origin, clen, ws_key, is_ws) = hdrs
+    if clen > API_HTTP_MAX_BODY_BYTES {
+        return .None
+    }
     let total = hdr_end + 4 + clen
     if buf.len < total {
         return .None
@@ -1107,7 +1108,7 @@ priv fn mark_probe_tunnel_ready(mut st: EventLoopState, pm: ProxyMeta, now_ns: u
     }
 }
 
-priv fn make_proxy_meta(mut st: EventLoopState, proto: ProtoKind, node: ProxyNodeConfig, target: TargetAddr, move hdr_bytes: Vec<u8>, move vmess: Option<VmessSession>, move vision: Option<VisionState>, move anytls: Option<AnyTlsState>, is_socks: bool, is_connect: bool, now_ns: u64) -> ProxyMeta needs { std.sys.Random } {
+priv fn make_proxy_meta(mut st: EventLoopState, proto: ProtoKind, node: ProxyNodeConfig, target: TargetAddr, move hdr_bytes: Vec<u8>, move vmess: Option<VmessSession>, move vision: Option<VisionState>, move anytls: Option<AnyTlsState>, is_socks: bool, is_connect: bool) -> ProxyMeta needs { std.sys.Random } {
     let ws_host = if !node.ws_host.is_empty() {
         node.ws_host.clone()
     } else if !node.sni.is_empty() {
@@ -1136,7 +1137,6 @@ priv fn make_proxy_meta(mut st: EventLoopState, proto: ProtoKind, node: ProxyNod
         password: node.password.clone(),
         ws_rx: std.bytes.Bytes.new(),
         plain_rx: std.bytes.Bytes.new(),
-        start_ns: now_ns,
         max_failed: 2u32,
         client_is_socks: is_socks,
         client_is_connect: is_connect,
@@ -1146,10 +1146,6 @@ priv fn make_proxy_meta(mut st: EventLoopState, proto: ProtoKind, node: ProxyNod
         ss_client: .None,
         socks_client: .None,
         tuic_handle: 0u64,
-        plain_tx_buf: std.bytes.Bytes.new(),
-        tproxy_tuic_handle: 0u64,
-        tproxy_ss: .None,
-        tproxy_trojan_hashed: false,
         tsubasa_handle: 0u64,
         tsubasa_stream_id: 0u64,
         tsubasa_fin_sent: false,
@@ -1188,7 +1184,7 @@ priv fn start_socks5(mut st: EventLoopState, mut poll: std.sys.Poller, client_fd
     sc.start(target.clone(), false, mut out)
     let hdr = out.into_vec()
     let is_probe = cslot.is_probe
-    let pm = make_proxy_meta(mut st, .Socks5, node, target, hdr, .None, .None, .None, is_socks, cslot.is_connect, now_ns)
+    let pm = make_proxy_meta(mut st, .Socks5, node, target, hdr, .None, .None, .None, is_socks, cslot.is_connect)
     pm.socks_client = .Some(move sc)
     if is_probe { pm.is_probe = true; pm.max_failed = 1u32 }
     start_tcp_proxy_conn(mut st, mut poll, client_fd, move cslot, node, move pm, now_ns)
@@ -1197,7 +1193,7 @@ priv fn start_socks5(mut st: EventLoopState, mut poll: std.sys.Poller, client_fd
 priv fn start_http_connect(mut st: EventLoopState, mut poll: std.sys.Poller, client_fd: i32, move cslot: ConnSlot, node: ProxyNodeConfig, target: TargetAddr, is_socks: bool, now_ns: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
     let req = build_http_connect_request(target.clone(), node.username.clone(), node.password.clone(), [])
     let is_probe = cslot.is_probe
-    let pm = make_proxy_meta(mut st, .HttpConnect, node, target, req, .None, .None, .None, is_socks, cslot.is_connect, now_ns)
+    let pm = make_proxy_meta(mut st, .HttpConnect, node, target, req, .None, .None, .None, is_socks, cslot.is_connect)
     if is_probe { pm.is_probe = true; pm.max_failed = 1u32 }
     start_tcp_proxy_conn(mut st, mut poll, client_fd, move cslot, node, move pm, now_ns)
 }
@@ -1239,7 +1235,7 @@ priv fn start_shadowsocks(mut st: EventLoopState, mut poll: std.sys.Poller, clie
         return
     }
     let is_probe = cslot.is_probe
-    let pm = make_proxy_meta(mut st, .Shadowsocks, node, target, ciphertext, .None, .None, .None, is_socks, cslot.is_connect, now_ns)
+    let pm = make_proxy_meta(mut st, .Shadowsocks, node, target, ciphertext, .None, .None, .None, is_socks, cslot.is_connect)
     pm.ss_client = .Some(move sc)
     pm.early_sent = true
     if is_probe { pm.is_probe = true; pm.max_failed = 1u32 }
@@ -1252,7 +1248,7 @@ priv fn start_trojan(mut st: EventLoopState, mut poll: std.sys.Poller, client_fd
     let use_ws = node.network == "ws" || node.network == "httpupgrade"
     let pk: ProtoKind = if use_ws { .TrojanWsTls } else { .TrojanTls }
     let is_probe = cslot.is_probe
-    let pm = make_proxy_meta(mut st, pk, node, target, hdr.into_vec(), .None, .None, .None, is_socks, cslot.is_connect, now_ns)
+    let pm = make_proxy_meta(mut st, pk, node, target, hdr.into_vec(), .None, .None, .None, is_socks, cslot.is_connect)
     apply_node_httpupgrade_opts(mut pm, node)
     if is_probe { pm.is_probe = true; pm.max_failed = 1u32 }
     start_tcp_proxy_conn(mut st, mut poll, client_fd, move cslot, node, move pm, now_ns)
@@ -1370,7 +1366,7 @@ priv fn start_tuic(mut st: EventLoopState, mut poll: std.sys.Poller, client_fd: 
         return
     }
     let is_probe = cslot.is_probe
-    let pm = make_proxy_meta(mut st, .Tuic, node, target, [], .None, .None, .None, is_socks, cslot.is_connect, now_ns)
+    let pm = make_proxy_meta(mut st, .Tuic, node, target, [], .None, .None, .None, is_socks, cslot.is_connect)
     if is_probe { pm.is_probe = true; pm.max_failed = 1u32 }
     pm.tuic_handle = th
     cslot.role = .ProxyRelayClient
@@ -1558,7 +1554,7 @@ priv fn start_tsubasa_tcp(mut st: EventLoopState, mut poll: std.sys.Poller, clie
         return
     }
     let is_probe = cslot.is_probe
-    let pm = make_proxy_meta(mut st, .Tsubasa, node, target, [], .None, .None, .None, is_socks, cslot.is_connect, now_ns)
+    let pm = make_proxy_meta(mut st, .Tsubasa, node, target, [], .None, .None, .None, is_socks, cslot.is_connect)
     if is_probe {
         pm.is_probe = true
         pm.max_failed = 1u32
@@ -2157,7 +2153,7 @@ priv fn start_vless_ws_tls(mut st: EventLoopState, mut poll: std.sys.Poller, cli
         return
     }
     let is_probe = cslot.is_probe
-    let pm = make_proxy_meta(mut st, .VlessWsTls, node, target, vless_buf.into_vec(), .None, .None, .None, is_socks, cslot.is_connect, now_ns)
+    let pm = make_proxy_meta(mut st, .VlessWsTls, node, target, vless_buf.into_vec(), .None, .None, .None, is_socks, cslot.is_connect)
     apply_node_httpupgrade_opts(mut pm, node)
     if is_probe { pm.is_probe = true; pm.max_failed = 1u32 }
     start_tcp_proxy_conn(mut st, mut poll, client_fd, move cslot, node, move pm, now_ns)
@@ -2207,7 +2203,7 @@ priv fn start_vmess_ws(mut st: EventLoopState, mut poll: std.sys.Poller, client_
     }
     let pk: ProtoKind = if node.tls { .VmessWsTls } else { .VmessWs }
     let is_probe = cslot.is_probe
-    let pm = make_proxy_meta(mut st, pk, node, target, move hdr, .Some(move sess), .None, .None, is_socks, cslot.is_connect, now_ns)
+    let pm = make_proxy_meta(mut st, pk, node, target, move hdr, .Some(move sess), .None, .None, is_socks, cslot.is_connect)
     apply_node_httpupgrade_opts(mut pm, node)
     if is_probe { pm.is_probe = true; pm.max_failed = 1u32 }
     start_tcp_proxy_conn(mut st, mut poll, client_fd, move cslot, node, move pm, now_ns)
@@ -2249,14 +2245,14 @@ priv fn start_vless_tcp(mut st: EventLoopState, mut poll: std.sys.Poller, client
     }
     let vs: Option<VisionState> = if use_vision { .Some(VisionState.new(uuid)) } else { .None }
     let is_probe = cslot.is_probe
-    let pm = make_proxy_meta(mut st, .VlessRealityVision, node, target, vless_buf.into_vec(), .None, move vs, .None, is_socks, cslot.is_connect, now_ns)
+    let pm = make_proxy_meta(mut st, .VlessRealityVision, node, target, vless_buf.into_vec(), .None, move vs, .None, is_socks, cslot.is_connect)
     if is_probe { pm.is_probe = true; pm.max_failed = 1u32 }
     start_tcp_proxy_conn(mut st, mut poll, client_fd, move cslot, node, move pm, now_ns)
 }
 
 priv fn start_anytls(mut st: EventLoopState, mut poll: std.sys.Poller, client_fd: i32, move cslot: ConnSlot, node: ProxyNodeConfig, target: TargetAddr, is_socks: bool, now_ns: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
     let is_probe = cslot.is_probe
-    let pm = make_proxy_meta(mut st, .AnyTls, node, target, [], .None, .None, .Some(AnyTlsState.new(1u32)), is_socks, cslot.is_connect, now_ns)
+    let pm = make_proxy_meta(mut st, .AnyTls, node, target, [], .None, .None, .Some(AnyTlsState.new(1u32)), is_socks, cslot.is_connect)
     if is_probe { pm.is_probe = true; pm.max_failed = 1u32 }
     start_tcp_proxy_conn(mut st, mut poll, client_fd, move cslot, node, move pm, now_ns)
 }
@@ -2374,7 +2370,7 @@ priv fn start_hysteria2(mut st: EventLoopState, mut poll: std.sys.Poller, client
         return
     }
     let is_probe = cslot.is_probe
-    let pm = make_proxy_meta(mut st, .Hysteria2, node, target, [], .None, .None, .None, is_socks, cslot.is_connect, now_ns)
+    let pm = make_proxy_meta(mut st, .Hysteria2, node, target, [], .None, .None, .None, is_socks, cslot.is_connect)
     if is_probe { pm.is_probe = true; pm.max_failed = 1u32 }
     pm.quic_handle = qh
     cslot.role = .ProxyRelayClient
@@ -3663,9 +3659,9 @@ priv fn handle_dns_request_bytes(mut st: EventLoopState, mut poll: std.sys.Polle
 
 priv fn handle_tproxy_udp_event(mut st: EventLoopState, mut poll: std.sys.Poller, tproxy_fd: i32, now_ns: u64) needs { std.os.Libc, TproxyShim, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
     let meta38: [u8; 38] = [0u8; 38]
+    let pbuf: [u8; 2048] = [0u8; 2048]
     loop (n_dg: u32 = 0u32) {
         if n_dg >= 64u32 { break }
-        let pbuf: [u8; 2048] = [0u8; 2048]
         let .Some((plen, pm)) = recv_tproxy_udp(tproxy_fd, mut pbuf, mut meta38) else { break }
         let payload = pbuf[0..plen]
         let real_target = resolve_fake_ip_target(st.fake_ip, pm.orig_dst)
@@ -5116,6 +5112,11 @@ priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd
             if readable {
                 match recv_into(fd, mut slot.inbox, 8192u64) {
                     .Moved(_) => {
+                        if slot.inbox.len() > API_HTTP_MAX_BYTES {
+                            st.conns.insert(fd, move slot)
+                            drop_conn(mut st, mut poll, fd)
+                            return
+                        }
                         match parse_api_http(slot.inbox.view_of()) {
                             .Some((m, p, auth, orig, body, ws_key, is_ws, _)) => {
                                 let (clean_p, query) = split_path_query(p)

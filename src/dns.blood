@@ -1,8 +1,6 @@
 namespace bcore
 
 pub const DNS_TYPE_A: u16 = 1u16
-pub const DNS_TYPE_CNAME: u16 = 5u16
-pub const DNS_TYPE_PTR: u16 = 12u16
 pub const DNS_TYPE_AAAA: u16 = 28u16
 pub const DNS_TYPE_HTTPS: u16 = 65u16
 pub const DNS_CLASS_IN: u16 = 1u16
@@ -276,11 +274,6 @@ pub fn FakeIpPool.allocate(mut p: FakeIpPool, domain: str) -> std.sys.Ipv4Addr {
     std.sys.Ipv4Addr.from_bits(ip_bits)
 }
 
-pub struct CachedDns {
-    pub packet: Vec<u8>
-    pub expires_ns: u64
-}
-
 pub struct DnsCache {
     pub inner: cache.Cache<str, Vec<u8>>
 }
@@ -334,24 +327,6 @@ pub enum DnsDecision {
     Forward { upstreams: Vec<str>, cache_key: str, qid: u16 }
 }
 
-pub fn dns_listen_port(listen: str) -> u16 {
-    if listen.is_empty() {
-        return 0u16
-    }
-    let bs: [u8] = listen
-    let colon = loop (i: u64 = bs.len) {
-        if i == 0u64 { break bs.len }
-        if bs[i - 1u64] == ':' { break i - 1u64 }
-        continue(i - 1u64)
-    }
-    if colon >= bs.len || colon + 1u64 >= bs.len {
-        return 0u16
-    }
-    let ps = try { std.text.from_utf8_slice(bs[colon + 1u64..bs.len])? } catch { std.Malformed { at: _ } => return 0u16 }
-    let pv = try { std.num.parse_u64(ps)? } catch { std.Malformed { at: _ } => return 0u16, std.Overflow {} => return 0u16 }
-    if pv > 65535u64 { 0u16 } else { pv.to_u16() }
-}
-
 pub fn normalize_listen_addr(raw: str) -> str {
     let s = raw.trim()
     if s.is_empty() {
@@ -381,6 +356,9 @@ pub fn dns_should_retry_rcode(rcode: u8) -> bool {
 pub fn DnsPolicy.should_fake_ip(p: DnsPolicy, domain: str, sets: Map<str, RuleSetData>) -> bool {
     if !p.fake_ip_mode {
         return false
+    }
+    if p.filter_rules.is_empty() {
+        return true
     }
     let q = RuleQuery { domain: domain.clone(), dst_ip: .None, dst_port: 53u16, is_udp: true }
     for i in 0..p.filter_rules.len() {
@@ -533,7 +511,6 @@ pub fn extract_dns_min_ttl(resp: [u8]) -> u32 {
 
 pub fn handle_dns_query(mut pool: FakeIpPool, mut cache: DnsCache, policy: DnsPolicy, sets: Map<str, RuleSetData>, req: [u8], now_ns: u64) -> DnsDecision fails { DnsError } {
     let q = parse_dns_question(req)?
-    let key = "${q.qname}:${q.qtype}"
     if q.qtype == DNS_TYPE_A {
         if policy.hosts.lookup(q.qname) is .Some(hip) {
             return .Reply { packet: encode_dns_a_response(req, q, hip, 60u32) }
@@ -551,6 +528,7 @@ pub fn handle_dns_query(mut pool: FakeIpPool, mut cache: DnsCache, policy: DnsPo
             return .Reply { packet: encode_dns_nodata(req, q) }
         }
     }
+    let key = "${q.qname}:${q.qtype}"
     if cache.get(key, now_ns, q.id) is .Some(hit) {
         return .Reply { packet: move hit }
     }

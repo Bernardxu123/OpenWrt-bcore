@@ -3,16 +3,8 @@ namespace bcore
 // Pure-Blood cryptographic helpers shared by the classic Shadowsocks AEAD and
 // Shadowsocks 2022 outbounds. No external C crypto libraries are used.
 
-pub const SHA224_LEN: u64 = 28u64
-
 pub enum CryptoExtError {
     OutputTooLong
-}
-
-pub fn crypto_ext_error_msg(e: CryptoExtError) -> str {
-    match e {
-        .OutputTooLong => "hkdf output length exceeds 255 * hash length",
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -167,13 +159,6 @@ pub fn Sha224.finish(mut h: Sha224) -> [u8; 28] {
         out[i * 4u64 + 3u64] = v.to_u8()
     }
     out
-}
-
-pub fn Sha224.finish_into(mut h: Sha224, mut out: [u8]) requires out.len == SHA224_LEN {
-    let d = h.finish()
-    for i in 0..SHA224_LEN {
-        out[i] = d[i]
-    }
 }
 
 pub fn sha224(data: [u8]) -> [u8; 28] {

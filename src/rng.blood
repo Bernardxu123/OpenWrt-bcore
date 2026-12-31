@@ -66,12 +66,6 @@ pub fn FastCsprng.next_u32(mut r: FastCsprng) -> u32 needs { std.sys.Random } {
     std.bytes.load_u32_be(b, 0u64)
 }
 
-pub fn FastCsprng.next_u8(mut r: FastCsprng) -> u8 needs { std.sys.Random } {
-    let b: [u8; 1] = [0u8; 1]
-    r.fill(mut b)
-    b[0]
-}
-
 pub fn FastCsprng.wipe(mut r: FastCsprng) {
     for i in 0..32 { r.key[i] = 0u8 }
     for i in 0..12 { r.nonce[i] = 0u8 }

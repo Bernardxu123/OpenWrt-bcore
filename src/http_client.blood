@@ -5,8 +5,6 @@ namespace bcore
 
 pub const HTTP_MAX_HEADER_BYTES: u64 = 65536u64
 pub const HTTP_MAX_CHUNK_LINE_BYTES: u64 = 4096u64
-pub const HTTP_DEFAULT_HTTP_PORT: u16 = 80u16
-pub const HTTP_DEFAULT_HTTPS_PORT: u16 = 443u16
 
 @derive(Copy, Eq)
 pub enum HttpClientError {

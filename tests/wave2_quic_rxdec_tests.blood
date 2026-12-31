@@ -1,0 +1,89 @@
+namespace bcore
+
+priv fn w2q_tuic_make_ready() -> TuicClient fails { Tls13Error, std.Malformed } {
+    let params = default_tls_params("tuic.test", .Chrome, ["h3"], true, "")
+    let dummy = std.sys.SocketAddr.localhost(443u16)
+    let seed: [u8; 32] = [0x67u8; 32]
+    let uuid: [u8; 16] = [0u8; 16]
+    for i in 0..16 {
+        uuid[i] = 0xb0u8 + i.to_u8()
+    }
+    let now = std.time.parse_rfc3339("2026-12-30T00:00:00Z")?
+    let (c, _) = tuic_client_start(params, 0u64, seed, now, 1_000_000_000u64, dummy, uuid, "pw", "1.1.1.1:53", true, .Native, "cubic", false, 10_000u32)?
+    c.qc.c_ap = quic_derive_keys_from_secret(.Aes128GcmSha256, [0x12u8; 32])
+    c.qc.s_ap = quic_derive_keys_from_secret(.Aes128GcmSha256, [0x12u8; 32])
+    c.qc.phase = .Ready
+    c.phase = .Ready
+    c.auth_sent = true
+    c.connect_sent = false
+    c
+}
+
+priv fn w2q_server_pkt(c: TuicClient, pn: u64, frames: std.bytes.Bytes) -> Vec<u8> fails { Hy2Error } {
+    let pkt = std.bytes.Bytes.with_capacity(1280u64)
+    seal_short_packet(c.qc.scid.view_of(), c.qc.s_ap, pn, 0u8, frames.view_of(), mut pkt)?
+    pkt.into_vec()
+}
+
+test "wave2 quic_core_ingest reuses rx_dec across repeated datagrams and restores after error" {
+    let c = w2q_tuic_make_ready()?
+    let rnd: [u8; 24] = [0x6bu8; 24]
+    let app = std.bytes.Bytes.with_capacity(64u64)
+    let addr = tuic_address_from_host_port("9.9.9.9", 5353u16)?
+    for i in 0..4u64 {
+        let payload = Vec.filled(6u64, 0u8)
+        payload[0] = 0xa5u8
+        payload[1] = i.to_u8()
+        payload[2] = 0x5au8
+        let frame = std.bytes.Bytes.with_capacity(64u64)
+        encode_tuic_packet(1u16, i.to_u16(), 1u8, 0u8, addr, payload.view_of(), mut frame)?
+        let fb = std.bytes.Bytes.with_capacity(128u64)
+        push_datagram_frame(frame.view_of(), mut fb)?
+        let wire = w2q_server_pkt(c, 1u64 + i, fb)?
+        let _ = tuic_on_datagram_at(mut c, wire.view_of(), rnd, 2_000_000_000u64 + i * 1_000_000u64, mut app)?
+        let got = tuic_take_udp(mut c)
+        let .Some(g) = got else { assert false }
+        assert g.len() == 6u64
+        assert g[0] == 0xa5u8 && g[1] == i.to_u8() && g[2] == 0x5au8
+    }
+    assert c.rx_proto_err == 0u32
+
+    c.qc.phase = .Closed
+    let failed = try {
+        let _ = quic_core_ingest(mut c.qc, [], rnd, 3_000_000_000u64)?
+        false
+    } catch {
+        Tls13Error.Protocol { msg: _ } => true,
+        Tls13Error.BadServerName => false,
+        Tls13Error.TrustStoreFailed { msg: _ } => false,
+        Tls13Error.Alert { code: _ } => false,
+        Tls13Error.UnsupportedVersion => false,
+        Tls13Error.UnsupportedSuite => false,
+        Tls13Error.UnsupportedHrr => false,
+        Tls13Error.BadKeyShare => false,
+        Tls13Error.BadCert { fault: _, depth: _ } => false,
+        Tls13Error.BadCertVerify => false,
+        Tls13Error.BadFinished => false,
+        Tls13Error.RecordOverflow => false,
+        Tls13Error.PeerClosed => false,
+        Tls13Error.Io { msg: _ } => false,
+    }
+    assert failed
+    c.phase = .Ready
+    c.qc.phase = .Ready
+    let payload5 = Vec.filled(6u64, 0u8)
+    payload5[0] = 0xa5u8
+    payload5[1] = 9u8
+    payload5[2] = 0x5au8
+    let frame5 = std.bytes.Bytes.with_capacity(64u64)
+    encode_tuic_packet(1u16, 9u16, 1u8, 0u8, addr, payload5.view_of(), mut frame5)?
+    let fb5 = std.bytes.Bytes.with_capacity(128u64)
+    push_datagram_frame(frame5.view_of(), mut fb5)?
+    let wire5 = w2q_server_pkt(c, 9u64, fb5)?
+    let _ = tuic_on_datagram_at(mut c, wire5.view_of(), rnd, 3_100_000_000u64, mut app)?
+    let got5 = tuic_take_udp(mut c)
+    let .Some(g5) = got5 else { assert false }
+    assert g5.len() == 6u64
+    assert g5[0] == 0xa5u8 && g5[1] == 9u8 && g5[2] == 0x5au8
+    c.drop_tls()
+}

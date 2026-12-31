@@ -1,0 +1,27 @@
+namespace bcore
+
+test "parse_api_http keeps small requests/WS and rejects oversized headers/body" {
+    let post = "POST /configs HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok\r\nContent-Length: 4\r\n\r\nabcd"
+    let parsed = parse_api_http(std.bytes.of_str(post).view_of())
+    assert parsed is .Some((m, p, auth, orig, body, ws_key, is_ws, total)) && m == "POST" && p == "/configs" && auth == "Bearer tok" && orig == "" && body == "abcd" && ws_key == "" && !is_ws && total == post.len()
+
+    let ws = "GET /traffic HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: WebSocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    let wsp = parse_api_http(std.bytes.of_str(ws).view_of())
+    assert wsp is .Some((wm, wp, wauth, worg, wbody, wkey, wis_ws, wtotal)) && wm == "GET" && wp == "/traffic" && wauth == "" && worg == "" && wbody == "" && wkey == "dGhlIHNhbXBsZSBub25jZQ==" && wis_ws && wtotal == ws.len()
+
+    let incomplete = "POST /configs HTTP/1.1\r\nContent-Length: 4\r\n\r\nab"
+    assert parse_api_http(std.bytes.of_str(incomplete).view_of()) is .None
+
+    let pad = ""
+    for _ in 0..33_000u64 {
+        pad.push("a")
+    }
+    let big_hdr = "GET /version HTTP/1.1\r\nX-Pad: ${pad}\r\n\r\n"
+    assert parse_api_http(std.bytes.of_str(big_hdr).view_of()) is .None
+
+    let big_cl = "POST /configs HTTP/1.1\r\nContent-Length: 1048577\r\n\r\n"
+    assert parse_api_http(std.bytes.of_str(big_cl).view_of()) is .None
+
+    let huge_cl = "POST /configs HTTP/1.1\r\nContent-Length: 18446744073709551615\r\n\r\n"
+    assert parse_api_http(std.bytes.of_str(huge_cl).view_of()) is .None
+}

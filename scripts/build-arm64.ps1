@@ -11,7 +11,8 @@
     - BLOOD_MUSL_SYSROOT=<repo>/sysroot-arm64
     - aarch64-unknown-linux-musl target with --opt 3 --lto full
     - llvm-strip --strip-all (LLVM bin dir) and readelf (or LLVM readobj fallback)
-    - ARMv8.2+ instruction scan via llvm-objdump: count must be 0
+    - ARMv8.2+ instruction scan via llvm-objdump: forbidden LSE/dot count must be 0;
+      optional HWCAP-gated crypto mnemonics are reported separately (CRYPTO_OPT)
 
   Default output:
     dist/bcore-aarch64-linux-musl           (unstripped)
@@ -20,6 +21,7 @@
 param(
     [switch]$SkipTests,
     [switch]$KeepRawOnly,
+    [switch]$StrictCrypto,
     [string]$OutDir = ""
 )
 
@@ -106,8 +108,11 @@ $no_dyn = ($dyn -match "There is no dynamic section") -or ($dyn -match "This fil
 $forbidden = '^(sdot|udot|bfdot|fmlal|ldadd|stadd|ldclr|stclr|ldset|stset|ldeor|steor|swp|cas|ldapr|sqrdmlah|smmla|ummla|bfmmla|casp|ldxp|stxp)'
 $disasm = & $objdump -d --no-show-raw-insn $stripped 2>&1
 if ($LASTEXITCODE -ne 0) { throw "llvm-objdump failed" }
+$cryptoOpt = '^(aese|aesd|aesmc|aesimc|pmull|pmull2|sha1[a-z0-9]*|sha256[a-z0-9]*|sha512[a-z0-9]*)$'
 $bad = 0
 $samples = @()
+$cryptoCount = 0
+$cryptoSamples = @()
 foreach ($line in $disasm) {
     if ($line -match '^\s*[0-9a-f]+:\s+([a-z][a-z0-9.]*)\s*(.*)$') {
         $mn = $Matches[1]
@@ -115,11 +120,19 @@ foreach ($line in $disasm) {
             $bad++
             if ($samples.Count -lt 8) { $samples += $line.Trim() }
         }
+        if ($mn -match $cryptoOpt) {
+            $cryptoCount++
+            if ($cryptoSamples.Count -lt 8) { $cryptoSamples += $line.Trim() }
+        }
     }
 }
 if ($bad -ne 0) {
     Write-Host ($samples -join "`n")
     throw "FAIL: ARMv8.2+ / LSE instruction count = $bad, expected 0"
+}
+if ($StrictCrypto -and $cryptoCount -ne 0) {
+    Write-Host ($cryptoSamples -join "`n")
+    throw "FAIL: optional crypto instruction count = $cryptoCount (StrictCrypto)"
 }
 
 # --- Report ----------------------------------------------------------------------
@@ -133,4 +146,5 @@ Write-Host "[build-arm64] PASS"
 Write-Host ("  raw      : {0}  size={1}  sha256={2}" -f $raw, $rawInfo.Length, (Get-Sha256 $raw))
 Write-Host ("  stripped : {0}  size={1}  sha256={2}" -f $stripped, $strInfo.Length, (Get-Sha256 $stripped))
 Write-Host ("  static   : PT_INTERP=absent  DT_NEEDED=absent  no_dynamic_section={0}" -f $no_dyn)
-Write-Host ("  ARMv8.2+ : count=0 (sdot/udot/bfdot/fmlal/ldadd/cas/swp/ldapr/... = 0)")
+Write-Host ("  ARMv8.2+ : no forbidden LSE/dot ARMv8.2+ instructions (count=0); optional crypto mnemonics reported separately")
+Write-Host ("  CRYPTO_OPT: aese/aesd/aesmc/aesimc/pmull/pmull2/sha1*/sha256*/sha512* count={0} (HWCAP-gated __blood_* paths; verify A53 runtime)" -f $cryptoCount)

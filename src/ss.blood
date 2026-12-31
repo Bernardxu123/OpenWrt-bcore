@@ -12,7 +12,6 @@ namespace bcore
 //   - SS2022 TCP first encode: ss_salt_len(proto); later calls: 0 bytes
 //   - SS2022 UDP new: 8 bytes (client session ID); encrypt: 0 bytes
 //   - classic TCP/UDP new: 0 bytes (salt generated on first encode / encrypt)
-pub const SS_RAND_MIN: u64 = 16u64
 pub const SS2022_MAX_TIMESTAMP_DIFF: u64 = 30u64
 
 @derive(Copy, Eq)
@@ -101,23 +100,11 @@ priv fn ss_timestamp_ok(ts: u64, now: u64) -> bool {
 }
 
 priv fn ss_copy_range(src: [u8], from: u64, to: u64) -> Vec<u8> {
-    let out: Vec<u8> = []
-    let i = from
-    while i < to && i < src.len {
-        out.push(src[i])
-        i += 1u64
+    let end = if to > src.len { src.len } else { to }
+    if from >= end {
+        return []
     }
-    out
-}
-
-priv fn ss_arr12_from(src: [u8]) -> [u8; 12] {
-    let out: [u8; 12] = [0u8; 12]
-    let i = 0u64
-    while i < 12u64 && i < src.len {
-        out[i] = src[i]
-        i += 1u64
-    }
-    out
+    src[from..end].to_vec()
 }
 
 priv fn ss_arr16_from(src: [u8]) -> [u8; 16] {
@@ -276,15 +263,15 @@ priv fn ss_aead_open(p: SsProto, key: [u8], nonce: [u8; 12], sealed: [u8], mut o
     if sealed.len < 16u64 {
         fail .Truncated
     }
-    let tmp = std.bytes.Bytes.with_capacity(sealed.len - 16u64)
+    let mark = out.len()
     let ok = try {
         match p {
             .AeadChaCha20IetfPoly1305 => {
                 let k32 = ss_arr32_from(key)
-                std.crypto.chacha20_poly1305_open(k32, nonce, [], sealed, mut tmp)?
+                std.crypto.chacha20_poly1305_open(k32, nonce, [], sealed, mut out)?
             },
             _ => {
-                std.crypto.aes_gcm_open(key, nonce, [], sealed, mut tmp)?
+                std.crypto.aes_gcm_open(key, nonce, [], sealed, mut out)?
             },
         }
         true
@@ -292,9 +279,9 @@ priv fn ss_aead_open(p: SsProto, key: [u8], nonce: [u8; 12], sealed: [u8], mut o
         _ => false,
     }
     if !ok {
+        out.truncate_zeroize(mark)
         fail .BadTag
     }
-    out.push_bytes(tmp.view_of())
 }
 
 // ---------------------------------------------------------------------------
@@ -701,33 +688,6 @@ pub fn SsTcpClient.encode(mut c: SsTcpClient, payload: [u8], rand_bytes: [u8]) -
         }
     } else {
         ss_tcp_encode_classic(mut c, payload, rand_bytes, mut out)?
-    }
-    out.into_vec()
-}
-
-// Explicit variant for 2022: `addr_wire` is the SOCKS5 target address bytes,
-// `payload` is application data only.
-pub fn SsTcpClient.encode_with_target(mut c: SsTcpClient, addr_wire: [u8], payload: [u8], rand_bytes: [u8]) -> Vec<u8> needs { std.sys.Clock } fails { SsError } {
-    let out = std.bytes.Bytes.with_capacity(payload.len + addr_wire.len + 256u64)
-    if is_ss2022(c.proto) {
-        if !c.enc_started {
-            match ss_socks5_addr_len(addr_wire, 0u64) {
-                Option.Some(n) => {
-                    if n != addr_wire.len {
-                        fail .BadHeader
-                    }
-                },
-                Option.None => fail .BadHeader,
-            }
-            ss_tcp_encode_2022_first(mut c, addr_wire, payload, rand_bytes, mut out)?
-        } else {
-            ss_tcp_encode_2022_chunks(mut c, payload, mut out)?
-        }
-    } else {
-        let combined = std.bytes.Bytes.with_capacity(addr_wire.len + payload.len)
-        combined.push_bytes(addr_wire)
-        combined.push_bytes(payload)
-        ss_tcp_encode_classic(mut c, combined.view_of(), rand_bytes, mut out)?
     }
     out.into_vec()
 }
@@ -1193,11 +1153,4 @@ pub fn SsUdpClient.decrypt(mut c: SsUdpClient, packet: [u8], mut out: std.bytes.
     } else {
         ss_udp_classic_decrypt(mut c, packet, mut out)?
     }
-}
-
-// One-shot stateless UDP helper for health probes. `target_wire` is the
-// SOCKS5 address of the destination and `payload` is application data.
-pub fn ss_udp_encrypt_once(proto: SsProto, password: str, target_wire: [u8], payload: [u8], rand_bytes: [u8]) -> Vec<u8> needs { std.sys.Clock } fails { SsError } {
-    let c = SsUdpClient.new(proto, password, rand_bytes)?
-    c.encrypt_with_target(target_wire, payload, rand_bytes)?
 }

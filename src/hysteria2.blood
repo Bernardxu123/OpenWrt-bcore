@@ -133,10 +133,6 @@ pub fn blake2b_256(data: [u8]) -> [u8; 32] {
     out
 }
 
-pub fn hy2_auth_header_lines(password: str, rx_bps: u64, padding: str) -> str {
-    "POST /auth HTTP/3\r\nHost: hysteria\r\nHysteria-Auth: $password\r\nHysteria-CC-RX: $rx_bps\r\nHysteria-Padding: $padding\r\n\r\n"
-}
-
 pub fn salamander_deobfs(password: str, wire: [u8], mut out: std.bytes.Bytes) fails { Hy2Error } {
     if wire.len < 8u64 {
         fail .Truncated

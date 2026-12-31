@@ -178,10 +178,6 @@ pub fn reality_verify_and_extract_ed25519(auth_key: [u8; 32], leaf_der: [u8]) ->
     }
 }
 
-pub fn reality_verify_cert_hmac(auth_key: [u8; 32], leaf_der: [u8]) -> bool {
-    reality_verify_and_extract_ed25519(auth_key, leaf_der).is_some()
-}
-
 priv fn push_ext(mut out: std.bytes.Bytes, ext_type: u16, body: [u8]) {
     out.push_u16_be(ext_type)
     out.push_u16_be(body.len.to_u16())

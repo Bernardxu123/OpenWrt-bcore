@@ -1,0 +1,155 @@
+namespace bcore
+
+test "wave1 dns empty filter fast path and host early reply" {
+    let sets: Map<str, RuleSetData> = Map.new()
+    let policy = DnsPolicy {
+        fake_ip_mode: true,
+        ipv6_enabled: false,
+        hosts: Map.new(),
+        filter_rules: [],
+        ns_policies: [],
+        default_servers: ["223.5.5.5:53"],
+    }
+    assert policy.should_fake_ip("any.example", sets)
+    let off_policy = DnsPolicy {
+        fake_ip_mode: false,
+        ipv6_enabled: false,
+        hosts: Map.new(),
+        filter_rules: [],
+        ns_policies: [],
+        default_servers: ["223.5.5.5:53"],
+    }
+    assert !off_policy.should_fake_ip("any.example", sets)
+
+    let hosts: Map<str, std.sys.Ipv4Addr> = Map.new()
+    hosts.insert("router.test", std.sys.Ipv4Addr.from_bits(0x0a000001u32))
+    let host_policy = DnsPolicy {
+        fake_ip_mode: true,
+        ipv6_enabled: false,
+        hosts: move hosts,
+        filter_rules: [],
+        ns_policies: [],
+        default_servers: ["223.5.5.5:53"],
+    }
+    let pool = FakeIpPool.default_198_18()
+    let dcache = DnsCache.new(16u64)?
+    let q = encode_dns_a_query(0x1234u16, "router.test")
+    match handle_dns_query(mut pool, mut dcache, host_policy, sets, q.view_of(), 1u64)? {
+        .Reply { packet } => {
+            assert std.bytes.load_u32_be(packet.view_of(), q.len() + 12u64) == 0x0a000001u32
+        },
+        .Forward { .. } => assert false,
+    }
+    assert pool.cursor == 2u32
+}
+
+test "wave1 ss bad tag preserves caller output and earlier frames" {
+    provide { std.sys.Clock.Live } {
+        let rnd: Vec<u8> = []
+        for i in 0..64u64 {
+            rnd.push((i * 3u64 + 1u64).to_u8())
+        }
+        let rndv = rnd.view_of()
+        let enc = SsTcpClient.new(.AeadAes128Gcm, "wave1-ss-pass", rndv)?
+        let e1 = enc.encode(std.bytes.of_str("first-frame").view_of(), rndv)?
+        let e2 = enc.encode(std.bytes.of_str("second-frame").view_of(), rndv)?
+        let stream = std.bytes.Bytes.with_capacity(e1.len() + e2.len())
+        stream.push_bytes(e1.view_of())
+        stream.push_bytes(e2.view_of())
+        let bad = stream.view_of().to_vec()
+        bad[bad.len() - 1u64] = bad[bad.len() - 1u64] ^ 0x01u8
+
+        let out = std.bytes.Bytes.with_capacity(64u64)
+        out.push_bytes(std.bytes.of_str("prefix:").view_of())
+        let dec = SsTcpClient.new(.AeadAes128Gcm, "wave1-ss-pass", rndv)?
+        let rejected = try {
+            dec.decode(bad.view_of(), mut out)?
+            false
+        } catch {
+            SsError.BadTag => true,
+            _ => false,
+        }
+        assert rejected
+        assert std.bytes.eq(out.view_of(), std.bytes.of_str("prefix:first-frame").view_of())
+
+        let uc = SsUdpClient.new(.AeadAes128Gcm, "wave1-ss-pass", rndv)?
+        let pkt = uc.encrypt(std.bytes.of_str("udp-data").view_of(), rndv)?
+        let bad_udp = pkt.view_of().to_vec()
+        bad_udp[bad_udp.len() - 1u64] = bad_udp[bad_udp.len() - 1u64] ^ 0x01u8
+        let uout = std.bytes.Bytes.with_capacity(32u64)
+        uout.push_bytes(std.bytes.of_str("keep").view_of())
+        let ud = SsUdpClient.new(.AeadAes128Gcm, "wave1-ss-pass", rndv)?
+        let udp_rejected = try {
+            ud.decrypt(bad_udp.view_of(), mut uout)?
+            false
+        } catch {
+            SsError.BadTag => true,
+            _ => false,
+        }
+        assert udp_rejected
+        assert std.bytes.eq(uout.view_of(), std.bytes.of_str("keep").view_of())
+    }
+}
+
+priv fn w1_tuic_make_ready(mode: TuicUdpMode) -> TuicClient fails { Tls13Error, std.Malformed } {
+    let params = default_tls_params("tuic.test", .Chrome, ["h3"], true, "")
+    let dummy = std.sys.SocketAddr.localhost(443u16)
+    let seed: [u8; 32] = [0x67u8; 32]
+    let uuid: [u8; 16] = [0u8; 16]
+    for i in 0..16 {
+        uuid[i] = 0xb0u8 + i.to_u8()
+    }
+    let now = std.time.parse_rfc3339("2026-12-30T00:00:00Z")?
+    let (c, _) = tuic_client_start(params, 0u64, seed, now, 1_000_000_000u64, dummy, uuid, "pw", "1.1.1.1:53", true, mode, "cubic", false, 10_000u32)?
+    c.qc.c_ap = quic_derive_keys_from_secret(.Aes128GcmSha256, [0x12u8; 32])
+    c.qc.s_ap = quic_derive_keys_from_secret(.Aes128GcmSha256, [0x12u8; 32])
+    c.qc.phase = .Ready
+    c.phase = .Ready
+    c.auth_sent = true
+    c.connect_sent = false
+    c
+}
+
+priv fn w1_tuic_server_pkt(c: TuicClient, pn: u64, frames: std.bytes.Bytes) -> Vec<u8> fails { Hy2Error } {
+    let pkt = std.bytes.Bytes.with_capacity(1280u64)
+    seal_short_packet(c.qc.scid.view_of(), c.qc.s_ap, pn, 0u8, frames.view_of(), mut pkt)?
+    pkt.into_vec()
+}
+
+test "wave1 tuic udp rx queue drops oldest at cap in fifo order" {
+    let c = w1_tuic_make_ready(.Native)?
+    let rnd: [u8; 24] = [0x6bu8; 24]
+    let app = std.bytes.Bytes.with_capacity(64u64)
+    let total = TUIC_MAX_UDP_RX_QUEUE + 3u64
+    let i = 0u64
+    while i < total {
+        let payload = Vec.filled(6u64, 0u8)
+        payload[0] = 0xa5u8
+        payload[1] = (i & 0xffu64).to_u8()
+        payload[2] = ((i >> 8u64) & 0xffu64).to_u8()
+        payload[3] = 0x5au8
+        let addr = tuic_address_from_host_port("9.9.9.9", 5353u16)?
+        let frame = std.bytes.Bytes.with_capacity(64u64)
+        encode_tuic_packet(1u16, i.to_u16(), 1u8, 0u8, addr, payload.view_of(), mut frame)?
+        let fb = std.bytes.Bytes.with_capacity(128u64)
+        push_datagram_frame(frame.view_of(), mut fb)?
+        let wire = w1_tuic_server_pkt(c, 1u64 + i, fb)?
+        let _ = tuic_on_datagram_at(mut c, wire.view_of(), rnd, 2_000_000_000u64 + i * 1_000_000u64, mut app)?
+        i += 1u64
+    }
+    assert c.udp_rx.len() == TUIC_MAX_UDP_RX_QUEUE
+    assert c.rx_proto_err == 0u32
+    let expected = 3u64
+    while expected < total {
+        let got = tuic_take_udp(mut c)
+        let .Some(g) = got else { assert false }
+        assert g.len() == 6u64
+        assert g[0] == 0xa5u8
+        assert g[1] == (expected & 0xffu64).to_u8()
+        assert g[2] == ((expected >> 8u64) & 0xffu64).to_u8()
+        assert g[3] == 0x5au8
+        expected += 1u64
+    }
+    assert tuic_take_udp(mut c) is .None
+    c.drop_tls()
+}

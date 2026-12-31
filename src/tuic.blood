@@ -785,26 +785,15 @@ pub fn tuic_take_udp(mut c: TuicClient) -> Option<Vec<u8>> {
     if c.udp_rx.is_empty() {
         return .None
     }
-    let old = std.mem.replace(mut c.udp_rx, [])
-    let first = old[0].clone()
-    let rest: Vec<Vec<u8>> = []
-    for i in 1..old.len() {
-        rest.push(old[i].clone())
-    }
-    c.udp_rx = move rest
-    .Some(first)
+    let first = c.udp_rx.remove(0u64) ?? []
+    .Some(move first)
 }
 
-priv fn tuic_push_udp_rx(mut c: TuicClient, payload: Vec<u8>) {
+priv fn tuic_push_udp_rx(mut c: TuicClient, move payload: Vec<u8>) {
     if c.udp_rx.len() >= TUIC_MAX_UDP_RX_QUEUE {
-        let old = std.mem.replace(mut c.udp_rx, [])
-        let rest: Vec<Vec<u8>> = []
-        for i in 1..old.len() {
-            rest.push(old[i].clone())
-        }
-        c.udp_rx = move rest
+        let _dropped = c.udp_rx.remove(0u64) ?? []
     }
-    c.udp_rx.push(payload.clone())
+    c.udp_rx.push(move payload)
 }
 
 priv fn tuic_ingest_packet_cmd(mut c: TuicClient, buf: [u8], cmd: TuicCommand, now_ns: u64) fails { Hy2Error } {

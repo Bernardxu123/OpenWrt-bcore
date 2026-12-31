@@ -136,31 +136,6 @@ pub fn build_httpupgrade_request(host: str, path: str, extra_headers: [str]) -> 
     build_httpupgrade_request_with_key(host, path, extra_headers, key)
 }
 
-priv fn uq_trim_bytes(b: [u8]) -> [u8] {
-    // Trim ASCII spaces/tabs/CR/LF from both ends; return borrowed slice.
-    let lo = 0u64
-    let hi = b.len
-    loop {
-        if lo >= hi { break }
-        let c = b[lo]
-        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
-            lo += 1u64
-        } else {
-            break
-        }
-    }
-    loop {
-        if hi <= lo { break }
-        let c = b[hi - 1u64]
-        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
-            hi -= 1u64
-        } else {
-            break
-        }
-    }
-    b[lo..hi]
-}
-
 priv fn uq_contains_token(value: str, token: str) -> bool {
     let parts = value.split(",")
     for i in 0..parts.len() {

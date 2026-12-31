@@ -191,11 +191,6 @@ pub fn DomainSet.matches(s: DomainSet, host: [u8]) -> bool {
     }
 }
 
-pub fn DomainSet.matches_str(s: DomainSet, host: str) -> bool {
-    let bs: [u8] = host
-    s.matches(bs)
-}
-
 priv fn u128_cmp(a_hi: u64, a_lo: u64, b_hi: u64, b_lo: u64) -> Ordering {
     if a_hi < b_hi {
         .Less

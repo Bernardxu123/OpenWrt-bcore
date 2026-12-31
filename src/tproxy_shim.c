@@ -203,8 +203,15 @@ int64_t bcore_tproxy_recv(int fd, uint8_t *payload, size_t payload_cap, uint8_t 
     mh.msg_iovlen = 1;
     mh.msg_control = ctrl;
     mh.msg_controllen = sizeof(ctrl);
-    ssize_t n = recvmsg(fd, &mh, 0);
+    ssize_t n = recvmsg(fd, &mh, MSG_TRUNC);
     if (n < 0) {
+        return -1;
+    }
+    /* With MSG_TRUNC, n is the real datagram length even when it exceeded
+       payload_cap (and msg_flags carries MSG_TRUNC). Drop oversized datagrams
+       instead of delivering a truncated payload; the packet is consumed. */
+    if ((size_t)n > payload_cap || (mh.msg_flags & MSG_TRUNC) != 0) {
+        errno = EMSGSIZE;
         return -1;
     }
     int found_dst = 0;

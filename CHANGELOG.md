@@ -2,6 +2,42 @@
 
 本文件记录 OpenWrt-bcore（bcore）的公开版本变更。版本号与 `bcore -v` / API `/version` 的对应关系见各版本说明。
 
+## [0.2.1] - 2026-12-31
+
+版本标识：`bcore-0.2.1-opt`（`bcore -v` 输出 `Mihomo Meta bcore-0.2.1-opt`；`/version` 返回 `bcore-0.2.1-opt`）。
+
+本版在 `0.2.0-tsubasa` 基础上聚焦性能优化、内存/栈瘦身与安全加固，不改变协议面与线上配置格式，保留单线程事件循环、纯 Blood 软件密码学回退与单个 POSIX TPROXY C shim。
+
+### Optimized
+
+- **连接槽位与协议元数据瘦身**：移除 `ProxyMeta` 中 5 个无读取的死字段（`start_ns`、`plain_tx_buf`、`tproxy_tuic_handle`、`tproxy_ss`、`tproxy_trojan_hashed`）；`ProxyMeta` 2,144 → 1,904 B，`ConnSlot` 3,504 → 3,264 B（每槽位 -240 B），`handle_client_event` 栈帧 477,200 → 450,560 B（-26,640 B，-5.6%），`handle_tproxy_udp_event` 123,152 → 121,232 B（-1,920 B）。
+- **源码/二进制瘦身**：清理 54 个不可达源码定义与常数，净减 711 行（`src/*.blood` 33,286 → 32,575 行）；静态 stripped ARM64 产物由 `3,411,520 B` 降到 `3,410,368 B`。
+- **Tsubasa GF(256) FEC SIMD**：使用 `std.simd.u8x16.swizzle` 的 16 字节 nibble 查表实现 GF(256) 乘加/赋值，在 AArch64 编译为 ARMv8.0 NEON `tbl`（不引入 ARMv8.2 `udot`/LSE），栈上查表无堆分配，保留标量尾部并新增穷举位精确测试。主机 ABBA 微基准：encode 16×1200 B 约 7.9×、recover k=16/m=4/1200 B 约 4.6×，tiny width 无回归。
+- **热路径减分配/拷贝**：
+  - TPROXY UDP：`pbuf` 2 KiB 接收缓冲移出逐数据报循环，消除每包 2 KiB `memset`。
+  - QUIC/TUIC：`quic_core_ingest` 复用常驻 `rx_dec`，消除 TUIC/QUIC 每数据报 2 KiB 堆分配；TUIC UDP RX 队列使用 move 语义并去除 clone/重建（保留 256 队列上限与 FIFO）。
+  - DNS：将 `qname:qtype` cache key 构造推迟到 hosts/AAAA/fake-IP 早返回之后；空过滤规则快速返回，避免 `RuleQuery`/域名 clone。
+  - Shadowsocks：AEAD open 直接写入调用方 `out`，失败时使用 `truncate_zeroize` 回滚；`ss_copy_range` 单次预分配。
+- **预认证与 TPROXY 数据报加固**：API 增加预认证上限（inbox 64 KiB、header 32 KiB、body 1 MiB），越界请求拒绝或干净断开；`parse_api_http` 长度检查前置避免整数溢出；TPROXY shim 使用 `recvmsg(MSG_TRUNC)`，对超过缓冲区或被截断的数据报返回 `EMSGSIZE` 丢弃，不转发截断负载。
+- **构建审计增强**：`scripts/build-arm64.ps1` 单独报告 HWCAP 门控的可选密码学助记符（`CRYPTO_OPT`）并支持可选 `-StrictCrypto`，禁用 ARMv8.2+ LSE/dot 指令检查保持严格为 0。
+
+### Changed
+
+- 版本标识更新为 `bcore-0.2.1-opt`（`bcore -v` 输出 `Mihomo Meta bcore-0.2.1-opt`；API `/version` 返回 `bcore-0.2.1-opt`）。
+- 测试总数更新为 **209/209**（v0.2.0 的 200 项测试保持不变，新增 G1–G3 边界/优化测试 9 项）。
+- 文档明确标注：本版未引入 EIP93/AF_ALG 硬件卸载、多 worker 线程或 UDP 复用（经评估无实测收益或前置条件/隔离 soak 不满足），继续使用单线程纯 Blood 软件回退。
+
+### Fixed
+
+- API 预认证阶段可被大请求/超大 Content-Length 撑大内存或触发长度溢出计算的风险；TPROXY 超大 UDP 数据报被静默截断转发的问题已修复。
+- `tuic_take_udp` / `tuic_push_udp_rx` 的克隆与队列重建开销、SS AEAD 临时缓冲拷贝已消除，同时保持原有满队淘汰与失败回滚语义。
+
+### Verification
+
+- `blood check --all-errors`：通过；`blood test`：**209/209**（`failed=0 skipped=0 refused=0`）。
+- ARM64 静态构建审计：`PT_INTERP` 不存在、`DT_NEEDED` 不存在、无动态段；禁用 ARMv8.2+ 指令数 = 0；`CRYPTO_OPT=768`（HWCAP 门控的可选助记符，单独报告）；发布产物 `bcore-aarch64-linux-musl.stripped` 为 `3,410,368 B`。
+- 真实 4× Cortex-A53 / 410 MB RAM / 无 swap 路由器上的现网 A/B 测试与长期运行验证：3 个节点 TTFB/控制面/API 稳定，内存/FD 回收正常，核心日志无 `fatal`/`panic`；保留下来的优化内核为 `bcore-0.2.1-opt`（`VmRSS` 约 9–13 MiB，`VmHWM` 约 18.9 MiB）。说明：自建出口节点在大流量测速时遇到 Cloudflare `HTTP 429 Retry-After` 限速，属于公网第三方限速而非内核故障，未触发回滚。
+
 ## [0.2.0] - 2026-12-31
 
 版本标识：`bcore-0.2.0-tsubasa`（`bcore -v` 输出 `Mihomo Meta bcore-0.2.0-tsubasa`；`/version` 返回 `bcore 0.2.0-tsubasa`）。
@@ -86,6 +122,7 @@
 - 静态 ARM64 musl 二进制约 2.45 MiB（Blood `0.0.27`），51/51 测试通过。
 - MIT License。
 
+[0.2.1]: https://github.com/Bernardxu123/OpenWrt-bcore/releases/tag/v0.2.1
 [0.2.0]: https://github.com/Bernardxu123/OpenWrt-bcore/releases/tag/v0.2.0
 [0.1.2]: https://github.com/Bernardxu123/OpenWrt-bcore/releases/tag/v0.1.2
 [0.1.1]: https://github.com/Bernardxu123/OpenWrt-bcore/releases/tag/v0.1.1
