@@ -2,6 +2,29 @@
 
 本文件记录 OpenWrt-bcore（bcore）的公开版本变更。版本号与 `bcore -v` / API `/version` 的对应关系见各版本说明。
 
+## [0.2.2] - 2027-01-01
+
+版本标识：`bcore-0.2.2`（`bcore -v` 输出 `Mihomo Meta bcore-0.2.2`；`/version` 返回 `bcore-0.2.2`）。
+
+本版聚焦 Tsubasa v2 Streams（对齐官方 `tsubasa-tun v314.03`）的真网吞吐、大窗口死锁与 CPU 开销优化；协议面、单线程事件循环与纯 Blood 密码学回退保持不变。
+
+
+- **大窗口流重组死锁**：修复 `2M/512K`、`4M/1M` 放大窗口后在百余 KB 处崩塌停滞的问题。根因是乱序重组 segment 数硬上限在超过阈值后丢弃数据，而对应外层包号已被接收并计入 TALLY ACK，造成流内字节永久丢失且流控 `peerMax` 停摆。现改为相邻/重叠区间传递合并（去重计字节），仅按 `stream_window` 字节总量限界，不再按段数丢弃。
+- **流量与接收循环调度**：扩大 Tsubasa UDP socket 接收缓冲至 4 MiB，单次可读循环批量收取更多 datagram，并在读取到应用 `outbox` 高水位时停止拉流，避免无谓溢出；TCP 与 TPROXY 路径的发包/轮询使用最新单调时钟。
+
+
+- **AES-256-CTR（obfs）T-table 与密钥缓存**：将逐字节 S-box AES-256-CTR 改为 T-table 轮函数，并在 `TsubasaClient` 一次性派生缓存 `obfs_rk`，消除每包重复 SHA-256 与轮密钥展开；A53 实测 1449 B 整包 `obfs_unwrap + aead_open` 由约 188 µs 降至约 102 µs（约 **-46%**）。
+- **重组顺序快路径与线性水位推进**：顺序到达的数据直接写入 `recv_ready`，不经过 segment 合并；`settled_watermark` 推进由嵌套线性查找改为原位压缩与有序游标去重；热路径逐字节拷贝统一改为批量 `push_bytes`；512 列半包 FEC 支持宽矩阵恢复。
+- **MTU 与协议边界**：修复 span 上限对齐（`maxStripeSpan = 1024`）；严格遵循 `obfs` 下 1492 PPPoE 链路的有效包长预算（`mtu: 1452`）。
+
+
+- `blood check --all-errors` 通过；`blood test` **221/221**（`0.2.1` 的 209 项与后续 Tsubasa 修复测试保留，累计新增大窗口段合并/重叠去重/顺序快路径等回归测试）。
+- ARM64 静态构建审计：无 `PT_INTERP`、无 `DT_NEEDED`、无动态段；禁用的 ARMv8.2+/LSE/dot 指令数为 **0**（`CRYPTO_OPT` 单独报告，HWCAP 门控）。
+- **真网 50 MiB 旁路实测**（4× Cortex-A53 / 410 MB RAM / 无 swap / PPPoE MTU 1492，`mtu: 1452` + `obfs=tls` 直连官方 `tsubasa-tun v314.03`，下载 VPS 本地静态 50 MiB 文件）：
+  - `1M/256K` 与 `2M/512K` 在 FEC 开/关与两台出口节点上**全部 HTTP 200 完整收满 52,428,800 B**，无超时；`Udp RcvbufErrors` 增量均为 **0**。
+  - 快档吞吐典型 **14–29 Mbps**（`2M/512K` 最高实测 **~29.3 Mbps**，瓶颈主要为服务端拥塞控制与 RTT 波动），`MiB/CPU·s` 从优化前 **1.14** 提升至 **3.5–5.5**（整体跨运行区间 2.5–5.5），Tsubasa 传输期 `VmRSS` 峰值约 **4.4–5.3 MB**。
+  - 全程无改动路由器 nft/sysctl 或代理服务端配置。
+
 ## [0.2.1] - 2026-12-31
 
 版本标识：`bcore-0.2.1-opt`（`bcore -v` 输出 `Mihomo Meta bcore-0.2.1-opt`；`/version` 返回 `bcore-0.2.1-opt`）。

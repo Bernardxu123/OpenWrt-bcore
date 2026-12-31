@@ -39,13 +39,17 @@ pub const TSUBASA_MAX_STREAM_RECORDS: u64 = 512u64
 pub const TSUBASA_MAX_UNACKED_PACKETS: u64 = 4096u64
 pub const TSUBASA_MAX_UNACKED_BYTES: u64 = 8u64 * 1024u64 * 1024u64
 pub const TSUBASA_MAX_PENDING_REPAIRS: u64 = 256u64
-pub const TSUBASA_MAX_STRIPES: u64 = 64u64
+pub const TSUBASA_MAX_STRIPES: u64 = 128u64
 pub const TSUBASA_MAX_STRIPE_SOURCES: u64 = 256u64
-pub const TSUBASA_MAX_STRIPE_REPAIRS: u64 = 32u64
+pub const TSUBASA_MAX_STRIPE_REPAIRS: u64 = 520u64
+pub const TSUBASA_MAX_WHOLE_STRIPES: u64 = 512u64
+pub const TSUBASA_FEC_SOLVE_FAIL_LIMIT: u32 = 4u32
 pub const TSUBASA_MAX_INNER_FRAMES: u64 = 1024u64
 pub const TSUBASA_MAX_DATAGRAM_QUEUE: u64 = 256u64
 pub const TSUBASA_MAX_DATAGRAM_QUEUE_BYTES: u64 = 256u64 * 1024u64
 pub const TSUBASA_RX_WINDOW: u64 = 262144u64
+pub const TSUBASA_MAX_STRIPE_SPAN: u64 = 1024u64
+pub const TSUBASA_TALLY_ALL_MAX: u64 = 400u64
 pub const TSUBASA_REPLAY_WINDOW: u64 = 8192u64
 pub const TSUBASA_HANDSHAKE_MAX_ATTEMPTS: u64 = 8u64
 pub const TSUBASA_HANDSHAKE_TIMEOUT_NS: u64 = 5_000_000_000u64
@@ -404,8 +408,149 @@ const TSUBASA_AES_SBOX: [u8; 256] = [
     0xbau8, 0x78u8, 0x25u8, 0x2eu8, 0x1cu8, 0xa6u8, 0xb4u8, 0xc6u8, 0xe8u8, 0xddu8, 0x74u8, 0x1fu8, 0x4bu8, 0xbdu8, 0x8bu8, 0x8au8,
     0x70u8, 0x3eu8, 0xb5u8, 0x66u8, 0x48u8, 0x03u8, 0xf6u8, 0x0eu8, 0x61u8, 0x35u8, 0x57u8, 0xb9u8, 0x86u8, 0xc1u8, 0x1du8, 0x9eu8,
     0xe1u8, 0xf8u8, 0x98u8, 0x11u8, 0x69u8, 0xd9u8, 0x8eu8, 0x94u8, 0x9bu8, 0x1eu8, 0x87u8, 0xe9u8, 0xceu8, 0x55u8, 0x28u8, 0xdfu8,
-    0x8cu8, 0xa1u8, 0x89u8, 0x0du8, 0xbfu8, 0xe6u8, 0x42u8, 0x68u8, 0x41u8, 0x99u8, 0x2du8, 0x0fu8, 0xb0u8, 0x54u8, 0xbbu8, 0x16u8,
+    0x8cu8, 0xa1u8, 0x89u8, 0x0du8, 0xbfu8, 0xe6u8, 0x42u8, 0x68u8, 0x41u8, 0x99u8, 0x2du8, 0x0fu8, 0xb0u8, 0x54u8, 0xbbu8, 0x16u8
 ]
+
+const TSUBASA_AES_TE0: [u32; 256] = [
+    0xc66363a5u32, 0xf87c7c84u32, 0xee777799u32, 0xf67b7b8du32, 0xfff2f20du32, 0xd66b6bbdu32, 0xde6f6fb1u32, 0x91c5c554u32,
+    0x60303050u32, 0x02010103u32, 0xce6767a9u32, 0x562b2b7du32, 0xe7fefe19u32, 0xb5d7d762u32, 0x4dababe6u32, 0xec76769au32,
+    0x8fcaca45u32, 0x1f82829du32, 0x89c9c940u32, 0xfa7d7d87u32, 0xeffafa15u32, 0xb25959ebu32, 0x8e4747c9u32, 0xfbf0f00bu32,
+    0x41adadecu32, 0xb3d4d467u32, 0x5fa2a2fdu32, 0x45afafeau32, 0x239c9cbfu32, 0x53a4a4f7u32, 0xe4727296u32, 0x9bc0c05bu32,
+    0x75b7b7c2u32, 0xe1fdfd1cu32, 0x3d9393aeu32, 0x4c26266au32, 0x6c36365au32, 0x7e3f3f41u32, 0xf5f7f702u32, 0x83cccc4fu32,
+    0x6834345cu32, 0x51a5a5f4u32, 0xd1e5e534u32, 0xf9f1f108u32, 0xe2717193u32, 0xabd8d873u32, 0x62313153u32, 0x2a15153fu32,
+    0x0804040cu32, 0x95c7c752u32, 0x46232365u32, 0x9dc3c35eu32, 0x30181828u32, 0x379696a1u32, 0x0a05050fu32, 0x2f9a9ab5u32,
+    0x0e070709u32, 0x24121236u32, 0x1b80809bu32, 0xdfe2e23du32, 0xcdebeb26u32, 0x4e272769u32, 0x7fb2b2cdu32, 0xea75759fu32,
+    0x1209091bu32, 0x1d83839eu32, 0x582c2c74u32, 0x341a1a2eu32, 0x361b1b2du32, 0xdc6e6eb2u32, 0xb45a5aeeu32, 0x5ba0a0fbu32,
+    0xa45252f6u32, 0x763b3b4du32, 0xb7d6d661u32, 0x7db3b3ceu32, 0x5229297bu32, 0xdde3e33eu32, 0x5e2f2f71u32, 0x13848497u32,
+    0xa65353f5u32, 0xb9d1d168u32, 0x00000000u32, 0xc1eded2cu32, 0x40202060u32, 0xe3fcfc1fu32, 0x79b1b1c8u32, 0xb65b5bedu32,
+    0xd46a6abeu32, 0x8dcbcb46u32, 0x67bebed9u32, 0x7239394bu32, 0x944a4adeu32, 0x984c4cd4u32, 0xb05858e8u32, 0x85cfcf4au32,
+    0xbbd0d06bu32, 0xc5efef2au32, 0x4faaaae5u32, 0xedfbfb16u32, 0x864343c5u32, 0x9a4d4dd7u32, 0x66333355u32, 0x11858594u32,
+    0x8a4545cfu32, 0xe9f9f910u32, 0x04020206u32, 0xfe7f7f81u32, 0xa05050f0u32, 0x783c3c44u32, 0x259f9fbau32, 0x4ba8a8e3u32,
+    0xa25151f3u32, 0x5da3a3feu32, 0x804040c0u32, 0x058f8f8au32, 0x3f9292adu32, 0x219d9dbcu32, 0x70383848u32, 0xf1f5f504u32,
+    0x63bcbcdfu32, 0x77b6b6c1u32, 0xafdada75u32, 0x42212163u32, 0x20101030u32, 0xe5ffff1au32, 0xfdf3f30eu32, 0xbfd2d26du32,
+    0x81cdcd4cu32, 0x180c0c14u32, 0x26131335u32, 0xc3ecec2fu32, 0xbe5f5fe1u32, 0x359797a2u32, 0x884444ccu32, 0x2e171739u32,
+    0x93c4c457u32, 0x55a7a7f2u32, 0xfc7e7e82u32, 0x7a3d3d47u32, 0xc86464acu32, 0xba5d5de7u32, 0x3219192bu32, 0xe6737395u32,
+    0xc06060a0u32, 0x19818198u32, 0x9e4f4fd1u32, 0xa3dcdc7fu32, 0x44222266u32, 0x542a2a7eu32, 0x3b9090abu32, 0x0b888883u32,
+    0x8c4646cau32, 0xc7eeee29u32, 0x6bb8b8d3u32, 0x2814143cu32, 0xa7dede79u32, 0xbc5e5ee2u32, 0x160b0b1du32, 0xaddbdb76u32,
+    0xdbe0e03bu32, 0x64323256u32, 0x743a3a4eu32, 0x140a0a1eu32, 0x924949dbu32, 0x0c06060au32, 0x4824246cu32, 0xb85c5ce4u32,
+    0x9fc2c25du32, 0xbdd3d36eu32, 0x43acacefu32, 0xc46262a6u32, 0x399191a8u32, 0x319595a4u32, 0xd3e4e437u32, 0xf279798bu32,
+    0xd5e7e732u32, 0x8bc8c843u32, 0x6e373759u32, 0xda6d6db7u32, 0x018d8d8cu32, 0xb1d5d564u32, 0x9c4e4ed2u32, 0x49a9a9e0u32,
+    0xd86c6cb4u32, 0xac5656fau32, 0xf3f4f407u32, 0xcfeaea25u32, 0xca6565afu32, 0xf47a7a8eu32, 0x47aeaee9u32, 0x10080818u32,
+    0x6fbabad5u32, 0xf0787888u32, 0x4a25256fu32, 0x5c2e2e72u32, 0x381c1c24u32, 0x57a6a6f1u32, 0x73b4b4c7u32, 0x97c6c651u32,
+    0xcbe8e823u32, 0xa1dddd7cu32, 0xe874749cu32, 0x3e1f1f21u32, 0x964b4bddu32, 0x61bdbddcu32, 0x0d8b8b86u32, 0x0f8a8a85u32,
+    0xe0707090u32, 0x7c3e3e42u32, 0x71b5b5c4u32, 0xcc6666aau32, 0x904848d8u32, 0x06030305u32, 0xf7f6f601u32, 0x1c0e0e12u32,
+    0xc26161a3u32, 0x6a35355fu32, 0xae5757f9u32, 0x69b9b9d0u32, 0x17868691u32, 0x99c1c158u32, 0x3a1d1d27u32, 0x279e9eb9u32,
+    0xd9e1e138u32, 0xebf8f813u32, 0x2b9898b3u32, 0x22111133u32, 0xd26969bbu32, 0xa9d9d970u32, 0x078e8e89u32, 0x339494a7u32,
+    0x2d9b9bb6u32, 0x3c1e1e22u32, 0x15878792u32, 0xc9e9e920u32, 0x87cece49u32, 0xaa5555ffu32, 0x50282878u32, 0xa5dfdf7au32,
+    0x038c8c8fu32, 0x59a1a1f8u32, 0x09898980u32, 0x1a0d0d17u32, 0x65bfbfdau32, 0xd7e6e631u32, 0x844242c6u32, 0xd06868b8u32,
+    0x824141c3u32, 0x299999b0u32, 0x5a2d2d77u32, 0x1e0f0f11u32, 0x7bb0b0cbu32, 0xa85454fcu32, 0x6dbbbbd6u32, 0x2c16163au32
+]
+
+const TSUBASA_AES_TE1: [u32; 256] = [
+    0xa5c66363u32, 0x84f87c7cu32, 0x99ee7777u32, 0x8df67b7bu32, 0x0dfff2f2u32, 0xbdd66b6bu32, 0xb1de6f6fu32, 0x5491c5c5u32,
+    0x50603030u32, 0x03020101u32, 0xa9ce6767u32, 0x7d562b2bu32, 0x19e7fefeu32, 0x62b5d7d7u32, 0xe64dababu32, 0x9aec7676u32,
+    0x458fcacau32, 0x9d1f8282u32, 0x4089c9c9u32, 0x87fa7d7du32, 0x15effafau32, 0xebb25959u32, 0xc98e4747u32, 0x0bfbf0f0u32,
+    0xec41adadu32, 0x67b3d4d4u32, 0xfd5fa2a2u32, 0xea45afafu32, 0xbf239c9cu32, 0xf753a4a4u32, 0x96e47272u32, 0x5b9bc0c0u32,
+    0xc275b7b7u32, 0x1ce1fdfdu32, 0xae3d9393u32, 0x6a4c2626u32, 0x5a6c3636u32, 0x417e3f3fu32, 0x02f5f7f7u32, 0x4f83ccccu32,
+    0x5c683434u32, 0xf451a5a5u32, 0x34d1e5e5u32, 0x08f9f1f1u32, 0x93e27171u32, 0x73abd8d8u32, 0x53623131u32, 0x3f2a1515u32,
+    0x0c080404u32, 0x5295c7c7u32, 0x65462323u32, 0x5e9dc3c3u32, 0x28301818u32, 0xa1379696u32, 0x0f0a0505u32, 0xb52f9a9au32,
+    0x090e0707u32, 0x36241212u32, 0x9b1b8080u32, 0x3ddfe2e2u32, 0x26cdebebu32, 0x694e2727u32, 0xcd7fb2b2u32, 0x9fea7575u32,
+    0x1b120909u32, 0x9e1d8383u32, 0x74582c2cu32, 0x2e341a1au32, 0x2d361b1bu32, 0xb2dc6e6eu32, 0xeeb45a5au32, 0xfb5ba0a0u32,
+    0xf6a45252u32, 0x4d763b3bu32, 0x61b7d6d6u32, 0xce7db3b3u32, 0x7b522929u32, 0x3edde3e3u32, 0x715e2f2fu32, 0x97138484u32,
+    0xf5a65353u32, 0x68b9d1d1u32, 0x00000000u32, 0x2cc1ededu32, 0x60402020u32, 0x1fe3fcfcu32, 0xc879b1b1u32, 0xedb65b5bu32,
+    0xbed46a6au32, 0x468dcbcbu32, 0xd967bebeu32, 0x4b723939u32, 0xde944a4au32, 0xd4984c4cu32, 0xe8b05858u32, 0x4a85cfcfu32,
+    0x6bbbd0d0u32, 0x2ac5efefu32, 0xe54faaaau32, 0x16edfbfbu32, 0xc5864343u32, 0xd79a4d4du32, 0x55663333u32, 0x94118585u32,
+    0xcf8a4545u32, 0x10e9f9f9u32, 0x06040202u32, 0x81fe7f7fu32, 0xf0a05050u32, 0x44783c3cu32, 0xba259f9fu32, 0xe34ba8a8u32,
+    0xf3a25151u32, 0xfe5da3a3u32, 0xc0804040u32, 0x8a058f8fu32, 0xad3f9292u32, 0xbc219d9du32, 0x48703838u32, 0x04f1f5f5u32,
+    0xdf63bcbcu32, 0xc177b6b6u32, 0x75afdadau32, 0x63422121u32, 0x30201010u32, 0x1ae5ffffu32, 0x0efdf3f3u32, 0x6dbfd2d2u32,
+    0x4c81cdcdu32, 0x14180c0cu32, 0x35261313u32, 0x2fc3ececu32, 0xe1be5f5fu32, 0xa2359797u32, 0xcc884444u32, 0x392e1717u32,
+    0x5793c4c4u32, 0xf255a7a7u32, 0x82fc7e7eu32, 0x477a3d3du32, 0xacc86464u32, 0xe7ba5d5du32, 0x2b321919u32, 0x95e67373u32,
+    0xa0c06060u32, 0x98198181u32, 0xd19e4f4fu32, 0x7fa3dcdcu32, 0x66442222u32, 0x7e542a2au32, 0xab3b9090u32, 0x830b8888u32,
+    0xca8c4646u32, 0x29c7eeeeu32, 0xd36bb8b8u32, 0x3c281414u32, 0x79a7dedeu32, 0xe2bc5e5eu32, 0x1d160b0bu32, 0x76addbdbu32,
+    0x3bdbe0e0u32, 0x56643232u32, 0x4e743a3au32, 0x1e140a0au32, 0xdb924949u32, 0x0a0c0606u32, 0x6c482424u32, 0xe4b85c5cu32,
+    0x5d9fc2c2u32, 0x6ebdd3d3u32, 0xef43acacu32, 0xa6c46262u32, 0xa8399191u32, 0xa4319595u32, 0x37d3e4e4u32, 0x8bf27979u32,
+    0x32d5e7e7u32, 0x438bc8c8u32, 0x596e3737u32, 0xb7da6d6du32, 0x8c018d8du32, 0x64b1d5d5u32, 0xd29c4e4eu32, 0xe049a9a9u32,
+    0xb4d86c6cu32, 0xfaac5656u32, 0x07f3f4f4u32, 0x25cfeaeau32, 0xafca6565u32, 0x8ef47a7au32, 0xe947aeaeu32, 0x18100808u32,
+    0xd56fbabau32, 0x88f07878u32, 0x6f4a2525u32, 0x725c2e2eu32, 0x24381c1cu32, 0xf157a6a6u32, 0xc773b4b4u32, 0x5197c6c6u32,
+    0x23cbe8e8u32, 0x7ca1ddddu32, 0x9ce87474u32, 0x213e1f1fu32, 0xdd964b4bu32, 0xdc61bdbdu32, 0x860d8b8bu32, 0x850f8a8au32,
+    0x90e07070u32, 0x427c3e3eu32, 0xc471b5b5u32, 0xaacc6666u32, 0xd8904848u32, 0x05060303u32, 0x01f7f6f6u32, 0x121c0e0eu32,
+    0xa3c26161u32, 0x5f6a3535u32, 0xf9ae5757u32, 0xd069b9b9u32, 0x91178686u32, 0x5899c1c1u32, 0x273a1d1du32, 0xb9279e9eu32,
+    0x38d9e1e1u32, 0x13ebf8f8u32, 0xb32b9898u32, 0x33221111u32, 0xbbd26969u32, 0x70a9d9d9u32, 0x89078e8eu32, 0xa7339494u32,
+    0xb62d9b9bu32, 0x223c1e1eu32, 0x92158787u32, 0x20c9e9e9u32, 0x4987ceceu32, 0xffaa5555u32, 0x78502828u32, 0x7aa5dfdfu32,
+    0x8f038c8cu32, 0xf859a1a1u32, 0x80098989u32, 0x171a0d0du32, 0xda65bfbfu32, 0x31d7e6e6u32, 0xc6844242u32, 0xb8d06868u32,
+    0xc3824141u32, 0xb0299999u32, 0x775a2d2du32, 0x111e0f0fu32, 0xcb7bb0b0u32, 0xfca85454u32, 0xd66dbbbbu32, 0x3a2c1616u32
+]
+
+const TSUBASA_AES_TE2: [u32; 256] = [
+    0x63a5c663u32, 0x7c84f87cu32, 0x7799ee77u32, 0x7b8df67bu32, 0xf20dfff2u32, 0x6bbdd66bu32, 0x6fb1de6fu32, 0xc55491c5u32,
+    0x30506030u32, 0x01030201u32, 0x67a9ce67u32, 0x2b7d562bu32, 0xfe19e7feu32, 0xd762b5d7u32, 0xabe64dabu32, 0x769aec76u32,
+    0xca458fcau32, 0x829d1f82u32, 0xc94089c9u32, 0x7d87fa7du32, 0xfa15effau32, 0x59ebb259u32, 0x47c98e47u32, 0xf00bfbf0u32,
+    0xadec41adu32, 0xd467b3d4u32, 0xa2fd5fa2u32, 0xafea45afu32, 0x9cbf239cu32, 0xa4f753a4u32, 0x7296e472u32, 0xc05b9bc0u32,
+    0xb7c275b7u32, 0xfd1ce1fdu32, 0x93ae3d93u32, 0x266a4c26u32, 0x365a6c36u32, 0x3f417e3fu32, 0xf702f5f7u32, 0xcc4f83ccu32,
+    0x345c6834u32, 0xa5f451a5u32, 0xe534d1e5u32, 0xf108f9f1u32, 0x7193e271u32, 0xd873abd8u32, 0x31536231u32, 0x153f2a15u32,
+    0x040c0804u32, 0xc75295c7u32, 0x23654623u32, 0xc35e9dc3u32, 0x18283018u32, 0x96a13796u32, 0x050f0a05u32, 0x9ab52f9au32,
+    0x07090e07u32, 0x12362412u32, 0x809b1b80u32, 0xe23ddfe2u32, 0xeb26cdebu32, 0x27694e27u32, 0xb2cd7fb2u32, 0x759fea75u32,
+    0x091b1209u32, 0x839e1d83u32, 0x2c74582cu32, 0x1a2e341au32, 0x1b2d361bu32, 0x6eb2dc6eu32, 0x5aeeb45au32, 0xa0fb5ba0u32,
+    0x52f6a452u32, 0x3b4d763bu32, 0xd661b7d6u32, 0xb3ce7db3u32, 0x297b5229u32, 0xe33edde3u32, 0x2f715e2fu32, 0x84971384u32,
+    0x53f5a653u32, 0xd168b9d1u32, 0x00000000u32, 0xed2cc1edu32, 0x20604020u32, 0xfc1fe3fcu32, 0xb1c879b1u32, 0x5bedb65bu32,
+    0x6abed46au32, 0xcb468dcbu32, 0xbed967beu32, 0x394b7239u32, 0x4ade944au32, 0x4cd4984cu32, 0x58e8b058u32, 0xcf4a85cfu32,
+    0xd06bbbd0u32, 0xef2ac5efu32, 0xaae54faau32, 0xfb16edfbu32, 0x43c58643u32, 0x4dd79a4du32, 0x33556633u32, 0x85941185u32,
+    0x45cf8a45u32, 0xf910e9f9u32, 0x02060402u32, 0x7f81fe7fu32, 0x50f0a050u32, 0x3c44783cu32, 0x9fba259fu32, 0xa8e34ba8u32,
+    0x51f3a251u32, 0xa3fe5da3u32, 0x40c08040u32, 0x8f8a058fu32, 0x92ad3f92u32, 0x9dbc219du32, 0x38487038u32, 0xf504f1f5u32,
+    0xbcdf63bcu32, 0xb6c177b6u32, 0xda75afdau32, 0x21634221u32, 0x10302010u32, 0xff1ae5ffu32, 0xf30efdf3u32, 0xd26dbfd2u32,
+    0xcd4c81cdu32, 0x0c14180cu32, 0x13352613u32, 0xec2fc3ecu32, 0x5fe1be5fu32, 0x97a23597u32, 0x44cc8844u32, 0x17392e17u32,
+    0xc45793c4u32, 0xa7f255a7u32, 0x7e82fc7eu32, 0x3d477a3du32, 0x64acc864u32, 0x5de7ba5du32, 0x192b3219u32, 0x7395e673u32,
+    0x60a0c060u32, 0x81981981u32, 0x4fd19e4fu32, 0xdc7fa3dcu32, 0x22664422u32, 0x2a7e542au32, 0x90ab3b90u32, 0x88830b88u32,
+    0x46ca8c46u32, 0xee29c7eeu32, 0xb8d36bb8u32, 0x143c2814u32, 0xde79a7deu32, 0x5ee2bc5eu32, 0x0b1d160bu32, 0xdb76addbu32,
+    0xe03bdbe0u32, 0x32566432u32, 0x3a4e743au32, 0x0a1e140au32, 0x49db9249u32, 0x060a0c06u32, 0x246c4824u32, 0x5ce4b85cu32,
+    0xc25d9fc2u32, 0xd36ebdd3u32, 0xacef43acu32, 0x62a6c462u32, 0x91a83991u32, 0x95a43195u32, 0xe437d3e4u32, 0x798bf279u32,
+    0xe732d5e7u32, 0xc8438bc8u32, 0x37596e37u32, 0x6db7da6du32, 0x8d8c018du32, 0xd564b1d5u32, 0x4ed29c4eu32, 0xa9e049a9u32,
+    0x6cb4d86cu32, 0x56faac56u32, 0xf407f3f4u32, 0xea25cfeau32, 0x65afca65u32, 0x7a8ef47au32, 0xaee947aeu32, 0x08181008u32,
+    0xbad56fbau32, 0x7888f078u32, 0x256f4a25u32, 0x2e725c2eu32, 0x1c24381cu32, 0xa6f157a6u32, 0xb4c773b4u32, 0xc65197c6u32,
+    0xe823cbe8u32, 0xdd7ca1ddu32, 0x749ce874u32, 0x1f213e1fu32, 0x4bdd964bu32, 0xbddc61bdu32, 0x8b860d8bu32, 0x8a850f8au32,
+    0x7090e070u32, 0x3e427c3eu32, 0xb5c471b5u32, 0x66aacc66u32, 0x48d89048u32, 0x03050603u32, 0xf601f7f6u32, 0x0e121c0eu32,
+    0x61a3c261u32, 0x355f6a35u32, 0x57f9ae57u32, 0xb9d069b9u32, 0x86911786u32, 0xc15899c1u32, 0x1d273a1du32, 0x9eb9279eu32,
+    0xe138d9e1u32, 0xf813ebf8u32, 0x98b32b98u32, 0x11332211u32, 0x69bbd269u32, 0xd970a9d9u32, 0x8e89078eu32, 0x94a73394u32,
+    0x9bb62d9bu32, 0x1e223c1eu32, 0x87921587u32, 0xe920c9e9u32, 0xce4987ceu32, 0x55ffaa55u32, 0x28785028u32, 0xdf7aa5dfu32,
+    0x8c8f038cu32, 0xa1f859a1u32, 0x89800989u32, 0x0d171a0du32, 0xbfda65bfu32, 0xe631d7e6u32, 0x42c68442u32, 0x68b8d068u32,
+    0x41c38241u32, 0x99b02999u32, 0x2d775a2du32, 0x0f111e0fu32, 0xb0cb7bb0u32, 0x54fca854u32, 0xbbd66dbbu32, 0x163a2c16u32
+]
+
+const TSUBASA_AES_TE3: [u32; 256] = [
+    0x6363a5c6u32, 0x7c7c84f8u32, 0x777799eeu32, 0x7b7b8df6u32, 0xf2f20dffu32, 0x6b6bbdd6u32, 0x6f6fb1deu32, 0xc5c55491u32,
+    0x30305060u32, 0x01010302u32, 0x6767a9ceu32, 0x2b2b7d56u32, 0xfefe19e7u32, 0xd7d762b5u32, 0xababe64du32, 0x76769aecu32,
+    0xcaca458fu32, 0x82829d1fu32, 0xc9c94089u32, 0x7d7d87fau32, 0xfafa15efu32, 0x5959ebb2u32, 0x4747c98eu32, 0xf0f00bfbu32,
+    0xadadec41u32, 0xd4d467b3u32, 0xa2a2fd5fu32, 0xafafea45u32, 0x9c9cbf23u32, 0xa4a4f753u32, 0x727296e4u32, 0xc0c05b9bu32,
+    0xb7b7c275u32, 0xfdfd1ce1u32, 0x9393ae3du32, 0x26266a4cu32, 0x36365a6cu32, 0x3f3f417eu32, 0xf7f702f5u32, 0xcccc4f83u32,
+    0x34345c68u32, 0xa5a5f451u32, 0xe5e534d1u32, 0xf1f108f9u32, 0x717193e2u32, 0xd8d873abu32, 0x31315362u32, 0x15153f2au32,
+    0x04040c08u32, 0xc7c75295u32, 0x23236546u32, 0xc3c35e9du32, 0x18182830u32, 0x9696a137u32, 0x05050f0au32, 0x9a9ab52fu32,
+    0x0707090eu32, 0x12123624u32, 0x80809b1bu32, 0xe2e23ddfu32, 0xebeb26cdu32, 0x2727694eu32, 0xb2b2cd7fu32, 0x75759feau32,
+    0x09091b12u32, 0x83839e1du32, 0x2c2c7458u32, 0x1a1a2e34u32, 0x1b1b2d36u32, 0x6e6eb2dcu32, 0x5a5aeeb4u32, 0xa0a0fb5bu32,
+    0x5252f6a4u32, 0x3b3b4d76u32, 0xd6d661b7u32, 0xb3b3ce7du32, 0x29297b52u32, 0xe3e33eddu32, 0x2f2f715eu32, 0x84849713u32,
+    0x5353f5a6u32, 0xd1d168b9u32, 0x00000000u32, 0xeded2cc1u32, 0x20206040u32, 0xfcfc1fe3u32, 0xb1b1c879u32, 0x5b5bedb6u32,
+    0x6a6abed4u32, 0xcbcb468du32, 0xbebed967u32, 0x39394b72u32, 0x4a4ade94u32, 0x4c4cd498u32, 0x5858e8b0u32, 0xcfcf4a85u32,
+    0xd0d06bbbu32, 0xefef2ac5u32, 0xaaaae54fu32, 0xfbfb16edu32, 0x4343c586u32, 0x4d4dd79au32, 0x33335566u32, 0x85859411u32,
+    0x4545cf8au32, 0xf9f910e9u32, 0x02020604u32, 0x7f7f81feu32, 0x5050f0a0u32, 0x3c3c4478u32, 0x9f9fba25u32, 0xa8a8e34bu32,
+    0x5151f3a2u32, 0xa3a3fe5du32, 0x4040c080u32, 0x8f8f8a05u32, 0x9292ad3fu32, 0x9d9dbc21u32, 0x38384870u32, 0xf5f504f1u32,
+    0xbcbcdf63u32, 0xb6b6c177u32, 0xdada75afu32, 0x21216342u32, 0x10103020u32, 0xffff1ae5u32, 0xf3f30efdu32, 0xd2d26dbfu32,
+    0xcdcd4c81u32, 0x0c0c1418u32, 0x13133526u32, 0xecec2fc3u32, 0x5f5fe1beu32, 0x9797a235u32, 0x4444cc88u32, 0x1717392eu32,
+    0xc4c45793u32, 0xa7a7f255u32, 0x7e7e82fcu32, 0x3d3d477au32, 0x6464acc8u32, 0x5d5de7bau32, 0x19192b32u32, 0x737395e6u32,
+    0x6060a0c0u32, 0x81819819u32, 0x4f4fd19eu32, 0xdcdc7fa3u32, 0x22226644u32, 0x2a2a7e54u32, 0x9090ab3bu32, 0x8888830bu32,
+    0x4646ca8cu32, 0xeeee29c7u32, 0xb8b8d36bu32, 0x14143c28u32, 0xdede79a7u32, 0x5e5ee2bcu32, 0x0b0b1d16u32, 0xdbdb76adu32,
+    0xe0e03bdbu32, 0x32325664u32, 0x3a3a4e74u32, 0x0a0a1e14u32, 0x4949db92u32, 0x06060a0cu32, 0x24246c48u32, 0x5c5ce4b8u32,
+    0xc2c25d9fu32, 0xd3d36ebdu32, 0xacacef43u32, 0x6262a6c4u32, 0x9191a839u32, 0x9595a431u32, 0xe4e437d3u32, 0x79798bf2u32,
+    0xe7e732d5u32, 0xc8c8438bu32, 0x3737596eu32, 0x6d6db7dau32, 0x8d8d8c01u32, 0xd5d564b1u32, 0x4e4ed29cu32, 0xa9a9e049u32,
+    0x6c6cb4d8u32, 0x5656faacu32, 0xf4f407f3u32, 0xeaea25cfu32, 0x6565afcau32, 0x7a7a8ef4u32, 0xaeaee947u32, 0x08081810u32,
+    0xbabad56fu32, 0x787888f0u32, 0x25256f4au32, 0x2e2e725cu32, 0x1c1c2438u32, 0xa6a6f157u32, 0xb4b4c773u32, 0xc6c65197u32,
+    0xe8e823cbu32, 0xdddd7ca1u32, 0x74749ce8u32, 0x1f1f213eu32, 0x4b4bdd96u32, 0xbdbddc61u32, 0x8b8b860du32, 0x8a8a850fu32,
+    0x707090e0u32, 0x3e3e427cu32, 0xb5b5c471u32, 0x6666aaccu32, 0x4848d890u32, 0x03030506u32, 0xf6f601f7u32, 0x0e0e121cu32,
+    0x6161a3c2u32, 0x35355f6au32, 0x5757f9aeu32, 0xb9b9d069u32, 0x86869117u32, 0xc1c15899u32, 0x1d1d273au32, 0x9e9eb927u32,
+    0xe1e138d9u32, 0xf8f813ebu32, 0x9898b32bu32, 0x11113322u32, 0x6969bbd2u32, 0xd9d970a9u32, 0x8e8e8907u32, 0x9494a733u32,
+    0x9b9bb62du32, 0x1e1e223cu32, 0x87879215u32, 0xe9e920c9u32, 0xcece4987u32, 0x5555ffaau32, 0x28287850u32, 0xdfdf7aa5u32,
+    0x8c8c8f03u32, 0xa1a1f859u32, 0x89898009u32, 0x0d0d171au32, 0xbfbfda65u32, 0xe6e631d7u32, 0x4242c684u32, 0x6868b8d0u32,
+    0x4141c382u32, 0x9999b029u32, 0x2d2d775au32, 0x0f0f111eu32, 0xb0b0cb7bu32, 0x5454fca8u32, 0xbbbbd66du32, 0x16163a2cu32
+]
+
 
 priv fn tsubasa_aes_xtime(b: u8) -> u8 {
     let hi = (b & 0x80u8) != 0u8
@@ -492,33 +637,91 @@ pub fn tsubasa_aes256_encrypt_block(key: [u8; 32], block: [u8; 16]) -> [u8; 16] 
     st
 }
 
-pub fn tsubasa_aes256_ctr_xor(key: [u8; 32], nonce: [u8; 12], data: [u8]) -> Vec<u8> {
-    let rk = tsubasa_aes256_expand(key)
-    let out: Vec<u8> = []
+priv fn tsubasa_aes256_expand_words(key: [u8; 32]) -> [u32; 60] {
+    let w: [u32; 60] = [0u32; 60]
+    for i in 0..8u64 {
+        w[i] = (key[i * 4u64].to_u32() << 24u32) | (key[i * 4u64 + 1u64].to_u32() << 16u32) | (key[i * 4u64 + 2u64].to_u32() << 8u32) | key[i * 4u64 + 3u64].to_u32()
+    }
+    let rcon: u8 = 1u8
+    let wi = 8u64
+    while wi < 60u64 {
+        let t = w[wi - 1u64]
+        let tw = if (wi % 8u64) == 0u64 {
+            let r0 = (t >> 16u32) & 0xffu32
+            let r1 = (t >> 8u32) & 0xffu32
+            let r2 = t & 0xffu32
+            let r3 = (t >> 24u32) & 0xffu32
+            let out = ((TSUBASA_AES_SBOX[r0.to_u64()].to_u32() ^ rcon.to_u32()) << 24u32) | (TSUBASA_AES_SBOX[r1.to_u64()].to_u32() << 16u32) | (TSUBASA_AES_SBOX[r2.to_u64()].to_u32() << 8u32) | TSUBASA_AES_SBOX[r3.to_u64()].to_u32()
+            rcon = tsubasa_aes_xtime(rcon)
+            out
+        } else if (wi % 8u64) == 4u64 {
+            (TSUBASA_AES_SBOX[((t >> 24u32) & 0xffu32).to_u64()].to_u32() << 24u32) | (TSUBASA_AES_SBOX[((t >> 16u32) & 0xffu32).to_u64()].to_u32() << 16u32) | (TSUBASA_AES_SBOX[((t >> 8u32) & 0xffu32).to_u64()].to_u32() << 8u32) | TSUBASA_AES_SBOX[(t & 0xffu32).to_u64()].to_u32()
+        } else {
+            t
+        }
+        w[wi] = w[wi - 8u64] ^ tw
+        wi += 1u64
+    }
+    w
+}
+
+// One AES-256 block (encrypt) over four big-endian column words using T-tables.
+priv fn tsubasa_aes256_block_words(rk: [u32], s0_in: u32, s1_in: u32, s2_in: u32, s3_in: u32) -> [u32; 4] {
+    let s0 = s0_in ^ rk[0]
+    let s1 = s1_in ^ rk[1]
+    let s2 = s2_in ^ rk[2]
+    let s3 = s3_in ^ rk[3]
+    let r = 4u64
+    while r < 56u64 {
+        let t0 = TSUBASA_AES_TE0[((s0 >> 24u32) & 0xffu32).to_u64()] ^ TSUBASA_AES_TE1[((s1 >> 16u32) & 0xffu32).to_u64()] ^ TSUBASA_AES_TE2[((s2 >> 8u32) & 0xffu32).to_u64()] ^ TSUBASA_AES_TE3[(s3 & 0xffu32).to_u64()] ^ rk[r]
+        let t1 = TSUBASA_AES_TE0[((s1 >> 24u32) & 0xffu32).to_u64()] ^ TSUBASA_AES_TE1[((s2 >> 16u32) & 0xffu32).to_u64()] ^ TSUBASA_AES_TE2[((s3 >> 8u32) & 0xffu32).to_u64()] ^ TSUBASA_AES_TE3[(s0 & 0xffu32).to_u64()] ^ rk[r + 1u64]
+        let t2 = TSUBASA_AES_TE0[((s2 >> 24u32) & 0xffu32).to_u64()] ^ TSUBASA_AES_TE1[((s3 >> 16u32) & 0xffu32).to_u64()] ^ TSUBASA_AES_TE2[((s0 >> 8u32) & 0xffu32).to_u64()] ^ TSUBASA_AES_TE3[(s1 & 0xffu32).to_u64()] ^ rk[r + 2u64]
+        let t3 = TSUBASA_AES_TE0[((s3 >> 24u32) & 0xffu32).to_u64()] ^ TSUBASA_AES_TE1[((s0 >> 16u32) & 0xffu32).to_u64()] ^ TSUBASA_AES_TE2[((s1 >> 8u32) & 0xffu32).to_u64()] ^ TSUBASA_AES_TE3[(s2 & 0xffu32).to_u64()] ^ rk[r + 3u64]
+        s0 = t0
+        s1 = t1
+        s2 = t2
+        s3 = t3
+        r += 4u64
+    }
+    let o0 = (TSUBASA_AES_SBOX[((s0 >> 24u32) & 0xffu32).to_u64()].to_u32() << 24u32) | (TSUBASA_AES_SBOX[((s1 >> 16u32) & 0xffu32).to_u64()].to_u32() << 16u32) | (TSUBASA_AES_SBOX[((s2 >> 8u32) & 0xffu32).to_u64()].to_u32() << 8u32) | TSUBASA_AES_SBOX[(s3 & 0xffu32).to_u64()].to_u32()
+    let o1 = (TSUBASA_AES_SBOX[((s1 >> 24u32) & 0xffu32).to_u64()].to_u32() << 24u32) | (TSUBASA_AES_SBOX[((s2 >> 16u32) & 0xffu32).to_u64()].to_u32() << 16u32) | (TSUBASA_AES_SBOX[((s3 >> 8u32) & 0xffu32).to_u64()].to_u32() << 8u32) | TSUBASA_AES_SBOX[(s0 & 0xffu32).to_u64()].to_u32()
+    let o2 = (TSUBASA_AES_SBOX[((s2 >> 24u32) & 0xffu32).to_u64()].to_u32() << 24u32) | (TSUBASA_AES_SBOX[((s3 >> 16u32) & 0xffu32).to_u64()].to_u32() << 16u32) | (TSUBASA_AES_SBOX[((s0 >> 8u32) & 0xffu32).to_u64()].to_u32() << 8u32) | TSUBASA_AES_SBOX[(s1 & 0xffu32).to_u64()].to_u32()
+    let o3 = (TSUBASA_AES_SBOX[((s3 >> 24u32) & 0xffu32).to_u64()].to_u32() << 24u32) | (TSUBASA_AES_SBOX[((s0 >> 16u32) & 0xffu32).to_u64()].to_u32() << 16u32) | (TSUBASA_AES_SBOX[((s1 >> 8u32) & 0xffu32).to_u64()].to_u32() << 8u32) | TSUBASA_AES_SBOX[(s2 & 0xffu32).to_u64()].to_u32()
+    [o0 ^ rk[56], o1 ^ rk[57], o2 ^ rk[58], o3 ^ rk[59]]
+}
+
+pub fn tsubasa_aes256_key_words(key: [u8; 32]) -> [u32; 60] {
+    tsubasa_aes256_expand_words(key)
+}
+
+pub fn tsubasa_aes256_ctr_xor_rk(rk: [u32], nonce: [u8; 12], data: [u8]) -> Vec<u8> {
+    let n0 = (nonce[0].to_u32() << 24u32) | (nonce[1].to_u32() << 16u32) | (nonce[2].to_u32() << 8u32) | nonce[3].to_u32()
+    let n1 = (nonce[4].to_u32() << 24u32) | (nonce[5].to_u32() << 16u32) | (nonce[6].to_u32() << 8u32) | nonce[7].to_u32()
+    let n2 = (nonce[8].to_u32() << 24u32) | (nonce[9].to_u32() << 16u32) | (nonce[10].to_u32() << 8u32) | nonce[11].to_u32()
+    let out = std.bytes.Bytes.with_capacity(data.len)
     let off = 0u64
     let ctr = 0u32
     while off < data.len {
-        let cb: [u8; 16] = [0u8; 16]
-        for i in 0..12u64 {
-            cb[i] = nonce[i]
-        }
-        cb[12] = ((ctr >> 24u32) & 0xffu32).to_u8()
-        cb[13] = ((ctr >> 16u32) & 0xffu32).to_u8()
-        cb[14] = ((ctr >> 8u32) & 0xffu32).to_u8()
-        cb[15] = (ctr & 0xffu32).to_u8()
-        // encrypt block using pre-expanded rk (inline same as tsubasa_aes256_encrypt_block)
-        let ks = tsubasa_aes256_encrypt_block_pre(rk, cb)
-        let take = {
-            let rem = data.len - off
-            if rem > 16u64 { 16u64 } else { rem }
-        }
+        let ks = tsubasa_aes256_block_words(rk, n0, n1, n2, ctr)
+        let k: [u8; 16] = [
+            ((ks[0] >> 24u32) & 0xffu32).to_u8(), ((ks[0] >> 16u32) & 0xffu32).to_u8(), ((ks[0] >> 8u32) & 0xffu32).to_u8(), (ks[0] & 0xffu32).to_u8(),
+            ((ks[1] >> 24u32) & 0xffu32).to_u8(), ((ks[1] >> 16u32) & 0xffu32).to_u8(), ((ks[1] >> 8u32) & 0xffu32).to_u8(), (ks[1] & 0xffu32).to_u8(),
+            ((ks[2] >> 24u32) & 0xffu32).to_u8(), ((ks[2] >> 16u32) & 0xffu32).to_u8(), ((ks[2] >> 8u32) & 0xffu32).to_u8(), (ks[2] & 0xffu32).to_u8(),
+            ((ks[3] >> 24u32) & 0xffu32).to_u8(), ((ks[3] >> 16u32) & 0xffu32).to_u8(), ((ks[3] >> 8u32) & 0xffu32).to_u8(), (ks[3] & 0xffu32).to_u8(),
+        ]
+        let take = if data.len - off < 16u64 { data.len - off } else { 16u64 }
         for i in 0..take {
-            out.push(data[off + i] ^ ks[i])
+            out.push_byte(data[off + i] ^ k[i])
         }
         off += take
-        ctr = ctr + 1u32
+        ctr += 1u32
     }
-    out
+    out.into_vec()
+}
+
+pub fn tsubasa_aes256_ctr_xor(key: [u8; 32], nonce: [u8; 12], data: [u8]) -> Vec<u8> {
+    let rk = tsubasa_aes256_expand_words(key)
+    tsubasa_aes256_ctr_xor_rk(rk, nonce, data)
 }
 
 priv fn tsubasa_aes256_encrypt_block_pre(rk: [u8; 240], block: [u8; 16]) -> [u8; 16] {
@@ -575,8 +778,11 @@ pub fn tsubasa_obfs_key(psk: [u8; 32]) -> [u8; 32] {
     std.crypto.sha256(b.view_of())
 }
 
-pub fn tsubasa_obfs_wrap(psk: [u8; 32], tls_prefix: bool, rand17: [u8], plain: [u8]) -> Vec<u8> {
-    let key = tsubasa_obfs_key(psk)
+pub fn tsubasa_obfs_rk(psk: [u8; 32]) -> [u32; 60] {
+    tsubasa_aes256_key_words(tsubasa_obfs_key(psk))
+}
+
+pub fn tsubasa_obfs_wrap_rk(rk: [u32], tls_prefix: bool, rand17: [u8], plain: [u8]) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(17u64 + plain.len())
     if tls_prefix {
         out.push_byte(0x17u8)
@@ -595,12 +801,12 @@ pub fn tsubasa_obfs_wrap(psk: [u8; 32], tls_prefix: bool, rand17: [u8], plain: [
         nonce[i] = rand17[5u64 + i]
     }
     out.push_bytes(nonce)
-    let body = tsubasa_aes256_ctr_xor(key, nonce, plain)
-    out.push_bytes(body)
+    let body = tsubasa_aes256_ctr_xor_rk(rk, nonce, plain)
+    out.push_bytes(body.view_of())
     out.into_vec()
 }
 
-pub fn tsubasa_obfs_unwrap(psk: [u8; 32], tls_prefix: bool, datagram: [u8]) -> Option<Vec<u8>> {
+pub fn tsubasa_obfs_unwrap_rk(rk: [u32], tls_prefix: bool, datagram: [u8]) -> Option<Vec<u8>> {
     if datagram.len < 17u64 {
         return .None
     }
@@ -617,8 +823,17 @@ pub fn tsubasa_obfs_unwrap(psk: [u8; 32], tls_prefix: bool, datagram: [u8]) -> O
     for i in 0..12u64 {
         nonce[i] = datagram[5u64 + i]
     }
-    let key = tsubasa_obfs_key(psk)
-    .Some(tsubasa_aes256_ctr_xor(key, nonce, datagram[17u64..datagram.len]))
+    .Some(tsubasa_aes256_ctr_xor_rk(rk, nonce, datagram[17u64..datagram.len]))
+}
+
+pub fn tsubasa_obfs_wrap(psk: [u8; 32], tls_prefix: bool, rand17: [u8], plain: [u8]) -> Vec<u8> {
+    let rk = tsubasa_obfs_rk(psk)
+    tsubasa_obfs_wrap_rk(rk, tls_prefix, rand17, plain)
+}
+
+pub fn tsubasa_obfs_unwrap(psk: [u8; 32], tls_prefix: bool, datagram: [u8]) -> Option<Vec<u8>> {
+    let rk = tsubasa_obfs_rk(psk)
+    tsubasa_obfs_unwrap_rk(rk, tls_prefix, datagram)
 }
 
 // ---------------------------------------------------------------------------
@@ -886,12 +1101,11 @@ pub fn tsubasa_varint_read(buf: [u8], at: u64) -> Option<TsubasaVarint> {
 
 priv fn tsubasa_copy_slice(buf: [u8], from: u64, to: u64) -> Vec<u8> {
     let out: Vec<u8> = []
-    if to <= from || to > buf.len {
+    if to <= from || from >= buf.len {
         return out
     }
-    for i in from..to {
-        out.push(buf[i])
-    }
+    let end = if to > buf.len { buf.len } else { to }
+    out.push_bytes(buf[from..end])
     out
 }
 
@@ -960,6 +1174,7 @@ pub fn tsubasa_tally_parse(buf: [u8], at: u64) -> Option<(TsubasaTally, u64)> {
             return .None
         }
         let held_status = v_status.value
+
         let held = 0u64
         let repairs = 0u64
         let complete = false
@@ -969,6 +1184,7 @@ pub fn tsubasa_tally_parse(buf: [u8], at: u64) -> Option<(TsubasaTally, u64)> {
             held = held_status - 1u64
             let .Some(v_rep) = tsubasa_varint_read(buf, pos) else { return .None }
             repairs = v_rep.value
+
             pos = v_rep.next
         }
         entries.push(TsubasaTallyEntry {
@@ -1112,6 +1328,77 @@ pub struct TsubasaInnerFrame {
     pub brief: bool = false
 }
 
+// Mirror upstream wire.go ownPart: drop only the optional [0x00 | len | reports]
+// prefix, keeping pn | behind | frames intact.
+pub fn tsubasa_own_part(packet: [u8]) -> Vec<u8> {
+    if packet.len() == 0u64 || packet[0] != 0u8 {
+        return tsubasa_copy_slice(packet, 0u64, packet.len())
+    }
+    match tsubasa_varint_read(packet, 1u64) {
+        .Some(v_len) => {
+            if v_len.value > packet.len() - v_len.next {
+                return []
+            }
+            tsubasa_copy_slice(packet, v_len.next + v_len.value, packet.len())
+        },
+        .None => []
+    }
+}
+
+// Record holes below newly arrived pn and advance settled_watermark across holes
+// whose higher numbers have arrived for at least min_wait_ns.
+pub fn tsubasa_settled_note_rx(mut c: TsubasaClient, prev_next: u64, pn: u64, now_ns: u64, min_wait_ns: u64) {
+    if prev_next > 0u64 && pn > prev_next && c.hole_ages.len() < 4096u64 {
+        let base_min = if prev_next > c.pktwin.next { prev_next } else { c.pktwin.next }
+        let floor = if base_min > c.pktwin.base { base_min } else { c.pktwin.base }
+        let mut_hole = if floor > prev_next { floor } else { prev_next }
+        let mut_scan = 0u64
+        while mut_hole < pn && c.hole_ages.len() < 4096u64 {
+            while mut_scan < c.hole_ages.len() && c.hole_ages[mut_scan].pn < mut_hole {
+                mut_scan += 1u64
+            }
+            let dup = mut_scan < c.hole_ages.len() && c.hole_ages[mut_scan].pn == mut_hole
+            if !dup {
+                c.hole_ages.push(TsubasaHoleAge { pn: mut_hole, first_ns: now_ns })
+            }
+            mut_hole += 1u64
+        }
+    }
+    let win_next = c.pktwin.next
+    let win_hi = c.pktwin.largest + 1u64
+    let write = 0u64
+    for i in 0..c.hole_ages.len() {
+        let hp = c.hole_ages[i].pn
+        if hp >= win_next && hp < win_hi {
+            if write != i {
+                c.hole_ages[write] = TsubasaHoleAge { pn: hp, first_ns: c.hole_ages[i].first_ns }
+            }
+            write += 1u64
+        }
+    }
+    if write < c.hole_ages.len() {
+        c.hole_ages.truncate(write)
+    }
+    let limit = if now_ns >= min_wait_ns { now_ns - min_wait_ns } else { 0u64 }
+    let mut_bound = win_next
+    let mut_k = 0u64
+    while mut_k < c.hole_ages.len() && mut_bound <= c.pktwin.largest {
+        let h = c.hole_ages[mut_k]
+        if h.pn < mut_bound {
+            mut_k += 1u64
+            continue
+        }
+        if h.pn != mut_bound || h.first_ns > limit {
+            break
+        }
+        mut_bound += 1u64
+        mut_k += 1u64
+    }
+    if mut_bound > c.settled_watermark {
+        c.settled_watermark = mut_bound
+    }
+}
+
 priv fn tsubasa_repair_fields_ok(first: u64, span: u64, count: u64, symbol_len: u64, packet_number: u64, base: u64) -> bool {
     if packet_number < 1u64 || packet_number >= TSUBASA_NUMBER_LIMIT {
         return false
@@ -1230,15 +1517,14 @@ pub fn tsubasa_parse_inner_frames(buf: [u8], at: u64, packet_number: u64, base: 
             if v_sl.value > buf.len - pos {
                 return .None
             }
-            if !tsubasa_repair_fields_ok(v_first.value, v_span.value, v_count.value, v_sl.value, packet_number, base) {
-                return .None
+            if tsubasa_repair_fields_ok(v_first.value, v_span.value, v_count.value, v_sl.value, packet_number, base) {
+                let sym = tsubasa_copy_slice(buf, pos, pos + v_sl.value)
+                frames.push(TsubasaInnerFrame {
+                    kind: kind, first: v_first.value, span: v_span.value, count: v_count.value,
+                    seed: seed, symbol: sym, whole: (kind == 0x14u8), brief: false,
+                })
             }
-            let sym = tsubasa_copy_slice(buf, pos, pos + v_sl.value)
             pos += v_sl.value
-            frames.push(TsubasaInnerFrame {
-                kind: kind, first: v_first.value, span: v_span.value, count: v_count.value,
-                seed: seed, symbol: sym, whole: (kind == 0x14u8), brief: false,
-            })
         } else if kind == 0x09u8 {
             let .Some(v_seq) = tsubasa_varint_read(buf, pos) else { return .None }
             let .Some(v_every) = tsubasa_varint_read(buf, v_seq.next) else { return .None }
@@ -1264,19 +1550,14 @@ pub fn tsubasa_parse_inner_frames(buf: [u8], at: u64, packet_number: u64, base: 
             let .Some(v_index) = tsubasa_varint_read(buf, pos) else { return .None }
             let .Some(v_back) = tsubasa_varint_read(buf, v_index.next) else { return .None }
             pos = v_back.next
-            if v_index.value > 255u64 || v_back.value > 1023u64 || v_back.value >= packet_number {
-                return .None
+            if v_index.value <= 255u64 && v_back.value <= 1023u64 && v_back.value < packet_number && v_index.value <= v_back.value {
+                let first = packet_number - v_back.value
+                if first >= base {
+                    frames.push(TsubasaInnerFrame {
+                        kind: 0x0bu8, index: v_index.value, back: v_back.value, first: first,
+                    })
+                }
             }
-            if v_index.value > v_back.value {
-                return .None
-            }
-            let first = packet_number - v_back.value
-            if first < base {
-                return .None
-            }
-            frames.push(TsubasaInnerFrame {
-                kind: 0x0bu8, index: v_index.value, back: v_back.value, first: first,
-            })
         } else if kind == 0x0eu8 {
             let .Some(v_initial) = tsubasa_varint_read(buf, pos) else { return .None }
             let .Some(v_conn) = tsubasa_varint_read(buf, v_initial.next) else { return .None }
@@ -1304,15 +1585,14 @@ pub fn tsubasa_parse_inner_frames(buf: [u8], at: u64, packet_number: u64, base: 
             }
             let count = v_ce.value >> 1u64
             let whole = (v_ce.value & 1u64) != 0u64
-            if !tsubasa_repair_fields_ok(v_first.value, v_span.value, count, v_sl.value, packet_number, base) {
-                return .None
+            if tsubasa_repair_fields_ok(v_first.value, v_span.value, count, v_sl.value, packet_number, base) {
+                let sym = tsubasa_copy_slice(buf, pos, pos + v_sl.value)
+                frames.push(TsubasaInnerFrame {
+                    kind: 0x11u8, first: v_first.value, span: v_span.value, count: count,
+                    seed: seed, symbol: sym, whole: whole, brief: true,
+                })
             }
-            let sym = tsubasa_copy_slice(buf, pos, pos + v_sl.value)
             pos += v_sl.value
-            frames.push(TsubasaInnerFrame {
-                kind: 0x11u8, first: v_first.value, span: v_span.value, count: count,
-                seed: seed, symbol: sym, whole: whole, brief: true,
-            })
         } else if (kind >= 0x18u8) && (kind <= 0x1bu8) {
             let .Some(v_sid) = tsubasa_varint_read(buf, pos) else { return .None }
             let .Some(v_off) = tsubasa_varint_read(buf, v_sid.next) else { return .None }
@@ -1322,21 +1602,19 @@ pub fn tsubasa_parse_inner_frames(buf: [u8], at: u64, packet_number: u64, base: 
             }
             let rest_len = buf.len - pos
             let dlen = rest_len - 3u64
-            let data = tsubasa_copy_slice(buf, pos, pos + dlen)
             let index = buf[pos + dlen].to_u64()
             let back = std.bytes.load_u16_be(buf, pos + dlen + 1u64).to_u64()
-            if back > 1023u64 || back >= packet_number || index > back {
-                return .None
-            }
-            let first = packet_number - back
-            if first < base {
-                return .None
+            if back <= 1023u64 && back < packet_number && index <= back {
+                let first = packet_number - back
+                if first >= base {
+                    let data = tsubasa_copy_slice(buf, pos, pos + dlen)
+                    frames.push(TsubasaInnerFrame {
+                        kind: kind, flags: kind & 3u8, stream_id: v_sid.value, offset: v_off.value, data: data,
+                        index: index, back: back, first: first, brief: (kind & 2u8) != 0u8,
+                    })
+                }
             }
             pos = buf.len
-            frames.push(TsubasaInnerFrame {
-                kind: kind, flags: kind & 3u8, stream_id: v_sid.value, offset: v_off.value, data: data,
-                index: index, back: back, first: first, brief: (kind & 2u8) != 0u8,
-            })
         } else if (kind >= 0x1cu8) && (kind <= 0x1fu8) {
             if buf.len - pos < 8u64 {
                 return .None
@@ -1345,24 +1623,20 @@ pub fn tsubasa_parse_inner_frames(buf: [u8], at: u64, packet_number: u64, base: 
             let span = std.bytes.load_u16_be(buf, pos + 3u64).to_u64()
             let count = buf[pos + 5u64].to_u64() + 1u64
             let seed16 = std.bytes.load_u16_be(buf, pos + 6u64).to_u64()
-            if back24 == 0u64 || back24 >= packet_number {
-                return .None
-            }
-            let first = packet_number - back24
-            if first < base {
-                return .None
-            }
             pos += 8u64
-            let sym = tsubasa_copy_slice(buf, pos, buf.len)
-            if !tsubasa_repair_fields_ok(first, span, count, sym.len(), packet_number, base) {
-                return .None
+            let sym_len = buf.len - pos
+            if back24 > 0u64 && back24 < packet_number {
+                let first = packet_number - back24
+                if first >= base && tsubasa_repair_fields_ok(first, span, count, sym_len, packet_number, base) {
+                    let sym = tsubasa_copy_slice(buf, pos, buf.len)
+                    frames.push(TsubasaInnerFrame {
+                        kind: kind, flags: kind & 3u8, first: first, span: span, count: count,
+                        seed: tsubasa_repair_seed(0u32, seed16.to_u32()), symbol: sym,
+                        whole: (kind & 1u8) != 0u8, brief: (kind & 2u8) != 0u8,
+                    })
+                }
             }
             pos = buf.len
-            frames.push(TsubasaInnerFrame {
-                kind: kind, flags: kind & 3u8, first: first, span: span, count: count,
-                seed: tsubasa_repair_seed(0u32, seed16.to_u32()), symbol: sym,
-                whole: (kind & 1u8) != 0u8, brief: (kind & 2u8) != 0u8,
-            })
         } else {
             return .None
         }
@@ -1469,6 +1743,16 @@ pub fn tsubasa_frame_push_open(mut out: std.bytes.Bytes, stream_id: u64, target:
 
 pub fn tsubasa_frame_push_ping(mut out: std.bytes.Bytes) {
     out.push_byte(0x06u8)
+}
+
+pub fn tsubasa_frame_push_whole_repair(mut out: std.bytes.Bytes, first: u64, span: u64, count: u64, seed: u32, symbol: [u8]) {
+    out.push_byte(0x14u8)
+    tsubasa_varint_push(mut out, first)
+    tsubasa_varint_push(mut out, span)
+    tsubasa_varint_push(mut out, count)
+    out.push_u32_be(seed)
+    tsubasa_varint_push(mut out, symbol.len)
+    out.push_bytes(symbol)
 }
 
 pub fn tsubasa_frame_push_repair(mut out: std.bytes.Bytes, first: u64, span: u64, count: u64, seed: u32, symbol: [u8]) {
@@ -1941,6 +2225,16 @@ pub struct TsubasaStats {
     pub buffered_send_bytes: u64
     pub buffered_recv_bytes: u64
     pub pending_handshake: u64
+    pub rx_outer_stream: u64
+    pub rx_outer_keepalive: u64
+    pub rx_outer_other: u64
+    pub rx_f_data: u64
+    pub rx_f_credit: u64
+    pub rx_f_reset: u64
+    pub rx_f_windows: u64
+    pub rx_f_ackrate: u64
+    pub rx_f_member: u64
+    pub rx_f_repair: u64
 }
 
 pub fn tsubasa_stats_zero() -> TsubasaStats {
@@ -1956,6 +2250,9 @@ pub fn tsubasa_stats_zero() -> TsubasaStats {
         retransmits: 0u64, emit_failures: 0u64, active_streams: 0u64, unacked_packets: 0u64,
         unacked_bytes: 0u64, active_stripes: 0u64, pending_repairs: 0u64,
         buffered_send_bytes: 0u64, buffered_recv_bytes: 0u64, pending_handshake: 0u64,
+        rx_outer_stream: 0u64, rx_outer_keepalive: 0u64, rx_outer_other: 0u64,
+        rx_f_data: 0u64, rx_f_credit: 0u64, rx_f_reset: 0u64, rx_f_windows: 0u64, rx_f_ackrate: 0u64,
+        rx_f_member: 0u64, rx_f_repair: 0u64,
     }
 }
 
@@ -2045,10 +2342,24 @@ pub struct TsubasaStripe {
     pub span: u64
     pub count: u64
     pub count_known: bool
+    pub uncut: bool
     pub sources: Vec<Option<Vec<u8>>>
     pub held: u64
     pub repairs: Vec<TsubasaRepair>
     pub created_ns: u64
+    pub last_try_nrep: u64
+    pub last_try_missing: u64
+    pub solve_fail_count: u32
+}
+
+pub struct TsubasaWholeStripe {
+    pub first: u64
+    pub span: u64
+}
+
+pub struct TsubasaHoleAge {
+    pub pn: u64
+    pub first_ns: u64
 }
 
 pub struct TsubasaClient {
@@ -2070,10 +2381,13 @@ pub struct TsubasaClient {
     pub negotiated_caps: u64,
     pub key_c2s: [u8; 32],
     pub key_s2c: [u8; 32],
+    pub obfs_rk: [u32; 60],
+    pub obfs_rk_ready: bool,
     pub token: u32,
     pub tx_counters: Vec<u64>,
     pub replay: Vec<TsubasaReplayWindow>,
     pub established_ns: u64,
+    pub session_epoch_ns: u64,
     pub last_rx_ns: u64,
     pub keepalive_next_ns: u64,
 
@@ -2113,7 +2427,10 @@ pub struct TsubasaClient {
     pub unacked_bytes: u64,
     pub pending_repairs: Vec<TsubasaPendingRepair>,
     pub pktwin: TsubasaPacketWindow,
+    pub settled_watermark: u64,
+    pub hole_ages: Vec<TsubasaHoleAge>,
     pub stripes: Vec<TsubasaStripe>,
+    pub whole_stripes: Vec<TsubasaWholeStripe>,
     pub stripe_cache_bytes: u64,
     pub peer_base: u64,
     pub rx_stream_since_report: u64,
@@ -2124,6 +2441,7 @@ pub struct TsubasaClient {
     pub conn_consumed: u64,
     pub conn_credit_at: u64,
     pub last_stream_tx_ns: u64,
+
 
     pub stats: TsubasaStats,
 }
@@ -2180,10 +2498,13 @@ pub fn tsubasa_client_new(cfg: TsubasaConfig, seed: [u8; 32]) -> TsubasaClient f
         negotiated_caps: 0u64,
         key_c2s: [0u8; 32],
         key_s2c: [0u8; 32],
+        obfs_rk: tsubasa_aes256_expand_words(tsubasa_obfs_key(cfg.psk)),
+        obfs_rk_ready: true,
         token: 0u32,
         tx_counters: tx_counters,
         replay: replay,
         established_ns: 0u64,
+        session_epoch_ns: 0u64,
         last_rx_ns: 0u64,
         keepalive_next_ns: 0u64,
         rx_path_packets: rx_path_packets,
@@ -2194,7 +2515,7 @@ pub fn tsubasa_client_new(cfg: TsubasaConfig, seed: [u8; 32]) -> TsubasaClient f
         last_rx_path: 0u8,
         last_rx_counter: 0u64,
         last_rx_at_ns: 0u64,
-        report_interval_us: TSUBASA_DEFAULT_REPORT_INTERVAL_US,
+        report_interval_us: 0u32,
         first_unreported_outer_rx_ns: 0u64,
         outer_report_urgent: false,
         outer_unreported_bytes: 0u64,
@@ -2221,7 +2542,10 @@ pub fn tsubasa_client_new(cfg: TsubasaConfig, seed: [u8; 32]) -> TsubasaClient f
         unacked_bytes: 0u64,
         pending_repairs: [],
         pktwin: tsubasa_packet_window_new(),
+        settled_watermark: 1u64,
+        hole_ages: [],
         stripes: [],
+        whole_stripes: [],
         stripe_cache_bytes: 0u64,
         peer_base: 1u64,
         rx_stream_since_report: 0u64,
@@ -2232,6 +2556,7 @@ pub fn tsubasa_client_new(cfg: TsubasaConfig, seed: [u8; 32]) -> TsubasaClient f
         conn_consumed: 0u64,
         conn_credit_at: 0u64,
         last_stream_tx_ns: 0u64,
+
         stats: tsubasa_stats_zero(),
     }
 }
@@ -2448,7 +2773,7 @@ priv fn tsubasa_handshake_add_attempt(mut c: TsubasaClient, now_ns: u64) -> bool
     let eph_c = std.crypto.x25519_public(eph_priv)
     let wire = if c.cfg.obfs {
         let r17 = c.rng.bytes17()
-        tsubasa_obfs_wrap(c.cfg.psk, c.cfg.obfs_tls, r17, init)
+        tsubasa_obfs_wrap_rk(c.obfs_rk, c.cfg.obfs_tls, r17, init)
     } else {
         init
     }
@@ -2577,6 +2902,7 @@ priv fn tsubasa_handle_handshake_response(mut c: TsubasaClient, raw: [u8], now_n
     c.last_rx_counter = 0u64
     c.last_rx_at_ns = 0u64
     c.established_ns = now_ns
+    c.session_epoch_ns = now_ns
     c.last_rx_ns = now_ns
     c.keepalive_next_ns = if c.cfg.keepalive_ns > 0u64 { now_ns + c.cfg.keepalive_ns } else { 0u64 }
     c.last_outer_report_ns = now_ns
@@ -2586,7 +2912,7 @@ priv fn tsubasa_handle_handshake_response(mut c: TsubasaClient, raw: [u8], now_n
     c.pending_report_field = false
     c.pending_seen = []
     c.decl_versions = []
-    c.report_interval_us = TSUBASA_DEFAULT_REPORT_INTERVAL_US
+    c.report_interval_us = 0u32
     c.peer_sizes_version = 0u16
     c.peer_sizes_low = 0u64
     c.peer_sizes_high = 0u64
@@ -2607,6 +2933,7 @@ priv fn tsubasa_handle_handshake_response(mut c: TsubasaClient, raw: [u8], now_n
     c.pending_repairs = []
     c.pktwin = tsubasa_packet_window_new()
     c.stripes = []
+    c.whole_stripes = []
     c.stripe_cache_bytes = 0u64
     c.peer_base = 1u64
     c.rx_stream_since_report = 0u64
@@ -2752,7 +3079,7 @@ priv fn tsubasa_emit_outer(mut c: TsubasaClient, frame_type: u8, content: [u8], 
     c.tx_counters[pidx] = number + 1u64
     let data = if c.cfg.obfs {
         let r17 = c.rng.bytes17()
-        tsubasa_obfs_wrap(c.cfg.psk, c.cfg.obfs_tls, r17, sealed)
+        tsubasa_obfs_wrap_rk(c.obfs_rk, c.cfg.obfs_tls, r17, sealed)
     } else {
         sealed
     }
@@ -2841,7 +3168,8 @@ priv fn tsubasa_select_pending_fields(c: TsubasaClient, budget: u64, now_ns: u64
                 let bytes = if pi < c.rx_path_bytes.len() { c.rx_path_bytes[pi] } else { 0u64 }
                 let counter = if pi < c.rx_path_last_counter.len() { c.rx_path_last_counter[pi] } else { (pi << 56u64) }
                 let at_ns = if pi < c.rx_path_last_at_ns.len() { c.rx_path_last_at_ns[pi] } else { 0u64 }
-                let received_at_us = at_ns / 1000u64
+                let epoch = c.session_epoch_ns
+                let received_at_us = if at_ns >= epoch { (at_ns - epoch) / 1000u64 } else { 0u64 }
                 let held = if now_ns >= at_ns { (now_ns - at_ns) / 1000u64 } else { 0u64 }
                 let held_u32 = if held > 0xffffffffu64 { 0xffffffffu32 } else { held.to_u32() }
                 tsubasa_field_push_report(mut out, pi.to_u8(), counter, packets, bytes, received_at_us, held_u32)
@@ -2879,7 +3207,7 @@ priv fn tsubasa_select_pending_fields(c: TsubasaClient, budget: u64, now_ns: u64
     }
 }
 
-priv fn tsubasa_clear_selected_fields(mut c: TsubasaClient, sel: TsubasaFieldSelection) {
+priv fn tsubasa_clear_selected_fields(mut c: TsubasaClient, sel: TsubasaFieldSelection, now_ns: u64) {
     // Only a triggered report batch may clear reports; seen-only packets must
     // not promote pending path flags into an active report batch.
     let had_report_batch = c.pending_report_field
@@ -2888,6 +3216,9 @@ priv fn tsubasa_clear_selected_fields(mut c: TsubasaClient, sel: TsubasaFieldSel
         if pi < c.rx_path_pending_report.len() {
             c.rx_path_pending_report[pi] = false
         }
+    }
+    if sel.report_paths.len() > 0u64 {
+        c.last_outer_report_ns = now_ns
     }
     if sel.seen_count > 0u64 {
         let old = std.mem.replace(mut c.pending_seen, [])
@@ -2942,7 +3273,7 @@ priv fn tsubasa_emit_with_fields(mut c: TsubasaClient, frame_type: u8, content: 
                 if sel.report_paths.len() > 0u64 {
                     c.stats.outer_reports_tx += 1u64
                 }
-                tsubasa_clear_selected_fields(mut c, sel)
+                tsubasa_clear_selected_fields(mut c, sel, now_ns)
                 tsubasa_note_emit_success(mut c)
                 return .Some(d)
             }
@@ -3040,6 +3371,7 @@ priv fn tsubasa_cleanup_session(mut c: TsubasaClient) {
     c.pending_handshake = []
     c.outstanding = []
     c.stripes = []
+    c.whole_stripes = []
     c.stripe_cache_bytes = 0u64
     c.pending_probes = []
     c.pending_seen = []
@@ -3056,6 +3388,7 @@ priv fn tsubasa_cleanup_session(mut c: TsubasaClient) {
     c.first_unreported_stream_ns = 0u64
     c.last_stream_report_ns = 0u64
     c.rx_stream_since_report = 0u64
+    c.session_epoch_ns = 0u64
     c.emit_retry_ns = 0u64
     c.emit_fail_streak = 0u32
     c.pktwin.initialized = false
@@ -3403,8 +3736,8 @@ pub fn tsubasa_stream_write(mut c: TsubasaClient, id: u64, data: [u8], now_ns: u
     if total_send > c.cfg.conn_window || data.len > c.cfg.conn_window - total_send {
         fail .QueueFull
     }
-    for i in 0..data.len {
-        c.streams[idx].send_buf.push(data[i])
+    if data.len > 0u64 {
+        c.streams[idx].send_buf.push_bytes(data)
     }
     data.len
 }
@@ -3490,10 +3823,11 @@ pub fn tsubasa_stream_read(mut c: TsubasaClient, id: u64, max_len: u64, now_ns: 
     }
     let avail = c.streams[idx].recv_ready.len()
     let n = if max_len < avail { max_len } else { avail }
-    let out: Vec<u8> = []
-    for i in 0..n {
-        out.push(c.streams[idx].recv_ready[i])
+    let outb = std.bytes.Bytes.with_capacity(n)
+    if n > 0u64 {
+        outb.push_bytes(c.streams[idx].recv_ready[0u64..n])
     }
+    let out = outb.into_vec()
     if n > 0u64 {
         c.streams[idx].recv_ready.drop_front(n)
         if n > 0xffffffffffffffffu64 - c.streams[idx].recv_consumed {
@@ -3638,6 +3972,70 @@ pub fn tsubasa_client_stream_reset_code(c: TsubasaClient, id: u64) -> Option<u8>
 // Data delivery, credits, reassembly
 // ---------------------------------------------------------------------------
 
+// Merge incoming data [offset, offset+data.len) into disjoint `recv_segments`
+// clamped to >= recv_contig. Returns newly covered byte count. Coalescing keeps
+// segment count proportional to real holes rather than packets so bursts of
+// out-of-order arrivals never trip a packet-count segment cap and strand a hole.
+priv fn tsubasa_insert_segment_merged(mut c: TsubasaClient, idx: u64, offset: u64, data: [u8]) -> u64 {
+    if data.len == 0u64 {
+        return 0u64
+    }
+    let end = offset + data.len
+    if end <= c.streams[idx].recv_contig {
+        return 0u64
+    }
+    let start = if offset < c.streams[idx].recv_contig { c.streams[idx].recv_contig } else { offset }
+    let mut_u0 = start
+    let mut_u1 = end
+    let mut_touched: Vec<bool> = Vec.filled<bool>(c.streams[idx].recv_segments.len(), false)
+    let grew = true
+    while grew {
+        grew = false
+        for i in 0..c.streams[idx].recv_segments.len() {
+            if mut_touched[i] {
+                continue
+            }
+            let s0 = c.streams[idx].recv_segments[i].offset
+            let s1 = s0 + c.streams[idx].recv_segments[i].data.len()
+            if s1 >= mut_u0 && s0 <= mut_u1 {
+                mut_touched[i] = true
+                if s0 < mut_u0 { mut_u0 = s0 }
+                if s1 > mut_u1 { mut_u1 = s1 }
+                grew = true
+            }
+        }
+    }
+    let span = mut_u1 - mut_u0
+    let outb = std.bytes.Bytes.zeroed(span)
+    let take = (if end < mut_u1 { end } else { mut_u1 }) - start
+    let dst_new = outb.slice_mut(start - mut_u0, start - mut_u0 + take)
+    let _ = std.slice.copy_bytes(mut dst_new, data[(start - offset)..(start - offset + take)])
+    let old_union: u64 = 0u64
+    let kept: Vec<TsubasaRecvSegment> = []
+    for i in 0..c.streams[idx].recv_segments.len() {
+        if mut_touched[i] {
+            old_union += c.streams[idx].recv_segments[i].data.len()
+        }
+    }
+    // Merge existing segment bytes into outb before consuming the list.
+    for i in 0..c.streams[idx].recv_segments.len() {
+        if mut_touched[i] {
+            let s0 = c.streams[idx].recv_segments[i].offset
+            let sl = c.streams[idx].recv_segments[i].data.len()
+            let dst_old = outb.slice_mut(s0 - mut_u0, s0 - mut_u0 + sl)
+            let _ = std.slice.copy_bytes(mut dst_old, c.streams[idx].recv_segments[i].data.view_of())
+        }
+    }
+    for i in 0..c.streams[idx].recv_segments.len() {
+        if !mut_touched[i] {
+            kept.push(TsubasaRecvSegment { offset: c.streams[idx].recv_segments[i].offset, data: tsubasa_copy_slice(c.streams[idx].recv_segments[i].data.view_of(), 0u64, c.streams[idx].recv_segments[i].data.len()) })
+        }
+    }
+    kept.push(TsubasaRecvSegment { offset: mut_u0, data: outb.into_vec() })
+    c.streams[idx].recv_segments = kept
+    span - old_union
+}
+
 priv fn tsubasa_deliver_stream_data(mut c: TsubasaClient, sid: u64, offset: u64, data: [u8], fin: bool, now_ns: u64) {
     let idx_opt = tsubasa_find_stream(c, sid)
     if idx_opt is .None {
@@ -3656,51 +4054,45 @@ priv fn tsubasa_deliver_stream_data(mut c: TsubasaClient, sid: u64, offset: u64,
         c.stats.window_violations += 1u64
         return
     }
-    if fin {
-        if !c.streams[idx].recv_fin_seen {
-            c.streams[idx].recv_fin_seen = true
-            c.streams[idx].recv_fin_offset = end
-        }
+    if fin && !c.streams[idx].recv_fin_seen {
+        c.streams[idx].recv_fin_seen = true
+        c.streams[idx].recv_fin_offset = end
     }
     if end > c.streams[idx].recv_contig {
-        let start = if offset > c.streams[idx].recv_contig { offset } else { c.streams[idx].recv_contig }
-        let skip = start - offset
-        let dlen = data.len - skip
-        if dlen > 0u64 {
-            let conn_buffered = tsubasa_total_recv_buffered(c)
-            if c.streams[idx].recv_segments.len() < 256u64
-                && c.streams[idx].recv_segment_bytes + dlen <= c.cfg.stream_window
-                && conn_buffered + dlen <= c.cfg.conn_window {
-                let seg_data: Vec<u8> = []
-                for j in skip..data.len {
-                    seg_data.push(data[j])
+        let buffered_now = c.streams[idx].recv_ready.len() + c.streams[idx].recv_segment_bytes
+        if buffered_now <= c.cfg.stream_window && data.len <= c.cfg.stream_window - buffered_now {
+            if offset <= c.streams[idx].recv_contig {
+                let skip = c.streams[idx].recv_contig - offset
+                if skip < data.len {
+                    c.streams[idx].recv_ready.push_bytes(data[skip..data.len])
+                    c.streams[idx].recv_contig = end
                 }
-                c.streams[idx].recv_segments.push(TsubasaRecvSegment { offset: start, data: seg_data })
-                c.streams[idx].recv_segment_bytes += dlen
             } else {
-                c.stats.window_violations += 1u64
+                let added = tsubasa_insert_segment_merged(mut c, idx, offset, data)
+                if added > 0u64 {
+                    c.streams[idx].recv_segment_bytes += added
+                }
             }
+        } else {
+            c.stats.window_violations += 1u64
         }
     }
     let progress = true
     while progress {
         progress = false
-        let hit: Option<u64> = .None
+        let hi_opt: Option<u64> = .None
         for i in 0..c.streams[idx].recv_segments.len() {
             if c.streams[idx].recv_segments[i].offset <= c.streams[idx].recv_contig {
-                hit = .Some(i)
+                hi_opt = .Some(i)
                 break
             }
         }
-        if hit is .Some(hi) {
+        if hi_opt is .Some(hi) {
             let seg_off = c.streams[idx].recv_segments[hi].offset
             let seg_len = c.streams[idx].recv_segments[hi].data.len()
             if seg_off + seg_len > c.streams[idx].recv_contig {
                 let skip = c.streams[idx].recv_contig - seg_off
-                for j in skip..seg_len {
-                    let b = c.streams[idx].recv_segments[hi].data[j]
-                    c.streams[idx].recv_ready.push(b)
-                }
+                c.streams[idx].recv_ready.push_bytes(c.streams[idx].recv_segments[hi].data[skip..seg_len])
                 c.streams[idx].recv_contig = seg_off + seg_len
             }
             if c.streams[idx].recv_segment_bytes >= seg_len {
@@ -3708,16 +4100,13 @@ priv fn tsubasa_deliver_stream_data(mut c: TsubasaClient, sid: u64, offset: u64,
             } else {
                 c.streams[idx].recv_segment_bytes = 0u64
             }
-            let old_seg = std.mem.replace(mut c.streams[idx].recv_segments, [])
-            let kept: Vec<TsubasaRecvSegment> = []
-            let k = 0u64
-            for s in move old_seg {
-                if k != hi {
-                    kept.push(move s)
+            let new_segs: Vec<TsubasaRecvSegment> = []
+            for i in 0..c.streams[idx].recv_segments.len() {
+                if i != hi {
+                    new_segs.push(TsubasaRecvSegment { offset: c.streams[idx].recv_segments[i].offset, data: tsubasa_copy_slice(c.streams[idx].recv_segments[i].data.view_of(), 0u64, c.streams[idx].recv_segments[i].data.len()) })
                 }
-                k += 1u64
             }
-            c.streams[idx].recv_segments = kept
+            c.streams[idx].recv_segments = new_segs
             progress = true
         }
     }
@@ -3878,7 +4267,49 @@ priv fn tsubasa_remove_stripe_at(mut c: TsubasaClient, idx: u64) {
     c.stripes = kept
 }
 
+priv fn tsubasa_whole_contains(c: TsubasaClient, first: u64) -> bool {
+    for i in 0..c.whole_stripes.len() {
+        if c.whole_stripes[i].first == first {
+            return true
+        }
+        if c.whole_stripes[i].first > first {
+            return false
+        }
+    }
+    false
+}
+
+priv fn tsubasa_note_whole_stripe(mut c: TsubasaClient, first: u64, span: u64) {
+    if tsubasa_whole_contains(c, first) {
+        return
+    }
+    let out: Vec<TsubasaWholeStripe> = Vec.with_capacity(TSUBASA_MAX_WHOLE_STRIPES)
+    let placed = false
+    let start = if c.whole_stripes.len() >= TSUBASA_MAX_WHOLE_STRIPES { 1u64 } else { 0u64 }
+    for i in start..c.whole_stripes.len() {
+        if !placed && first < c.whole_stripes[i].first {
+            out.push(TsubasaWholeStripe { first: first, span: span })
+            placed = true
+        }
+        out.push(TsubasaWholeStripe { first: c.whole_stripes[i].first, span: c.whole_stripes[i].span })
+    }
+    if !placed {
+        out.push(TsubasaWholeStripe { first: first, span: span })
+    }
+    c.whole_stripes = out
+}
+
 priv fn tsubasa_release_stripes_before(mut c: TsubasaClient, base: u64) {
+    if c.whole_stripes.len() > 0u64 {
+        let wold = std.mem.replace(mut c.whole_stripes, [])
+        let wkept: Vec<TsubasaWholeStripe> = []
+        for w in move wold {
+            if w.first >= base {
+                wkept.push(move w)
+            }
+        }
+        c.whole_stripes = wkept
+    }
     if c.stripes.len() == 0u64 {
         return
     }
@@ -3923,51 +4354,98 @@ priv fn tsubasa_stripe_try_finalize(mut c: TsubasaClient, stripe_idx: u64, now_n
         }
     }
     if missing == 0u64 {
+        let first0 = c.stripes[stripe_idx].first
+        let span0 = c.stripes[stripe_idx].span
+        tsubasa_note_whole_stripe(mut c, first0, span0)
         tsubasa_remove_stripe_at(mut c, stripe_idx)
         return
     }
+    let uncut = c.stripes[stripe_idx].uncut
+    let cut = if uncut { 1u64 } else { 2u64 }
     let nrep = c.stripes[stripe_idx].repairs.len()
-    if nrep < missing {
+    if nrep < missing * cut {
         return
     }
-    let srcs: Vec<Option<Vec<u8>>> = []
+    if c.stripes[stripe_idx].last_try_missing != missing {
+        c.stripes[stripe_idx].last_try_missing = missing
+        c.stripes[stripe_idx].last_try_nrep = 0u64
+        c.stripes[stripe_idx].solve_fail_count = 0u32
+    }
+    if c.stripes[stripe_idx].last_try_nrep == nrep {
+        return
+    }
+    c.stripes[stripe_idx].last_try_nrep = nrep
+    let srcs: Vec<Option<Vec<u8>>> = Vec.with_capacity(count * cut)
     for i in 0..count {
-        if i < c.stripes[stripe_idx].sources.len() {
+        let have = i < c.stripes[stripe_idx].sources.len()
+        let pushed = false
+        if have {
             match c.stripes[stripe_idx].sources[i] {
                 .Some(v) => {
-                    let cp: Vec<u8> = []
-                    for j in 0..v.len() {
-                        cp.push(v[j])
+                    let own = tsubasa_own_part(v)
+                    if uncut {
+                        srcs.push(.Some(own))
+                        pushed = true
+                    } else {
+                        let h = (own.len() + 1u64) / 2u64
+                        let ownv: [u8] = own.view_of()
+                        srcs.push(.Some(tsubasa_copy_slice(ownv, 0u64, h)))
+                        srcs.push(.Some(tsubasa_copy_slice(ownv, h, own.len())))
+                        pushed = true
                     }
-                    srcs.push(.Some(cp))
                 },
-                .None => srcs.push(.None),
+                .None => {},
             }
-        } else {
+        }
+        if !pushed {
             srcs.push(.None)
+            if cut == 2u64 {
+                srcs.push(.None)
+            }
         }
     }
-    let reps: Vec<TsubasaRepair> = []
-    for i in 0..c.stripes[stripe_idx].repairs.len() {
+    let cap_reps = cut * count
+    let total_reps = c.stripes[stripe_idx].repairs.len()
+    let start_rep = if total_reps > cap_reps { total_reps - cap_reps } else { 0u64 }
+    let reps: Vec<TsubasaRepair> = Vec.with_capacity(total_reps - start_rep)
+    for i in start_rep..total_reps {
         let r = c.stripes[stripe_idx].repairs[i]
-        let cp: Vec<u8> = []
-        for j in 0..r.data.len() {
-            cp.push(r.data[j])
-        }
-        reps.push(TsubasaRepair { seed: r.seed, data: cp })
+        let cp: Vec<u8> = tsubasa_copy_slice(r.data, 0u64, r.data.len())
+        reps.push(TsubasaRepair { seed: r.seed, data: move cp })
     }
-    let rec_opt = tsubasa_fec_recover(srcs, reps, false)
+    let rec_opt = tsubasa_fec_recover_wide(srcs, reps, false, 512u64)
     if rec_opt is .None {
+        c.stripes[stripe_idx].solve_fail_count += 1u32
+        if c.stripes[stripe_idx].solve_fail_count >= TSUBASA_FEC_SOLVE_FAIL_LIMIT {
+            c.stats.stripes_dropped += 1u64
+            tsubasa_remove_stripe_at(mut c, stripe_idx)
+        }
         return
     }
     let recovered = rec_opt ?? []
-    tsubasa_remove_stripe_at(mut c, stripe_idx)
+    let rebuilt_pkts: Vec<Vec<u8>> = []
     for i in 0..count {
-        if missing_flags[i] && i < recovered.len() {
-            let rb: Vec<u8> = []
-            for j in 0..recovered[i].len() {
-                rb.push(recovered[i][j])
+        if missing_flags[i] {
+            let col = i * cut
+            if uncut {
+                if col < recovered.len() {
+                    rebuilt_pkts.push(tsubasa_copy_slice(recovered[col], 0u64, recovered[col].len()))
+                }
+            } else if col + 1u64 < recovered.len() {
+                let joined: Vec<u8> = tsubasa_copy_slice(recovered[col], 0u64, recovered[col].len())
+                let jv = joined
+                jv.push_bytes(recovered[col + 1u64].view_of())
+                rebuilt_pkts.push(move jv)
             }
+        }
+    }
+    let first0 = c.stripes[stripe_idx].first
+    let span0 = c.stripes[stripe_idx].span
+    tsubasa_note_whole_stripe(mut c, first0, span0)
+    tsubasa_remove_stripe_at(mut c, stripe_idx)
+    for rb0 in move rebuilt_pkts {
+        {
+            let rb: Vec<u8> = rb0
             let parsed_opt = tsubasa_parse_numbered_packet(rb)
             if parsed_opt is .Some(pkt) {
                 let pn = pkt.packet_number
@@ -3982,6 +4460,10 @@ priv fn tsubasa_stripe_try_finalize(mut c: TsubasaClient, stripe_idx: u64, now_n
                     }
                     tsubasa_release_stripes_before(mut c, adv_base)
                     tsubasa_deliver_frames_only(mut c, pkt.frames, now_ns)
+                    if c.rx_stream_since_report == 0u64 {
+                        c.first_unreported_stream_ns = now_ns
+                    }
+                    c.rx_stream_since_report += 1u64
                 }
             }
         }
@@ -3993,6 +4475,9 @@ priv fn tsubasa_stripe_add_source(mut c: TsubasaClient, first: u64, index: u64, 
         return false
     }
     if index >= TSUBASA_MAX_STRIPE_SOURCES {
+        return false
+    }
+    if tsubasa_whole_contains(c, first) {
         return false
     }
     if c.stripe_cache_bytes >= TSUBASA_MAX_STRIPE_CACHE_BYTES || source.len > TSUBASA_MAX_STRIPE_CACHE_BYTES - c.stripe_cache_bytes {
@@ -4009,7 +4494,8 @@ priv fn tsubasa_stripe_add_source(mut c: TsubasaClient, first: u64, index: u64, 
         }
         c.stripes.push(TsubasaStripe {
             first: first, span: back, count: 0u64, count_known: false,
-            sources: [], held: 0u64, repairs: [], created_ns: now_ns,
+            uncut: false, sources: [], held: 0u64, repairs: [], created_ns: now_ns,
+            last_try_nrep: 0u64, last_try_missing: 0u64, solve_fail_count: 0u32,
         })
         c.stripes.len() - 1u64
     }
@@ -4025,10 +4511,7 @@ priv fn tsubasa_stripe_add_source(mut c: TsubasaClient, first: u64, index: u64, 
     while c.stripes[idx].sources.len() <= index {
         c.stripes[idx].sources.push(.None)
     }
-    let cp: Vec<u8> = []
-    for j in 0..source.len() {
-        cp.push(source[j])
-    }
+    let cp: Vec<u8> = tsubasa_copy_slice(source, 0u64, source.len)
     c.stripes[idx].sources[index] = .Some(cp)
     c.stripe_cache_bytes += source.len
     c.stripes[idx].held += 1u64
@@ -4041,7 +4524,7 @@ priv fn tsubasa_stripe_add_source(mut c: TsubasaClient, first: u64, index: u64, 
     true
 }
 
-priv fn tsubasa_stripe_add_repair(mut c: TsubasaClient, packet_base: u64, first: u64, span: u64, count: u64, seed: u32, symbol: [u8], now_ns: u64) -> bool {
+priv fn tsubasa_stripe_add_repair(mut c: TsubasaClient, packet_base: u64, first: u64, span: u64, count: u64, whole: bool, seed: u32, symbol: [u8], now_ns: u64) -> bool {
     if first < 1u64 || first >= TSUBASA_NUMBER_LIMIT || first < packet_base || first < c.pktwin.base {
         return false
     }
@@ -4051,7 +4534,7 @@ priv fn tsubasa_stripe_add_repair(mut c: TsubasaClient, packet_base: u64, first:
     if count < 1u64 || count > TSUBASA_MAX_STRIPE_SOURCES {
         return false
     }
-    if span >= TSUBASA_RX_WINDOW || span >= TSUBASA_NUMBER_LIMIT || span >= TSUBASA_NUMBER_LIMIT - first {
+    if span >= TSUBASA_MAX_STRIPE_SPAN || span >= TSUBASA_NUMBER_LIMIT || span >= TSUBASA_NUMBER_LIMIT - first {
         return false
     }
     if count > span + 1u64 {
@@ -4063,11 +4546,26 @@ priv fn tsubasa_stripe_add_repair(mut c: TsubasaClient, packet_base: u64, first:
     if symbol.len < 2u64 || symbol.len > TSUBASA_FEC_MAX_WIDTH {
         return false
     }
+    if tsubasa_whole_contains(c, first) {
+        return false
+    }
     if c.stripe_cache_bytes >= TSUBASA_MAX_STRIPE_CACHE_BYTES || symbol.len > TSUBASA_MAX_STRIPE_CACHE_BYTES - c.stripe_cache_bytes {
         c.stats.stripes_dropped += 1u64
         return false
     }
     let idx_opt = tsubasa_find_stripe(c, first)
+    if idx_opt is .Some(existing) {
+        if c.stripes[existing].uncut && !whole {
+            let old_b = tsubasa_stripe_bytes(c.stripes[existing])
+            tsubasa_subtract_stripe_bytes(mut c, old_b)
+            c.stripes[existing].repairs = []
+            c.stripes[existing].count_known = false
+            c.stripes[existing].uncut = false
+            c.stripes[existing].last_try_nrep = 0u64
+            c.stripes[existing].last_try_missing = 0u64
+            c.stripes[existing].solve_fail_count = 0u32
+        }
+    }
     let idx = if idx_opt is .Some(ix) {
         ix
     } else {
@@ -4077,7 +4575,8 @@ priv fn tsubasa_stripe_add_repair(mut c: TsubasaClient, packet_base: u64, first:
         }
         c.stripes.push(TsubasaStripe {
             first: first, span: span, count: count, count_known: true,
-            sources: [], held: 0u64, repairs: [], created_ns: now_ns,
+            uncut: whole, sources: [], held: 0u64, repairs: [], created_ns: now_ns,
+            last_try_nrep: 0u64, last_try_missing: 0u64, solve_fail_count: 0u32,
         })
         let ni = c.stripes.len() - 1u64
         for _i in 0..count {
@@ -4086,7 +4585,10 @@ priv fn tsubasa_stripe_add_repair(mut c: TsubasaClient, packet_base: u64, first:
         ni
     }
     if c.stripes[idx].count_known {
-        if c.stripes[idx].count != count || c.stripes[idx].span != span {
+        if c.stripes[idx].count != count || c.stripes[idx].span != span || c.stripes[idx].uncut != whole {
+            return false
+        }
+        if c.stripes[idx].repairs.len() > 0u64 && c.stripes[idx].repairs[0].data.len() != symbol.len {
             return false
         }
     } else {
@@ -4096,8 +4598,12 @@ priv fn tsubasa_stripe_add_repair(mut c: TsubasaClient, packet_base: u64, first:
         if c.stripes[idx].span > span {
             return false
         }
+        if c.stripes[idx].repairs.len() > 0u64 && c.stripes[idx].repairs[0].data.len() != symbol.len {
+            return false
+        }
         c.stripes[idx].count = count
         c.stripes[idx].span = span
+        c.stripes[idx].uncut = whole
         c.stripes[idx].count_known = true
         while c.stripes[idx].sources.len() < count {
             c.stripes[idx].sources.push(.None)
@@ -4106,10 +4612,7 @@ priv fn tsubasa_stripe_add_repair(mut c: TsubasaClient, packet_base: u64, first:
     if c.stripes[idx].repairs.len() >= TSUBASA_MAX_STRIPE_REPAIRS {
         return false
     }
-    let cp: Vec<u8> = []
-    for j in 0..symbol.len() {
-        cp.push(symbol[j])
-    }
+    let cp: Vec<u8> = tsubasa_copy_slice(symbol, 0u64, symbol.len)
     c.stripes[idx].repairs.push(TsubasaRepair { seed: seed, data: cp })
     c.stripe_cache_bytes += symbol.len
     c.stats.repairs_rx += 1u64
@@ -4137,7 +4640,7 @@ priv fn tsubasa_process_inner_frames(mut c: TsubasaClient, frames: Vec<TsubasaIn
     for i in 0..frames.len() {
         let f = frames[i]
         if f.kind == 0x07u8 || f.kind == 0x14u8 || f.kind == 0x11u8 || ((f.kind >= 0x1cu8) && (f.kind <= 0x1fu8)) {
-            let _ = tsubasa_stripe_add_repair(mut c, base, f.first, f.span, f.count, f.seed, f.symbol.view_of(), now_ns)
+            let _ = tsubasa_stripe_add_repair(mut c, base, f.first, f.span, f.count, f.whole, f.seed, f.symbol.view_of(), now_ns)
         }
     }
 }
@@ -4399,8 +4902,13 @@ priv fn tsubasa_process_stream_payload(mut c: TsubasaClient, packet: [u8], now_n
     if pkt.has_numbered {
         let pn = pkt.packet_number
         if tsubasa_pktwin_check(c.pktwin, pn) {
+            let prev_next = c.pktwin.next
             tsubasa_pktwin_accept(mut c.pktwin, pn)
             tsubasa_pktwin_advance(mut c.pktwin, pkt.base)
+            tsubasa_settled_note_rx(mut c, prev_next, pn, now_ns, 50_000_000u64)
+            if c.settled_watermark < c.pktwin.next {
+                c.settled_watermark = c.pktwin.next
+            }
             c.stats.stream_packets_rx += 1u64
             let adv_base = c.pktwin.base
             if adv_base > c.peer_base {
@@ -4471,7 +4979,7 @@ priv fn tsubasa_process_outer_parsed(mut c: TsubasaClient, parsed: TsubasaOuterP
 priv fn tsubasa_stream_report_due(c: TsubasaClient, now_ns: u64) -> bool {
     if c.rx_stream_since_report == 0u64 {
         // Re-report still-incomplete stripes periodically until the peer watermark covers them.
-        if c.stripes.len() > 0u64 && c.last_stream_report_ns != 0u64 && now_ns >= c.last_stream_report_ns + 250_000_000u64 {
+        if (c.stripes.len() > 0u64 || c.whole_stripes.len() > 0u64) && c.last_stream_report_ns != 0u64 && now_ns >= c.last_stream_report_ns + 250_000_000u64 {
             return true
         }
         return false
@@ -4491,40 +4999,73 @@ priv fn tsubasa_build_stream_report_payload(c: TsubasaClient) -> Vec<u8> {
     for _i in 0..c.stripes.len() {
         used.push(false)
     }
+    let used_whole: Vec<bool> = []
+    for _i in 0..c.whole_stripes.len() {
+        used_whole.push(false)
+    }
     while entries.len() < TSUBASA_TALLY_MAX_ENTRIES {
+        let best_kind = 0u8
         let best = 0u64
+        let best_first = 0u64
         let found = false
         for i in 0..c.stripes.len() {
             if used[i] {
                 continue
             }
-            if !found || c.stripes[i].first < c.stripes[best].first {
+            if !found || c.stripes[i].first < best_first {
+                best_kind = 1u8
                 best = i
+                best_first = c.stripes[i].first
+                found = true
+            }
+        }
+        for i in 0..c.whole_stripes.len() {
+            if used_whole[i] {
+                continue
+            }
+            if !found || c.whole_stripes[i].first < best_first {
+                best_kind = 2u8
+                best = i
+                best_first = c.whole_stripes[i].first
                 found = true
             }
         }
         if !found {
             break
         }
-        used[best] = true
-        let held = c.stripes[best].held
-        entries.push(TsubasaTallyEntry {
-            first: c.stripes[best].first,
-            held_status: held + 1u64,
-            held: held,
-            repairs: c.stripes[best].repairs.len(),
-            complete: false,
-        })
+        if best_kind == 1u8 {
+            used[best] = true
+            let held = c.stripes[best].held
+            entries.push(TsubasaTallyEntry {
+                first: c.stripes[best].first,
+                held_status: held + 1u64,
+                held: held,
+                repairs: c.stripes[best].repairs.len(),
+                complete: false,
+            })
+        } else {
+            used_whole[best] = true
+            entries.push(TsubasaTallyEntry {
+                first: c.whole_stripes[best].first,
+                held_status: 0u64,
+                held: 0u64,
+                repairs: 0u64,
+                complete: true,
+            })
+        }
     }
     let largest = c.pktwin.largest
     let next = c.pktwin.next
-    let late = if largest < TSUBASA_NUMBER_LIMIT && largest + 1u64 >= next { largest + 1u64 - next } else { 0u64 }
+    let settled = if c.settled_watermark > next { c.settled_watermark } else { next }
+    let late = if largest < TSUBASA_NUMBER_LIMIT && largest + 1u64 >= settled { largest + 1u64 - settled } else { 0u64 }
+    let gap = if largest < TSUBASA_NUMBER_LIMIT && largest + 1u64 >= next { largest + 1u64 - next } else { 0u64 }
+    let total_entries = c.stripes.len() + c.whole_stripes.len()
     let tally = TsubasaTally {
         largest: largest,
         late: late,
-        gap: late,
+        gap: gap,
         flags: 0u64,
-        more: c.stripes.len() > TSUBASA_TALLY_MAX_ENTRIES,
+        more: total_entries > TSUBASA_TALLY_MAX_ENTRIES,
         entries: entries,
     }
     let rb = std.bytes.Bytes.with_capacity(128u64)
@@ -4627,6 +5168,36 @@ priv fn tsubasa_flush_streams(mut c: TsubasaClient, now_ns: u64) {
     }
 }
 
+// Build one 0x07 half-cut repair payload: split the source packet at
+// h = ceil(len/2) and encode [half1, half2] so the receiver's cut=2 stripe
+// columns match the sender's symbol coefficients.
+priv fn tsubasa_build_half_repair_payload(source_bytes: [u8], first: u64, span: u64, count: u64, pn_r: u64, base: u64, seed: u32, max_dgram: u64, obfs_extra: u64) -> Option<Vec<u8>> {
+    let len = source_bytes.len
+    if len == 0u64 || pn_r < base {
+        return .None
+    }
+    let h = (len + 1u64) / 2u64
+    let parts: Vec<Vec<u8>> = Vec.with_capacity(2u64)
+    parts.push(tsubasa_copy_slice(source_bytes, 0u64, h))
+    parts.push(tsubasa_copy_slice(source_bytes, h, len))
+    let symbol = tsubasa_fec_encode(parts, seed, false)
+    if symbol.len() < 2u64 || symbol.len() > TSUBASA_FEC_MAX_WIDTH {
+        return .None
+    }
+    let behind = pn_r - base
+    let frames = std.bytes.Bytes.with_capacity(32u64 + symbol.len())
+    tsubasa_frame_push_repair(mut frames, first, span, count, seed, symbol.view_of())
+    let payload = std.bytes.Bytes.with_capacity(24u64 + symbol.len())
+    tsubasa_varint_push(mut payload, pn_r)
+    tsubasa_varint_push(mut payload, behind)
+    payload.push_bytes(frames.view_of())
+    let plen = payload.len()
+    if 28u64 + obfs_extra + 7u64 + plen > max_dgram {
+        return .None
+    }
+    .Some(payload.into_vec())
+}
+
 priv fn tsubasa_schedule_repairs(mut c: TsubasaClient, now_ns: u64) -> bool {
     for i in 0..c.unacked.len() {
         if c.unacked[i].wire_pending || c.unacked[i].acked {
@@ -4640,7 +5211,7 @@ priv fn tsubasa_schedule_repairs(mut c: TsubasaClient, now_ns: u64) -> bool {
         if !c.unacked[i].repair_due || c.unacked[i].acked {
             continue
         }
-        if c.pending_repairs.len() >= TSUBASA_MAX_PENDING_REPAIRS || c.unacked.len() + c.pending_repairs.len() >= TSUBASA_MAX_UNACKED_PACKETS {
+        if c.pending_repairs.len() + 2u64 > TSUBASA_MAX_PENDING_REPAIRS || c.unacked.len() + c.pending_repairs.len() + 2u64 > TSUBASA_MAX_UNACKED_PACKETS {
             break
         }
         if c.unacked[i].last_action_ns > 0u64 && now_ns < c.unacked[i].last_action_ns + 50_000_000u64 {
@@ -4650,86 +5221,76 @@ priv fn tsubasa_schedule_repairs(mut c: TsubasaClient, now_ns: u64) -> bool {
             tsubasa_fail(mut c, .RetransmitFailed)
             return false
         }
-        let seed = c.rng.next_u32()
-        let srcs: Vec<Vec<u8>> = []
-        let cp: Vec<u8> = []
-        for j in 0..c.unacked[i].source_bytes.len() {
-            cp.push(c.unacked[i].source_bytes[j])
-        }
-        srcs.push(cp)
-        let symbol = tsubasa_fec_encode(srcs, seed, false)
-        if symbol.len() < 2u64 || symbol.len() > TSUBASA_FEC_MAX_WIDTH {
-            continue
-        }
+        let seed1 = c.rng.next_u32()
+        let seed2_0 = c.rng.next_u32()
+        let seed2 = if seed2_0 != seed1 { seed2_0 } else { (seed1.to_u64() ^ 1u64).to_u32() }
         let pn_r = c.next_packet_number
         let base = tsubasa_sender_base(c, pn_r)
-        let behind = pn_r - base
-        let frames = std.bytes.Bytes.with_capacity(32u64 + symbol.len())
-        tsubasa_frame_push_repair(mut frames, c.unacked[i].first, c.unacked[i].span, c.unacked[i].count, seed, symbol.view_of())
-        let payload = std.bytes.Bytes.with_capacity(24u64 + symbol.len())
-        tsubasa_varint_push(mut payload, pn_r)
-        tsubasa_varint_push(mut payload, behind)
-        payload.push_bytes(frames.view_of())
-        let plen = payload.len()
+        let max_dgram = tsubasa_effective_max_datagram(c)
         let obfs_extra = if c.cfg.obfs { TSUBASA_OBFS_OVERHEAD } else { 0u64 }
-        if 28u64 + obfs_extra + 7u64 + plen > tsubasa_effective_max_datagram(c) {
+        let src_cp: Vec<u8> = tsubasa_copy_slice(c.unacked[i].source_bytes.view_of(), 0u64, c.unacked[i].source_bytes.len())
+        let first_u = c.unacked[i].first
+        let span_u = c.unacked[i].span
+        let count_u = c.unacked[i].count
+        let payload1_opt = tsubasa_build_half_repair_payload(src_cp.view_of(), first_u, span_u, count_u, pn_r, base, seed1, max_dgram, obfs_extra)
+        let payload2_opt = tsubasa_build_half_repair_payload(src_cp.view_of(), first_u, span_u, count_u, pn_r + 1u64, base, seed2, max_dgram, obfs_extra)
+        if payload1_opt is .None || payload2_opt is .None {
             c.unacked[i].retries += 1u32
             c.unacked[i].repair_due = false
             c.unacked[i].last_action_ns = now_ns
             c.unacked[i].next_due_ns = now_ns + TSUBASA_MAX_RTO_NS
             continue
         }
-        if !tsubasa_send_queue_has_room(c, 1u64, plen) {
+        let payload1 = payload1_opt ?? []
+        let payload2 = payload2_opt ?? []
+        let total_len = payload1.len() + payload2.len()
+        if !tsubasa_send_queue_has_room(c, 2u64, total_len) {
             break
         }
-        c.next_packet_number = pn_r + 1u64
+        c.next_packet_number = pn_r + 2u64
         c.unacked[i].retries += 1u32
         c.unacked[i].repair_due = false
         c.unacked[i].last_action_ns = now_ns
         c.unacked[i].next_due_ns = now_ns + TSUBASA_MAX_RTO_NS
-        c.pending_repairs.push(TsubasaPendingRepair { packet_number: pn_r, payload: payload.into_vec() })
+        c.pending_repairs.push(TsubasaPendingRepair { packet_number: pn_r, payload: move payload1 })
+        c.pending_repairs.push(TsubasaPendingRepair { packet_number: pn_r + 1u64, payload: move payload2 })
         c.stats.retransmits += 1u64
     }
     true
 }
 
 priv fn tsubasa_make_proactive_repair(mut c: TsubasaClient, unacked_idx: u64) {
-    if c.pending_repairs.len() >= TSUBASA_MAX_PENDING_REPAIRS || unacked_idx >= c.unacked.len() {
+    if c.pending_repairs.len() + 2u64 > TSUBASA_MAX_PENDING_REPAIRS || unacked_idx >= c.unacked.len() {
         return
     }
-    if c.unacked.len() + c.pending_repairs.len() >= TSUBASA_MAX_UNACKED_PACKETS {
+    if c.unacked.len() + c.pending_repairs.len() + 2u64 > TSUBASA_MAX_UNACKED_PACKETS {
         return
     }
-    let seed = c.rng.next_u32()
-    let srcs: Vec<Vec<u8>> = []
-    let cp: Vec<u8> = []
-    for j in 0..c.unacked[unacked_idx].source_bytes.len() {
-        cp.push(c.unacked[unacked_idx].source_bytes[j])
-    }
-    srcs.push(cp)
-    let symbol = tsubasa_fec_encode(srcs, seed, false)
-    if symbol.len() < 2u64 || symbol.len() > TSUBASA_FEC_MAX_WIDTH {
-        return
-    }
+    let seed1 = c.rng.next_u32()
+    let seed2_0 = c.rng.next_u32()
+    let seed2 = if seed2_0 != seed1 { seed2_0 } else { (seed1.to_u64() ^ 1u64).to_u32() }
     let pn_r = c.next_packet_number
     let base = tsubasa_sender_base(c, pn_r)
-    let behind = pn_r - base
-    let frames = std.bytes.Bytes.with_capacity(32u64 + symbol.len())
-    tsubasa_frame_push_repair(mut frames, c.unacked[unacked_idx].first, c.unacked[unacked_idx].span, c.unacked[unacked_idx].count, seed, symbol.view_of())
-    let payload = std.bytes.Bytes.with_capacity(24u64 + symbol.len())
-    tsubasa_varint_push(mut payload, pn_r)
-    tsubasa_varint_push(mut payload, behind)
-    payload.push_bytes(frames.view_of())
-    let plen = payload.len()
+    let max_dgram = tsubasa_effective_max_datagram(c)
     let obfs_extra = if c.cfg.obfs { TSUBASA_OBFS_OVERHEAD } else { 0u64 }
-    if 28u64 + obfs_extra + 7u64 + plen > tsubasa_effective_max_datagram(c) {
+    let src_cp: Vec<u8> = tsubasa_copy_slice(c.unacked[unacked_idx].source_bytes.view_of(), 0u64, c.unacked[unacked_idx].source_bytes.len())
+    let first_u = c.unacked[unacked_idx].first
+    let span_u = c.unacked[unacked_idx].span
+    let count_u = c.unacked[unacked_idx].count
+    let payload1_opt = tsubasa_build_half_repair_payload(src_cp.view_of(), first_u, span_u, count_u, pn_r, base, seed1, max_dgram, obfs_extra)
+    let payload2_opt = tsubasa_build_half_repair_payload(src_cp.view_of(), first_u, span_u, count_u, pn_r + 1u64, base, seed2, max_dgram, obfs_extra)
+    if payload1_opt is .None || payload2_opt is .None {
         return
     }
-    if !tsubasa_send_queue_has_room(c, 1u64, plen) {
+    let payload1 = payload1_opt ?? []
+    let payload2 = payload2_opt ?? []
+    let total_len = payload1.len() + payload2.len()
+    if !tsubasa_send_queue_has_room(c, 2u64, total_len) {
         return
     }
-    c.next_packet_number = pn_r + 1u64
-    c.pending_repairs.push(TsubasaPendingRepair { packet_number: pn_r, payload: payload.into_vec() })
+    c.next_packet_number = pn_r + 2u64
+    c.pending_repairs.push(TsubasaPendingRepair { packet_number: pn_r, payload: move payload1 })
+    c.pending_repairs.push(TsubasaPendingRepair { packet_number: pn_r + 1u64, payload: move payload2 })
 }
 
 priv fn tsubasa_deadline_min(cur: Option<u64>, cand: u64) -> Option<u64> {
@@ -4768,18 +5329,32 @@ priv fn tsubasa_compute_deadline(c: TsubasaClient, now_ns: u64) -> Option<u64> {
             now_ns
         }
         dl = tsubasa_deadline_min(dl, cand)
-    } else if c.stripes.len() > 0u64 && c.last_stream_report_ns != 0u64 {
+    } else if (c.stripes.len() > 0u64 || c.whole_stripes.len() > 0u64) && c.last_stream_report_ns != 0u64 {
         dl = tsubasa_deadline_min(dl, c.last_stream_report_ns + 250_000_000u64)
     }
     if tsubasa_any_path_report_pending(c) && !c.pending_report_field {
-        let mut_add_deadline: Option<u64> = .None
-        if c.outer_report_urgent || c.outer_unreported_bytes >= TSUBASA_OUTER_REPORT_BYTES_THRESHOLD {
-            mut_add_deadline = .Some(now_ns)
+        if c.outer_report_urgent {
+            dl = tsubasa_deadline_min(dl, now_ns)
         } else if c.report_interval_us > 0u32 {
-            mut_add_deadline = .Some(c.last_outer_report_ns + c.report_interval_us.to_u64() * 1000u64)
-        }
-        if mut_add_deadline is .Some(cand) {
-            dl = tsubasa_deadline_min(dl, cand)
+            let interval_ns = c.report_interval_us.to_u64() * 1000u64
+            let interval_due = c.last_outer_report_ns + interval_ns
+            let every_due = c.last_outer_report_ns + 250_000_000u64
+            let mut_add_deadline: Option<u64> = .None
+            if now_ns < interval_due {
+                if c.outer_unreported_bytes >= TSUBASA_OUTER_REPORT_BYTES_THRESHOLD {
+                    mut_add_deadline = .Some(interval_due)
+                } else {
+                    let cand = if interval_due > every_due { interval_due } else { every_due }
+                    mut_add_deadline = .Some(cand)
+                }
+            } else if c.outer_unreported_bytes >= TSUBASA_OUTER_REPORT_BYTES_THRESHOLD {
+                mut_add_deadline = .Some(now_ns)
+            } else {
+                mut_add_deadline = .Some(every_due)
+            }
+            if mut_add_deadline is .Some(cand) {
+                dl = tsubasa_deadline_min(dl, cand)
+            }
         }
     }
     if c.cfg.keepalive_ns > 0u64 {
@@ -4833,13 +5408,17 @@ pub fn tsubasa_poll(mut c: TsubasaClient, now_ns: u64) -> TsubasaPollResult {
         tsubasa_fail(mut c, .IdleTimeout)
         return TsubasaPollResult { datagrams: [], next_deadline_ns: .None }
     }
-    if !c.pending_report_field && tsubasa_any_path_report_pending(c) {
-        let interval_ns = c.report_interval_us.to_u64() * 1000u64
-        let interval_due = c.report_interval_us > 0u32 && now_ns >= c.last_outer_report_ns + interval_ns
-        if c.outer_report_urgent || c.outer_unreported_bytes >= TSUBASA_OUTER_REPORT_BYTES_THRESHOLD || interval_due {
+    if c.outer_report_urgent {
+        c.outer_report_urgent = false
+        if tsubasa_any_path_report_pending(c) {
             c.pending_report_field = true
-            c.outer_report_urgent = false
-            c.last_outer_report_ns = now_ns
+        }
+    } else if !c.pending_report_field && tsubasa_any_path_report_pending(c) && c.report_interval_us > 0u32 {
+        let interval_ns = c.report_interval_us.to_u64() * 1000u64
+        if now_ns >= c.last_outer_report_ns + interval_ns {
+            if c.outer_unreported_bytes >= TSUBASA_OUTER_REPORT_BYTES_THRESHOLD || now_ns >= c.last_outer_report_ns + 250_000_000u64 {
+                c.pending_report_field = true
+            }
         }
     }
     let rto_ok = tsubasa_schedule_repairs(mut c, now_ns)
@@ -4950,6 +5529,11 @@ pub fn tsubasa_poll(mut c: TsubasaClient, now_ns: u64) -> TsubasaPollResult {
     c.pending_probes = probes_kept
     // Inner stream TALLY report (pure report packet, long form).
     if tsubasa_stream_report_due(c, now_ns) {
+        // ReportNow: a TALLY going out lets the peer hear of this path's
+        // arrivals too, once the peer declared a report interval.
+        if c.report_interval_us > 0u32 && tsubasa_any_path_report_pending(c) {
+            c.pending_report_field = true
+        }
         let payload = tsubasa_build_stream_report_payload(c)
         if payload.len() <= 65535u64 {
             let st = std.bytes.Bytes.with_capacity(8u64 + payload.len())
@@ -5041,7 +5625,7 @@ priv fn tsubasa_on_datagram_inner(mut c: TsubasaClient, datagram: [u8], now_ns: 
         return false
     }
     let raw_opt: Option<Vec<u8>> = if c.cfg.obfs {
-        tsubasa_obfs_unwrap(c.cfg.psk, c.cfg.obfs_tls, datagram)
+        tsubasa_obfs_unwrap_rk(c.obfs_rk, c.cfg.obfs_tls, datagram)
     } else {
         .Some(tsubasa_copy_slice(datagram, 0u64, datagram.len()))
     }
@@ -5108,27 +5692,31 @@ priv fn tsubasa_on_datagram_inner(mut c: TsubasaClient, datagram: [u8], now_ns: 
     // Counters/bytes are per path; bytes = sealed UDP payload without obfs (plaintext + 28B header/tag).
     let sealed_len = pt.len() + 28u64
     let pidx = path.to_u64()
+    let first_on_path = if pidx < c.rx_path_packets.len() { c.rx_path_packets[pidx] == 0u64 } else { false }
+    let prev_counter = if pidx < c.rx_path_last_counter.len() { c.rx_path_last_counter[pidx] } else { 0u64 }
     if pidx < c.rx_path_packets.len() {
         c.rx_path_packets[pidx] += 1u64
     }
     if pidx < c.rx_path_bytes.len() {
         c.rx_path_bytes[pidx] += sealed_len
     }
-    if pidx < c.rx_path_last_counter.len() {
-        c.rx_path_last_counter[pidx] = counter
-    }
-    if pidx < c.rx_path_last_at_ns.len() {
-        c.rx_path_last_at_ns[pidx] = now_ns
-    }
-    if pidx < c.rx_path_pending_report.len() {
-        c.rx_path_pending_report[pidx] = true
+    if pidx < c.rx_path_last_counter.len() && pidx < c.rx_path_last_at_ns.len() {
+        if first_on_path || counter > prev_counter {
+            c.rx_path_last_counter[pidx] = counter
+            c.rx_path_last_at_ns[pidx] = now_ns
+        }
     }
     c.last_rx_path = path
     c.last_rx_counter = counter
     c.last_rx_at_ns = now_ns
-    c.outer_unreported_bytes += sealed_len
-    if c.first_unreported_outer_rx_ns == 0u64 {
-        c.first_unreported_outer_rx_ns = now_ns
+    if parsed.frame_type != 0x00u8 {
+        if pidx < c.rx_path_pending_report.len() {
+            c.rx_path_pending_report[pidx] = true
+        }
+        c.outer_unreported_bytes += sealed_len
+        if c.first_unreported_outer_rx_ns == 0u64 {
+            c.first_unreported_outer_rx_ns = now_ns
+        }
     }
     if parsed.want_report {
         c.outer_report_urgent = true
@@ -5159,4 +5747,3 @@ pub fn tsubasa_client_stats(c: TsubasaClient) -> TsubasaStats {
     s.buffered_recv_bytes = rb
     s
 }
-

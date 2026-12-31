@@ -26,12 +26,12 @@
 
 **OpenWrt-bcore** is the public repository for **bcore**, a compact single-threaded proxy kernel written in pure Blood and built specifically for **OpenWrt + [nikki](https://github.com/morytyann/OpenWrt-nikki)**. It is drop-in compatible with Clash/Mihomo YAML profiles and the **zashboard** web dashboard (`external-ui` + WebSocket API).
 
-The release binary is a **3.25 MiB (3,410,368 B)** fully static ARM64 musl executable that links only musl and one small Linux UDP TPROXY POSIX shim — no OpenSSL, BoringSSL, ngtcp2, or other C crypto/TLS/QUIC libraries. It has **zero ARMv8.2+ instructions** and runs on Cortex-A53 / Airoha AN7581-class ARM64 routers. Version `0.2.1-opt` prints `Mihomo Meta bcore-0.2.1-opt` from `bcore -v` and reports `bcore-0.2.1-opt` from `/version`; the OpenWrt-nikki LuCI page reads the name directly as its **Core Version**.
+The release binary is a **3.26 MiB (3,420,736 B)** fully static ARM64 musl executable that links only musl and one small Linux UDP TPROXY POSIX shim — no OpenSSL, BoringSSL, ngtcp2, or other C crypto/TLS/QUIC libraries. It has **zero ARMv8.2+ instructions** and runs on Cortex-A53 / Airoha AN7581-class ARM64 routers. Version `0.2.2` prints `Mihomo Meta bcore-0.2.2` from `bcore -v` and reports `bcore-0.2.2` from `/version`; the OpenWrt-nikki LuCI page reads the name directly as its **Core Version**.
 
 ## Contents
 
 - [Highlights](#highlights)
-- [Optimization Highlights (0.2.1-opt)](#optimization-highlights-021-opt)
+- [Optimization Highlights (0.2.2)](#optimization-highlights-022)
 - [Protocols and Capabilities](#protocols-and-capabilities)
 - [OpenWrt-nikki Installation, Side-Bypass Check and Rollback](#openwrt-nikki-installation-side-bypass-check-and-rollback)
 - [Tsubasa v2 Streams on the Router](#tsubasa-v2-streams-on-the-router)
@@ -54,31 +54,19 @@ The release binary is a **3.25 MiB (3,410,368 B)** fully static ARM64 musl execu
 - **Complete main-protocol lineup for real router use.** VLESS (`TLS` / `REALITY` / `xtls-rprx-vision`), VMess AEAD, Trojan (TCP + UDP), Shadowsocks (AEAD + SS-2022), AnyTLS, Hysteria2 (`plain` / `salamander` / `gecko`), TUIC v5, and **Tsubasa v2 Streams** — with `SOCKS5` / `HTTP` outbound hops, `dialer-proxy` chains and `load-balance`.
 - **Non-blocking DNS and providers.** Dual-stack `:1053` Fake-IP DNS, non-blocking asynchronous DoT/DoH with `default-nameserver` bootstrap (no resolver recursion), and non-blocking HTTPS `proxy-providers` / `rule-providers` fetch with proxy support, atomic cache replacement and runtime hot reload. `zashboard` gets a manual Provider refresh API too.
 - **Tsubasa v2 Streams, clean-room and router-safe.** Clean-room pure Blood implementation from the public protocol specification and independent interop conventions: GF(256) FEC, pre-derived 32-byte hex `psk` to avoid the 64 MiB Argon2id spike on routers, cached serial password derivation when `password` is used, and wall-clock/monotonic separation so NTP jumps do not stall timers.
-- **Lean and testable.** 209 Blood tests, static musl ARM64 build with audit script, verified on a real OpenWrt router with the production profile.
+- **Lean and testable.** 221 Blood tests, static musl ARM64 build with audit script, verified on a real OpenWrt router with the production profile.
 
 ---
 
-## Optimization Highlights (0.2.1-opt)
+## Optimization Highlights (0.2.2)
 
-Version `0.2.1-opt` is a focused optimization and hardening release on top of `0.2.0-tsubasa`. It keeps the same protocol surface, single-threaded event loop, pure-Blood crypto fallback and single C shim, while cutting memory, stack frames, dead code and hot-path allocations/copies.
+`0.2.2` targets real-world Tsubasa throughput, large-window deadlocks and CPU overhead against official `tsubasa-tun v314.03` servers, on top of the memory/stack slimming and FEC SIMD from `0.2.1-opt`.
 
-- **Memory layout, stack frames and code size.**
-  - Removed five dead `ProxyMeta` fields: `ProxyMeta` **2,144 → 1,904 B**, `ConnSlot` **3,504 → 3,264 B** (-240 B per connection slot).
-  - `handle_client_event` stack frame **477,200 → 450,560 B** (-26,640 B, -5.6%); `handle_tproxy_udp_event` **123,152 → 121,232 B** (-1,920 B).
-  - Removed **54 unreachable source definitions** (net **-711 lines**; `src/*.blood` 33,286 → 32,575 lines) and pruned dead fields/references.
-- **Tsubasa GF(256) FEC SIMD.**
-  - 16-byte nibble-table multiply-add/assign uses portable `std.simd.u8x16.swizzle`, compiled to ARMv8.0 NEON `tbl` on AArch64 (stack tables, scalar tail preserved, bit-exact exhaustive tests).
-  - Host ABBA microbenchmark: encode 16×1200 B **≈7.9×** faster; recover k=16/m=4/1200 B **≈4.6×** faster; no tiny-width regression.
-- **Hot-path allocation and copy reductions.**
-  - TPROXY UDP: hoisted the 2 KiB receive buffer out of the per-datagram loop (removes a 2 KiB zero-fill per datagram).
-  - QUIC/TUIC: `quic_core_ingest` reuses the persistent `rx_dec` buffer (removes per-datagram 2 KiB heap allocation); TUIC UDP RX queue uses move semantics and removes clone/rebuild.
-  - DNS: deferred cache-key construction past early-return paths; empty-filter fast path avoids `RuleQuery`/domain clone.
-  - Shadowsocks: AEAD open writes directly into the caller output with zeroized rollback on bad tag; range copy preallocates once.
-- **Pre-auth and datagram safety hardening.**
-  - API pre-auth caps (64 KiB inbox, 32 KiB header, 1 MiB body) reject oversized requests or drop the connection cleanly; `parse_api_http` checks bounds before length arithmetic.
-  - TPROXY `recvmsg(MSG_TRUNC)` rejects oversized/truncated datagrams with `EMSGSIZE` instead of forwarding truncated payload.
-  - ARM64 build audit reports HWCAP-gated optional crypto mnemonics separately (`CRYPTO_OPT`, optional `-StrictCrypto`) while keeping forbidden LSE/dot count at 0.
-- **Verification.** **209/209** Blood tests pass (the 200 v0.2.0 tests remain unchanged + 9 additive boundary/optimization tests); `blood check --all-errors` is clean; static stripped ARM64 release is `3,410,368 B` with zero forbidden ARMv8.2+ instructions. Live A/B validation on a 4× Cortex-A53 OpenWrt router confirmed stable control/API/TTFB and lower resident memory; the optimized kernel remains in production use. EIP93 hardware offload, multi-worker threading and UDP multiplexing were evaluated and intentionally left out (no verified gain / prerequisites unmet); the single-threaded pure-Blood fallback remains the baseline.
+- **Large-window deadlock fix.** Replaced the hard 256-segment out-of-order cap (which dropped data already counted in packet-level TALLY ACKs, permanently stranding stream holes) with transitive coalescing of adjacent/overlapping segments bounded by total `stream_window` bytes. Both `1M/256K` and `2M/512K` now pull full 50 MiB downloads.
+- **AES-256-CTR and hot-path optimizations.** obfs AES-256-CTR now uses T-table rounds with cached expanded round keys (`obfs_rk`) on `TsubasaClient` (no per-packet SHA-256 / key expansion). In-order stream data appends straight to `recv_ready`; `settled_watermark` advancement is linear in open holes; hot-path copies use bulk `push_bytes`. On Cortex-A53, 1449 B `obfs_unwrap` + `aead_open` drops from **~188 µs to ~102 µs (about -46%)**.
+- **Real-network benchmarks.** On a 4× Cortex-A53 / no-swap / PPPoE 1492 router talking to `tsubasa-tun v314.03` (`obfs=tls`, `mtu: 1452`) downloading a VPS-hosted 50 MiB file: `1M/256K` and `2M/512K` (FEC off/on, multiple exits) **all complete 52,428,800 B with HTTP 200**. Fast-mode throughput is **14–29 Mbps** (`2M/512K` peaks around **~29.3 Mbps**), `MiB/CPU·s` rises from **1.14** to **3.5–5.5** (typical fast runs), Tsubasa transfer `VmRSS` peaks around **4.4–5.3 MB**, and `Udp RcvbufErrors` delta is **0**. Recommended node YAML windows: `conn-window: 2M`, `stream-window: 512K`.
+- **Carried over from 0.2.1-opt.** `ProxyMeta` / `ConnSlot` slimming (-240 B per slot), GF(256) FEC NEON `tbl` (host encode ~7.9×, recover ~4.6×), and API pre-auth / TPROXY `MSG_TRUNC` hardening remain intact.
+- **Verification.** **221/221** Blood tests pass (including new large-window coalescing and overlap-deduplication regressions); `blood check --all-errors` clean; static stripped ARM64 release `3,420,736 B` with zero forbidden ARMv8.2+ instructions.
 
 ---
 
@@ -133,7 +121,7 @@ ssh root@<ROUTER_IP> 'sha256sum /tmp/bcore && chmod 755 /tmp/bcore && /tmp/bcore
 Expected:
 
 ```text
-Mihomo Meta bcore-0.2.1-opt
+Mihomo Meta bcore-0.2.2
 ```
 
 ### 2. Validate the live configuration before replacing
@@ -173,7 +161,7 @@ netstat -lntu | grep -E ":(7890|7891|7892|1053|9090)\b"
 '
 ```
 
-The LuCI status page should now show **`bcore-0.2.1-opt`** as Core Version. Keep `/tmp/mihomo.bak` (or copy it to your PC) until you are satisfied with the new kernel.
+The LuCI status page should now show **`bcore-0.2.2`** as Core Version. Keep `/tmp/mihomo.bak` (or copy it to your PC) until you are satisfied with the new kernel.
 
 ### 4. Side-bypass smoke check (no production profile edits)
 
@@ -286,8 +274,9 @@ proxies:
     # obfs: false                   # must match server obfs settings
     # obfs-prefix: none             # none | tls
     # keepalive: 15s
-    # conn-window: 1M
-    # stream-window: 256K
+    # recommended 2M / 512K (large-window stall fixed in 0.2.2)
+    # conn-window: 2M
+    # stream-window: 512K
     # psk-cache: /etc/nikki/tsubasa-psk-cache
 
 rules:
@@ -326,18 +315,15 @@ Requirements:
 
 ## Verified on Real Hardware
 
-Test device class: **4× Cortex-A53 (Airoha AN7581), 410 MB RAM, no swap, OpenWrt**.
+Tested on: **4× Cortex-A53 (Airoha AN7581), 410 MB RAM, no swap, OpenWrt**.
 
 | Metric | Measured / Verified |
 |---|---|
-| Release binary | `3,410,368 B` stripped (**3.25 MiB**), ARM64 static musl (`bcore-0.2.1-opt`) |
-| Runtime checks | **209/209** Blood tests; `blood check --all-errors` ok; profile `-t` ok; zero forbidden ARMv8.2+ instructions (`CRYPTO_OPT=768` reported separately, HWCAP-gated) |
-| Live deployment | OpenWrt-nikki core on a real 4× Cortex-A53 router; LuCI Nikki Core Version `bcore-0.2.1-opt` via `ubus`; optimized kernel kept in production |
-| Memory after deployment | `VmRSS` ≈ 9–13 MiB across A/B sessions (long-run snapshot 12,172 kB); `VmHWM` ≈ 18.9 MiB; `ConnSlot` 3,504 → 3,264 B |
-| Stack frames | `handle_client_event` 477,200 → 450,560 B; `handle_tproxy_udp_event` 123,152 → 121,232 B |
-| Threads / FDs | Single thread; no FD or socket leak observed in repeated health-probe tests (snapshot FD 52) |
-| Health probes | Repeated `/proxies/<name>/delay` calls return success; timeout probes return 503 and reclaim slots |
-| Failure behavior | Invalid server hostnames at startup only mark that node unavailable; the process stays alive and the API remains reachable |
+| Release binary | `3,420,736 B` stripped (**3.26 MiB**), ARM64 static musl (`bcore-0.2.2`) |
+| Runtime checks | **221/221** Blood tests; `blood check --all-errors` ok; profile `-t` ok; zero forbidden ARMv8.2+ instructions (`CRYPTO_OPT` reported separately, HWCAP-gated) |
+| Live deployment | OpenWrt-nikki core on a real 4× Cortex-A53 router; `/version` returns `bcore-0.2.2`; no `fatal`/`panic` in core logs |
+| Tsubasa 50 MiB real network | `1M/256K` and `2M/512K` all complete HTTP 200 full 50 MiB; fast-mode **14–29 Mbps** (`2M/512K` up to ~29.3 Mbps); **3.5–5.5 MiB/CPU·s** (was 1.14) |
+| Tsubasa resource use | Transfer `VmRSS` peak **~4.4–5.3 MB**; `Udp RcvbufErrors` delta **0**; steady idle/live `VmRSS` ~8 MiB |
 | Tsubasa NTP safety | Wall clock is used only for handshake timestamps / ±120 s validation; retransmit, timeout, keepalive and idle timers use the monotonic clock |
 
 ---
@@ -361,7 +347,7 @@ blood test
 Expected on Blood `0.0.28`:
 
 - `blood check --all-errors`: `ok: check`
-- `blood test`: **`209/209`** passed (`picked=209 passed=209 failed=0`)
+- `blood test`: **`221/221`** passed (`picked=221 passed=221 failed=0`)
 
 ### Native build
 
@@ -391,7 +377,7 @@ dist/bcore-aarch64-linux-musl.stripped
 ```text
 bcore -f config.yaml -d /path/to/workdir        # run
 bcore -t -f config.yaml -d /path/to/workdir     # validate config only
-bcore -v                                        # prints: Mihomo Meta bcore-0.2.1-opt
+bcore -v                                        # prints: Mihomo Meta bcore-0.2.2
 bcore --probe-tls example.com --fp chrome       # standalone TLS handshake / CA trust probe
 ```
 
@@ -400,7 +386,7 @@ bcore --probe-tls example.com --fp chrome       # standalone TLS handshake / CA 
 | `-f <path>` | Configuration YAML path |
 | `-d <dir>` | Working directory (relative paths for `external-ui`, providers and `.mrs` files resolve here) |
 | `-t` | Validate configuration and exit (0 = valid) |
-| `-v`, `--version` | Print `Mihomo Meta bcore-0.2.1-opt` for OpenWrt-nikki version detection |
+| `-v`, `--version` | Print `Mihomo Meta bcore-0.2.2` for OpenWrt-nikki version detection |
 | `--ca-file <pem>` | Custom CA root bundle for TLS verification |
 | `--probe-tls <host>` | Connect to `<host>:443` over TLS 1.3 and report handshake / verification result |
 | `--path <path>` | HTTP request path used with `--probe-tls` (default `/`) |
@@ -415,6 +401,7 @@ bcore --probe-tls example.com --fp chrome       # standalone TLS handshake / CA 
 
 Prebuilt static ARM64 musl binaries are attached to [GitHub Releases](https://github.com/Bernardxu123/OpenWrt-bcore/releases); binaries are not committed to Git. The router deployment asset is `bcore-aarch64-linux-musl.stripped` (optional `bcore.exe` is a Windows x64 host build for local config checks). See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 
+- **v0.2.2 (`bcore-0.2.2`)** — Tsubasa v314.03 real-network fixes, large-window deadlock fix, AES-256-CTR T-table (-46% per-packet unwrap+open), 221 tests.
 - **v0.2.1 (`bcore-0.2.1-opt`)** — memory/stack/code slimming, pure-Blood GF(256) FEC SIMD, hot-path allocation/copy cuts, pre-auth/TPROXY hardening, 209 tests.
 - **v0.2.0 (`bcore-0.2.0-tsubasa`)** — main-protocol completion, non-blocking DNS + Provider hot reload, Tsubasa v2 Streams, 200 tests.
 - **v0.1.2** — Blood 0.0.28, memory/stability overhaul.
@@ -464,7 +451,7 @@ src/
   tproxy.blood          Linux UDP TPROXY FFI bindings
   tproxy_shim.c         Only C file: POSIX recvmsg / IP_TRANSPARENT socket shim
   bench.blood           Micro-benchmarks
-tests/                  209 Blood unit / integration tests
+tests/                  221 Blood unit / integration tests
 testdata/               Synthetic test certificates and tiny .mrs fixtures
 ```
 

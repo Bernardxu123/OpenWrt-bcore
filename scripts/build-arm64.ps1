@@ -94,13 +94,18 @@ if ($KeepRawOnly) {
 if ($LASTEXITCODE -ne 0) { throw "llvm-strip failed ($LASTEXITCODE)" }
 
 # --- Static linkage verification -------------------------------------------------
-$phdr = (& $readelf -l $stripped 2>&1) -join "`n"
-if ($LASTEXITCODE -ne 0) { throw "readelf -l failed" }
-if ($phdr -match "INTERP") { throw "FAIL: PT_INTERP present (not static)" }
-if (-not ($phdr -match "LOAD")) { throw "FAIL: no LOAD segments found" }
+Push-Location $dist
+try {
+    $phdr = (& $readelf -l "bcore-aarch64-linux-musl.stripped" 2>&1) -join "`n"
+    if ($LASTEXITCODE -ne 0) { throw "readelf -l failed" }
+    if ($phdr -match "INTERP") { throw "FAIL: PT_INTERP present (not static)" }
+    if (-not ($phdr -match "LOAD")) { throw "FAIL: no LOAD segments found" }
 
-$dyn = (& $readelf -d $stripped 2>&1) -join "`n"
-if ($LASTEXITCODE -ne 0) { throw "readelf -d failed" }
+    $dyn = (& $readelf -d "bcore-aarch64-linux-musl.stripped" 2>&1) -join "`n"
+    if ($LASTEXITCODE -ne 0) { throw "readelf -d failed" }
+} finally {
+    Pop-Location
+}
 if ($dyn -match "NEEDED") { throw "FAIL: DT_NEEDED present (dynamic dependency)" }
 $no_dyn = ($dyn -match "There is no dynamic section") -or ($dyn -match "This file has no dynamic section")
 

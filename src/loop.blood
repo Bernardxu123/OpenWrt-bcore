@@ -1543,7 +1543,7 @@ priv fn start_tsubasa_tcp(mut st: EventLoopState, mut poll: std.sys.Poller, clie
     }
     apply_socket_mark_fd(ufd, st.routing_mark)
     let raw_tmp = std.os.into_raw(move ufd)
-    set_udp_buf_sizes(raw_tmp, 1_048_576)
+    set_udp_buf_sizes(raw_tmp, 4_194_304)
     let raw_ufd = raw_tmp
     let _ = tsubasa_send_poll(mut tc, raw_ufd, now_ns)
     let th = tsubasa_box_new(move tc)
@@ -1590,12 +1590,12 @@ priv fn drive_tsubasa(mut st: EventLoopState, mut poll: std.sys.Poller, fd: i32,
     let tc = tc0
     tsubasa_client_set_wall_clock(mut tc, now_ns, std.sys.Clock.wall().ns.to_u64())
     let alive = true
-    if readable {
+    {
         let dg = std.bytes.Bytes.with_capacity(65552u64)
         let uf = std.os.from_raw(fd)
         let n_dg = 0u64
         loop {
-            if n_dg >= 64u64 { break }
+            if n_dg >= 1024u64 { break }
             dg.clear()
             let info_opt: Option<std.sys.DatagramInfo> = try {
                 Option.Some(std.sys.Net.recv_from(uf, mut dg, 65535u64 + 17u64)?)
@@ -1675,6 +1675,9 @@ priv fn drive_tsubasa(mut st: EventLoopState, mut poll: std.sys.Poller, fd: i32,
                 let eof_now = false
                 let reset_now = false
                 loop {
+                    if pending_len(cslot.outbox, cslot.outbox_off) >= OUTBOX_HIGH_WATER {
+                        break
+                    }
                     let rr = tsubasa_stream_read(mut tc, pm.tsubasa_stream_id, 16384u64, now_ns) catch {
                         err => {
                             if err == .NotFound {
@@ -1730,7 +1733,9 @@ priv fn drive_tsubasa(mut st: EventLoopState, mut poll: std.sys.Poller, fd: i32,
     }
     // Emit protocol responses / retransmits (even on close, so the peer gets
     // final ACK/report state before the UDP socket is released).
-    let _ = tsubasa_send_poll(mut tc, fd, now_ns)
+    let send_now_ns = std.sys.Clock.now()
+    tsubasa_client_set_wall_clock(mut tc, send_now_ns, std.sys.Clock.wall().ns.to_u64())
+    let _ = tsubasa_send_poll(mut tc, fd, send_now_ns)
     let phase = tsubasa_client_phase(tc)
     let err_opt = tsubasa_client_error(tc)
     let terminal = phase == .Closed || (err_opt is .Some(_) && phase != .Established)
@@ -1742,11 +1747,7 @@ priv fn drive_tsubasa(mut st: EventLoopState, mut poll: std.sys.Poller, fd: i32,
         fail_proxy_upstream(mut st, mut poll, fd, move slot, now_ns)
         return
     }
-    if slot.read_paused {
-        std.sys.Poll.deregister(mut poll, fd) ?? ()
-    } else {
-        let _ = watch_fd_interest(mut poll, fd, true, false)
-    }
+    let _ = watch_fd_interest(mut poll, fd, true, false)
     st.conns.insert(fd, move slot)
 }
 
@@ -1847,7 +1848,9 @@ priv fn drive_tproxy_tsubasa(mut st: EventLoopState, mut poll: std.sys.Poller, f
         }
     }
     if !dead {
-        let _ = tsubasa_send_poll(mut tc, fd, now_ns)
+        let send_now_ns = std.sys.Clock.now()
+        tsubasa_client_set_wall_clock(mut tc, send_now_ns, std.sys.Clock.wall().ns.to_u64())
+        let _ = tsubasa_send_poll(mut tc, fd, send_now_ns)
     }
     let phase = tsubasa_client_phase(tc)
     let err_opt = tsubasa_client_error(tc)
