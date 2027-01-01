@@ -2,6 +2,23 @@
 
 本文件记录 OpenWrt-bcore（bcore）的公开版本变更。版本号与 `bcore -v` / API `/version` 的对应关系见各版本说明。
 
+## [0.2.4] - 2027-01-01
+
+版本标识：`bcore-0.2.4`（`bcore -v` 输出 `Mihomo Meta bcore-0.2.4`；`/version` 返回 `bcore-0.2.4`）。
+
+本版在 Blood `0.0.29` 基线上增加可选的 AN7581 **EIP93 硬件 CTR + 软件查表 GHASH 混合 GCM 后端**（仅用于大块 AES-GCM 负载），小包路径与 Tsubasa 继续使用纯软件实现。
+
+- **EIP93 大块混合 GCM**：新增 `src/eip93_shim.c`（AF_ALG `ctr(aes-eip93)` 会话池 + 查表 GHASH）与 `Eip93` 服务层（`Eip93Linux` / `Eip93Off`）；仅当平台为 Linux、固件存在 `ctr(aes-eip93)` 且消息长度 **≥ 8 KiB**（`EIP93_GCM_MIN_BYTES`）时启用。
+- **接入范围**：Shadowsocks AES-GCM 与 VMess AES-128-GCM 分块路径；Tsubasa 与 8 KiB 以下的小包、ChaCha20-Poly1305 均保持原纯软件路径。
+- **阈值依据（AN7581 实测）**：AF_ALG 逐包同步调用约 135 µs/包且每包触发 1 次硬件中断，小于纯软件 T-table CTR（约 48 µs）；只有大块数据摊薄系统调用与 DMA 开销后才具收益。
+- **体积**：ARM64 stripped 静态产物为 **`2,958,752 B`（约 2.82 MiB）**。
+
+### 验证
+
+- `blood check --all-errors` 通过；`blood test` **224/224** 全绿（新增 3 项 EIP93 测试）。
+- ARM64 静态构建审计：`PT_INTERP`/`DT_NEEDED` 均无；禁用 ARMv8.2+/LSE/dot 指令数 = **0**。
+- 主路由实机隔离验证：正确识别 `ctr(aes-eip93)`，64 KiB 混合加解密往返与参考实现一致。
+
 ## [0.2.3] - 2027-01-01
 
 版本标识：`bcore-0.2.3`（`bcore -v` 输出 `Mihomo Meta bcore-0.2.3`；`/version` 返回 `bcore-0.2.3`）。

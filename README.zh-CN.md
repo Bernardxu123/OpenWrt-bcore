@@ -26,12 +26,12 @@
 
 **OpenWrt-bcore** 是 **bcore** 的公开仓库。bcore 是一个纯 Blood 编写的单线程轻量代理内核，专为 **OpenWrt + [nikki](https://github.com/morytyann/OpenWrt-nikki)** 打造，兼容 Clash/Mihomo YAML 配置与 **zashboard** 面板（`external-ui` + WebSocket API）。
 
-发布版二进制是一个 **2.82 MiB（2,953,312 B）** 的完全静态 ARM64 musl 可执行文件，仅链接 musl 与一个很小的 Linux UDP TPROXY POSIX shim — 不依赖 OpenSSL、BoringSSL、ngtcp2 等任何 C 密码学/TLS/QUIC 库。它**不含任何 ARMv8.2+ 指令**，可运行在 Cortex-A53 / Airoha AN7581 级别的 ARM64 路由器上。`0.2.3` 版本在 `bcore -v` 中输出 `Mihomo Meta bcore-0.2.3`，在 `/version` 中返回 `bcore-0.2.3`；OpenWrt-nikki 的 LuCI 页面会直接把它显示为**核心版本**。
+发布版二进制是一个 **2.82 MiB（2,958,752 B）** 的完全静态 ARM64 musl 可执行文件，仅链接 musl 与一个很小的 Linux UDP TPROXY POSIX shim — 不依赖 OpenSSL、BoringSSL、ngtcp2 等任何 C 密码学/TLS/QUIC 库。它**不含任何 ARMv8.2+ 指令**，可运行在 Cortex-A53 / Airoha AN7581 级别的 ARM64 路由器上。`0.2.4` 版本在 `bcore -v` 中输出 `Mihomo Meta bcore-0.2.4`，在 `/version` 中返回 `bcore-0.2.4`；OpenWrt-nikki 的 LuCI 页面会直接把它显示为**核心版本**。
 
 ## 目录
 
 - [核心亮点](#核心亮点)
-- [0.2.3 优化重点](#023-优化重点)
+- [0.2.4 优化重点](#024-优化重点)
 - [协议与能力矩阵](#协议与能力矩阵)
 - [OpenWrt-nikki 安装、旁路验证与回滚](#openwrt-nikki-安装旁路验证与回滚)
 - [Tsubasa v2 Streams 路由器部署](#tsubasa-v2-streams-路由器部署)
@@ -58,14 +58,13 @@
 
 ---
 
-## 0.2.3 优化重点
+## 0.2.4 优化重点
 
-`0.2.3` 将构建工具链升级到 **Blood `0.0.29`**，并延续 `0.2.2` 的 Tsubasa v2 Streams 真网修复。
+`0.2.4` 保留 Blood `0.0.29` 工具链，并针对 Airoha AN7581 增加可选的 **EIP93 AF_ALG 混合 AES-GCM 后端**（用于大块数据）。
 
-- **Blood 0.0.29 工具链与依赖刷新**：`yaml` / `trie` / `cache` / `regex` / `tls` 锁定至 `v0.0.29`；`yaml.parse` 更名为 `yaml.Doc.parse`；为 `std.os.from_raw` 补齐 `std.os.Libc` 能力声明与离线测试层。
-- **更小体积、更低内存**：ARM64 stripped 静态产物由 `3,420,736 B` 降至 **`2,953,312 B`（约 2.82 MiB，-14.0%）**，现网稳态 `VmRSS` 约 **7.8 MB**。
-- **Tsubasa `v314.03` 对齐（继承 0.2.2）**：乱序重组由 256 段硬顶改为按 `stream_window` 字节限界的区间传递合并，消除 `2M/512K` 大窗口死锁；obfs AES-256-CTR 使用 T-table 轮函数与 `obfs_rk` 缓存（单包 `obfs_unwrap + aead_open` 约 **-46%**）；顺序流直写 `recv_ready`；`settled_watermark` 线性推进。真网 `2M/512K` 完整收满 50 MiB，快档约 14–29 Mbps，`Udp RcvbufErrors` 增量 0。
-- **验证结果**：**221/221** 项 Blood 测试通过；`blood check --all-errors` 通过；静态 stripped ARM64 产物 `2,953,312 B`，禁用 ARMv8.2+ 指令数为 0。
+- **大块 EIP93 混合 GCM**：使用 AF_ALG `ctr(aes-eip93)` 生成硬件 CTR 密钥流，配合查表式软件 GHASH（`src/eip93_shim.c`），通过 `Eip93` 服务（`Eip93Linux` / `Eip93Off` 图层）提供。仅在 Linux 且固件存在 `ctr(aes-eip93)`、消息长度 **≥ 8 KiB**（`EIP93_GCM_MIN_BYTES`）时启用；否则透明回退纯 Blood `std.crypto`。
+- **接入范围**：Shadowsocks AES-GCM 与 VMess AES-128-GCM 分块。8 KiB 以下小包、ChaCha20-Poly1305 与 Tsubasa 保持软件路径（实测逐包 AF_ALG 往返约 135 µs 且每包 1 中断，比软件 T-table CTR 约 48 µs 慢约 2.8 倍；大块才能摊薄 DMA/系统调用开销）。
+- **体积与验证**：stripped 纯静态 ARM64 产物约 `2,958,752 B`（约 2.82 MiB），无 `PT_INTERP`/`DT_NEEDED`，禁用 ARMv8.2+ 指令数 **0**，Blood 测试 **224/224** 通过。
 
 ---
 
@@ -120,7 +119,7 @@ ssh root@<ROUTER_IP> 'sha256sum /tmp/bcore && chmod 755 /tmp/bcore && /tmp/bcore
 预期输出：
 
 ```text
-Mihomo Meta bcore-0.2.3
+Mihomo Meta bcore-0.2.4
 ```
 
 ### 2. 替换前先校验现网配置
@@ -160,7 +159,7 @@ netstat -lntu | grep -E ":(7890|7891|7892|1053|9090)\b"
 '
 ```
 
-LuCI 状态页的“核心版本”此时应显示 **`bcore-0.2.3`**。在确认新内核稳定前，请保留 `/tmp/mihomo.bak`（或复制到 PC）。
+LuCI 状态页的“核心版本”此时应显示 **`bcore-0.2.4`**。在确认新内核稳定前，请保留 `/tmp/mihomo.bak`（或复制到 PC）。
 
 ### 4. 旁路冒烟验证（不修改现网 profile）
 
@@ -318,9 +317,9 @@ rules:
 
 | 指标 | 实测 / 验证结果 |
 |---|---|
-| 发布二进制 | `2,953,312 B`（strip 后，**2.82 MiB**），ARM64 静态 musl（`bcore-0.2.3`） |
+| 发布二进制 | `2,958,752 B`（strip 后，**2.82 MiB**），ARM64 静态 musl（`bcore-0.2.4`） |
 | 运行检查 | **221/221** Blood 测试；`blood check --all-errors` 通过；profile `-t` 通过；禁用 ARMv8.2+ 指令数为 0（`CRYPTO_OPT` 单独报告，HWCAP 门控） |
-| 实机部署 | 真实 OpenWrt 路由器上的 OpenWrt-nikki 内核；`GET /version` 返回 `bcore-0.2.3`；核心日志无 `fatal`/`panic` |
+| 实机部署 | 真实 OpenWrt 路由器上的 OpenWrt-nikki 内核；`GET /version` 返回 `bcore-0.2.4`；核心日志无 `fatal`/`panic` |
 | Tsubasa 真网 50 MiB | `1M/256K` 与 `2M/512K` 全部完整收满（HTTP 200）；快档 **14–29 Mbps**（`2M/512K` 最高 ~29.3 Mbps）；`MiB/CPU·s` **3.5–5.5**（优化前 1.14） |
 | Tsubasa 资源占用 | 传输期 `VmRSS` 峰值 **约 4.4–5.3 MB**；`Udp RcvbufErrors` 增量 **0**；整机常态运行 `VmRSS` 约 8 MiB |
 | Tsubasa NTP 安全 | 墙钟仅用于握手时间戳 / ±120 s 校验；重传、超时、keepalive 与空闲定时器均使用单调时钟 |
@@ -376,7 +375,7 @@ dist/bcore-aarch64-linux-musl.stripped
 ```text
 bcore -f config.yaml -d /path/to/workdir        # 启动
 bcore -t -f config.yaml -d /path/to/workdir     # 仅校验配置
-bcore -v                                        # 输出：Mihomo Meta bcore-0.2.3
+bcore -v                                        # 输出：Mihomo Meta bcore-0.2.4
 bcore --probe-tls example.com --fp chrome       # 独立 TLS 握手 / CA 信任探测
 ```
 
@@ -385,7 +384,7 @@ bcore --probe-tls example.com --fp chrome       # 独立 TLS 握手 / CA 信任�
 | `-f <path>` | 配置文件 YAML 路径 |
 | `-d <dir>` | 工作目录（`external-ui`、Provider 与 `.mrs` 的相对路径以此为基准） |
 | `-t` | 校验配置后退出（0 = 有效） |
-| `-v`, `--version` | 输出 `Mihomo Meta bcore-0.2.3`，供 OpenWrt-nikki 版本识别 |
+| `-v`, `--version` | 输出 `Mihomo Meta bcore-0.2.4`，供 OpenWrt-nikki 版本识别 |
 | `--ca-file <pem>` | 自定义 CA 根证书包，用于 TLS 校验 |
 | `--probe-tls <host>` | 通过 TLS 1.3 连接 `<host>:443` 并报告握手 / 校验结果 |
 | `--path <path>` | 与 `--probe-tls` 配合的 HTTP 请求路径（默认 `/`） |
@@ -400,6 +399,7 @@ bcore --probe-tls example.com --fp chrome       # 独立 TLS 握手 / CA 信任�
 
 预编译的静态 ARM64 musl 二进制发布在 [GitHub Releases](https://github.com/Bernardxu123/OpenWrt-bcore/releases)；二进制不提交进 Git。路由器部署附件为 `bcore-aarch64-linux-musl.stripped`（可选 `bcore.exe` 为 Windows x64 主机版，用于本地配置校验）。完整版本历史见 [CHANGELOG.md](CHANGELOG.md)。
 
+- **v0.2.4 (`bcore-0.2.4`)** — 可选的 EIP93 AF_ALG 大块（≥8 KiB）混合 GCM 后端（SS / VMess），小包保持软件路径，224 项测试。
 - **v0.2.3 (`bcore-0.2.3`)** — Blood 0.0.29 工具链升级、二进制 -14.0% 至约 2.82 MiB、稳态 `VmRSS` 约 7.8 MB、保留 Tsubasa v314.03 修复、221 项测试。
 - **v0.2.2 (`bcore-0.2.2`)** — Tsubasa 对齐 `tsubasa-tun v314.03` 真网优化、大窗口死锁修复、AES-256-CTR T-table 加速（单包 obfs+AEAD -46%）、221 项测试。
 - **v0.2.1 (`bcore-0.2.1-opt`)** — 内存/栈帧/代码瘦身、GF(256) FEC SIMD、热路径削减、209 项测试。
