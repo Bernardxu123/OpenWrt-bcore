@@ -1,6 +1,6 @@
 namespace bcore
 
-test "vmess aead request cmd key chacha key and chunk roundtrip" {
+test "vmess aead request cmd key chacha key and chunk roundtrip" { provide { Eip93Off } {
     let uuid = parse_uuid("00010203-0405-0607-0809-0a0b0c0d0e0f")?
     let ck = vmess_cmd_key(uuid)
     assert ck.len == 16
@@ -49,7 +49,7 @@ test "vmess aead request cmd key chacha key and chunk roundtrip" {
         VmessError.FrameTooLarge {} => false,
     }
     assert rejected
-}
+} }
 
 test "vision state machine handles uuid prefix fragmentation and direct mode" {
     let uuid = parse_uuid("00010203-0405-0607-0809-0a0b0c0d0e0f")?

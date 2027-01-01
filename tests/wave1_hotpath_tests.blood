@@ -43,7 +43,7 @@ test "wave1 dns empty filter fast path and host early reply" {
     assert pool.cursor == 2u32
 }
 
-test "wave1 ss bad tag preserves caller output and earlier frames" {
+test "wave1 ss bad tag preserves caller output and earlier frames" { provide { Eip93Off } {
     provide { std.sys.Clock.Live } {
         let rnd: Vec<u8> = []
         for i in 0..64u64 {
@@ -89,7 +89,7 @@ test "wave1 ss bad tag preserves caller output and earlier frames" {
         assert udp_rejected
         assert std.bytes.eq(uout.view_of(), std.bytes.of_str("keep").view_of())
     }
-}
+} }
 
 priv fn w1_tuic_make_ready(mode: TuicUdpMode) -> TuicClient fails { Tls13Error, std.Malformed } {
     let params = default_tls_params("tuic.test", .Chrome, ["h3"], true, "")

@@ -4,8 +4,9 @@ Package {
     entry: "bcore.main"
     caps: [.Fs, .Net, .Clock, .Env, .Stdio, .Random, .Scheduler]
     ffi: Ffi {
-        symbols: ["bcore_tproxy_*"]
-        linux: Link { c_sources: ["src/tproxy_shim.c"] }
+        symbols: ["bcore_tproxy_*", "bcore_eip93_*"]
+        linux: Link { c_sources: ["src/tproxy_shim.c", "src/eip93_shim.c"] }
+        windows: Link { c_sources: ["src/eip93_stub.c"] }
     }
     deps: [Dep { name: "yaml", source: .Blood }, Dep { name: "trie", source: .Blood }, Dep { name: "cache", source: .Blood }, Dep { name: "regex", source: .Blood }, Dep { name: "tls", source: .Blood, caps: [.Fs] }]
 }

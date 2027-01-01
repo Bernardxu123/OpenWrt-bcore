@@ -239,7 +239,13 @@ priv fn ss2022_subkey(psk: [u8], salt: [u8], key_len: u64) -> Vec<u8> {
 // AEAD wrappers
 // ---------------------------------------------------------------------------
 
-priv fn ss_aead_seal(p: SsProto, key: [u8], nonce: [u8; 12], plain: [u8], mut out: std.bytes.Bytes) fails { SsError } {
+priv fn ss_aead_seal(p: SsProto, key: [u8], nonce: [u8; 12], plain: [u8], mut out: std.bytes.Bytes) needs { Eip93 } fails { SsError } {
+    if p != .AeadChaCha20IetfPoly1305 {
+        if Eip93.seal(key, nonce, [], plain) is .Some(hw) {
+            out.push_bytes(hw.view_of())
+            return
+        }
+    }
     let ok = try {
         match p {
             .AeadChaCha20IetfPoly1305 => {
@@ -259,9 +265,15 @@ priv fn ss_aead_seal(p: SsProto, key: [u8], nonce: [u8; 12], plain: [u8], mut ou
     }
 }
 
-priv fn ss_aead_open(p: SsProto, key: [u8], nonce: [u8; 12], sealed: [u8], mut out: std.bytes.Bytes) fails { SsError } {
+priv fn ss_aead_open(p: SsProto, key: [u8], nonce: [u8; 12], sealed: [u8], mut out: std.bytes.Bytes) needs { Eip93 } fails { SsError } {
     if sealed.len < 16u64 {
         fail .Truncated
+    }
+    if p != .AeadChaCha20IetfPoly1305 {
+        if Eip93.open(key, nonce, [], sealed) is .Some(hw) {
+            out.push_bytes(hw.view_of())
+            return
+        }
     }
     let mark = out.len()
     let ok = try {
@@ -563,7 +575,7 @@ pub fn SsTcpClient.set_timestamp(mut c: SsTcpClient, unix_sec: u64) {
     c.timestamp = unix_sec
 }
 
-priv fn ss_tcp_encode_classic(mut c: SsTcpClient, payload: [u8], rand_bytes: [u8], mut out: std.bytes.Bytes) fails { SsError } {
+priv fn ss_tcp_encode_classic(mut c: SsTcpClient, payload: [u8], rand_bytes: [u8], mut out: std.bytes.Bytes) needs { bcore.Eip93 } fails { SsError } {
     if !c.enc_started {
         if rand_bytes.len < c.key_len {
             fail .Truncated
@@ -591,7 +603,7 @@ priv fn ss_tcp_encode_classic(mut c: SsTcpClient, payload: [u8], rand_bytes: [u8
     }
 }
 
-priv fn ss_tcp_encode_2022_chunks(mut c: SsTcpClient, payload: [u8], mut out: std.bytes.Bytes) fails { SsError } {
+priv fn ss_tcp_encode_2022_chunks(mut c: SsTcpClient, payload: [u8], mut out: std.bytes.Bytes) needs { bcore.Eip93 } fails { SsError } {
     let off = 0u64
     while off < payload.len {
         let rem = payload.len - off
@@ -607,7 +619,7 @@ priv fn ss_tcp_encode_2022_chunks(mut c: SsTcpClient, payload: [u8], mut out: st
     }
 }
 
-priv fn ss_tcp_encode_2022_first(mut c: SsTcpClient, addr_wire: [u8], initial: [u8], rand_bytes: [u8], mut out: std.bytes.Bytes) needs { std.sys.Clock } fails { SsError } {
+priv fn ss_tcp_encode_2022_first(mut c: SsTcpClient, addr_wire: [u8], initial: [u8], rand_bytes: [u8], mut out: std.bytes.Bytes) needs { bcore.Eip93, std.sys.Clock } fails { SsError } {
     if rand_bytes.len < c.key_len {
         fail .Truncated
     }
@@ -669,7 +681,7 @@ priv fn ss_tcp_encode_2022_first(mut c: SsTcpClient, addr_wire: [u8], initial: [
 // first call's `payload` must begin with the SOCKS5 target address
 // (ATYP + address + port) followed by initial payload data; use
 // encode_with_target to supply the address and data separately.
-pub fn SsTcpClient.encode(mut c: SsTcpClient, payload: [u8], rand_bytes: [u8]) -> Vec<u8> needs { std.sys.Clock } fails { SsError } {
+pub fn SsTcpClient.encode(mut c: SsTcpClient, payload: [u8], rand_bytes: [u8]) -> Vec<u8> needs { bcore.Eip93, std.sys.Clock } fails { SsError } {
     let out = std.bytes.Bytes.with_capacity(payload.len + 256u64)
     if is_ss2022(c.proto) {
         if !c.enc_started {
@@ -692,7 +704,7 @@ pub fn SsTcpClient.encode(mut c: SsTcpClient, payload: [u8], rand_bytes: [u8]) -
     out.into_vec()
 }
 
-priv fn ss_tcp_decode_classic_step(mut c: SsTcpClient, mut out: std.bytes.Bytes) -> bool fails { SsError } {
+priv fn ss_tcp_decode_classic_step(mut c: SsTcpClient, mut out: std.bytes.Bytes) -> bool needs { bcore.Eip93 } fails { SsError } {
     let any = false
     if !c.dec_started {
         if c.dec_buf.len() < c.key_len {
@@ -751,7 +763,7 @@ priv fn ss_tcp_decode_classic_step(mut c: SsTcpClient, mut out: std.bytes.Bytes)
     any
 }
 
-priv fn ss_tcp_decode_2022_step(mut c: SsTcpClient, mut out: std.bytes.Bytes) -> bool needs { std.sys.Clock } fails { SsError } {
+priv fn ss_tcp_decode_2022_step(mut c: SsTcpClient, mut out: std.bytes.Bytes) -> bool needs { bcore.Eip93, std.sys.Clock } fails { SsError } {
     let any = false
     if !c.dec_started {
         if c.dec_buf.len() < c.key_len {
@@ -844,7 +856,7 @@ priv fn ss_tcp_decode_2022_step(mut c: SsTcpClient, mut out: std.bytes.Bytes) ->
     any
 }
 
-pub fn SsTcpClient.decode(mut c: SsTcpClient, data: [u8], mut out: std.bytes.Bytes) needs { std.sys.Clock } fails { SsError } {
+pub fn SsTcpClient.decode(mut c: SsTcpClient, data: [u8], mut out: std.bytes.Bytes) needs { bcore.Eip93, std.sys.Clock } fails { SsError } {
     if data.len > 0u64 {
         c.dec_buf.push_bytes(data)
     }
@@ -915,7 +927,7 @@ pub fn SsUdpClient.set_timestamp(mut c: SsUdpClient, unix_sec: u64) {
     c.timestamp = unix_sec
 }
 
-priv fn ss_udp_classic_encrypt(mut c: SsUdpClient, payload: [u8], rand_bytes: [u8]) -> Vec<u8> fails { SsError } {
+priv fn ss_udp_classic_encrypt(mut c: SsUdpClient, payload: [u8], rand_bytes: [u8]) -> Vec<u8> needs { bcore.Eip93 } fails { SsError } {
     if rand_bytes.len < c.key_len {
         fail .Truncated
     }
@@ -928,7 +940,7 @@ priv fn ss_udp_classic_encrypt(mut c: SsUdpClient, payload: [u8], rand_bytes: [u
     out.into_vec()
 }
 
-priv fn ss_udp_2022_encrypt_with_target(mut c: SsUdpClient, addr_wire: [u8], payload: [u8]) -> Vec<u8> needs { std.sys.Clock } fails { SsError } {
+priv fn ss_udp_2022_encrypt_with_target(mut c: SsUdpClient, addr_wire: [u8], payload: [u8]) -> Vec<u8> needs { bcore.Eip93, std.sys.Clock } fails { SsError } {
     if addr_wire.len == 0u64 || addr_wire.len > 300u64 {
         fail .BadHeader
     }
@@ -961,7 +973,7 @@ priv fn ss_udp_2022_encrypt_with_target(mut c: SsUdpClient, addr_wire: [u8], pay
 // target address, or use encrypt_with_target). Shadowsocks 2022: `payload`
 // must begin with the SOCKS5 target address, which is moved into the 2022
 // main header; the rest becomes the UDP payload.
-pub fn SsUdpClient.encrypt(mut c: SsUdpClient, payload: [u8], rand_bytes: [u8]) -> Vec<u8> needs { std.sys.Clock } fails { SsError } {
+pub fn SsUdpClient.encrypt(mut c: SsUdpClient, payload: [u8], rand_bytes: [u8]) -> Vec<u8> needs { bcore.Eip93, std.sys.Clock } fails { SsError } {
     if is_ss2022(c.proto) {
         if payload.len == 0u64 {
             fail .BadHeader
@@ -978,7 +990,7 @@ pub fn SsUdpClient.encrypt(mut c: SsUdpClient, payload: [u8], rand_bytes: [u8]) 
     }
 }
 
-pub fn SsUdpClient.encrypt_with_target(mut c: SsUdpClient, target_wire: [u8], payload: [u8], rand_bytes: [u8]) -> Vec<u8> needs { std.sys.Clock } fails { SsError } {
+pub fn SsUdpClient.encrypt_with_target(mut c: SsUdpClient, target_wire: [u8], payload: [u8], rand_bytes: [u8]) -> Vec<u8> needs { bcore.Eip93, std.sys.Clock } fails { SsError } {
     if is_ss2022(c.proto) {
         match ss_socks5_addr_len(target_wire, 0u64) {
             Option.Some(n) => {
@@ -1062,7 +1074,7 @@ priv fn ss_udp_accept_server_packet(mut c: SsUdpClient, ssid: [u8], pid: u64, no
     true
 }
 
-priv fn ss_udp_classic_decrypt(mut c: SsUdpClient, packet: [u8], mut out: std.bytes.Bytes) fails { SsError } {
+priv fn ss_udp_classic_decrypt(mut c: SsUdpClient, packet: [u8], mut out: std.bytes.Bytes) needs { bcore.Eip93 } fails { SsError } {
     if packet.len < c.key_len + 16u64 {
         fail .Truncated
     }
@@ -1087,7 +1099,7 @@ priv fn ss_udp_classic_decrypt(mut c: SsUdpClient, packet: [u8], mut out: std.by
     }
 }
 
-priv fn ss_udp_2022_decrypt(mut c: SsUdpClient, packet: [u8], mut out: std.bytes.Bytes) needs { std.sys.Clock } fails { SsError } {
+priv fn ss_udp_2022_decrypt(mut c: SsUdpClient, packet: [u8], mut out: std.bytes.Bytes) needs { bcore.Eip93, std.sys.Clock } fails { SsError } {
     if packet.len < 32u64 {
         fail .Truncated
     }
@@ -1147,7 +1159,7 @@ priv fn ss_udp_2022_decrypt(mut c: SsUdpClient, packet: [u8], mut out: std.bytes
 // server main header, timestamp, embedded client session ID, address and
 // replay window, and strips the address. Classic AEAD strips a leading valid
 // SOCKS5 address from the decrypted plaintext when one is present.
-pub fn SsUdpClient.decrypt(mut c: SsUdpClient, packet: [u8], mut out: std.bytes.Bytes) needs { std.sys.Clock } fails { SsError } {
+pub fn SsUdpClient.decrypt(mut c: SsUdpClient, packet: [u8], mut out: std.bytes.Bytes) needs { bcore.Eip93, std.sys.Clock } fails { SsError } {
     if is_ss2022(c.proto) {
         ss_udp_2022_decrypt(mut c, packet, mut out)?
     } else {

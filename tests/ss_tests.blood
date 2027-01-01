@@ -85,7 +85,7 @@ test "ss cipher parsing and parameter table" {
     assert is_ss2022(.Ss2022Aes256Gcm)
 }
 
-test "ss invalid cipher/key/rand inputs" {
+test "ss invalid cipher/key/rand inputs" { provide { Eip93Off } {
     provide { std.sys.Clock.Live } {
     let rnd = ss_rand64()
     let bad_b64 = try {
@@ -149,9 +149,9 @@ test "ss invalid cipher/key/rand inputs" {
     let np = SsTcpClient.new(.Ss2022Aes128Gcm, "AAECAwQFBgcICQoLDA0ODw", rnd.view_of())?
     assert is_ss2022(.Ss2022Aes128Gcm)
     }
-}
+} }
 
-priv fn ss_check_classic(proto: SsProto, req_hex: str, resp_wire: [u8], udp_enc_hex: str, udp_dec_wire: [u8]) needs { std.sys.Clock } fails { SsError } {
+priv fn ss_check_classic(proto: SsProto, req_hex: str, resp_wire: [u8], udp_enc_hex: str, udp_dec_wire: [u8]) needs { bcore.Eip93, std.sys.Clock } fails { SsError } {
     let pw = "ss-classic-pass"
     let rnd = ss_rand64()
     let rndv = rnd.view_of()
@@ -250,31 +250,31 @@ priv fn ss_check_classic(proto: SsProto, req_hex: str, resp_wire: [u8], udp_enc_
     assert udp_bad
 }
 
-test "classic aead vectors aes-128-gcm" {
+test "classic aead vectors aes-128-gcm" { provide { Eip93Off } {
     provide { std.sys.Clock.Live } {
         let resp = std.enc.hex_decode_vec("404142434445464748494a4b4c4d4e4f39935988024e11f6d6ecfe61e913488a66f2e701dfe2d1734eeec5d38b415029ef12e51d45172e10ed7fd20e7dc5aa6ba680f97396945cdfc7d16fc87b4c412482707b455770876e4e03e35ed1b3c6a9a57e6a1e91edca36")?
         let udp_dec = std.enc.hex_decode_vec("505152535455565758595a5b5c5d5e5fbb7eeb0ce3e93b4b0071649a8435e50ea311e4fe")?
         ss_check_classic(.AeadAes128Gcm, "000102030405060708090a0b0c0d0e0f38c7270e41ac7651c5c404efa69fd86beec3c439cc836d561683edf5bc14408340b408c91814bf4c6d2b50f213ca954bfee7001a57af3a60902b464c78ec78d043cf42ebe1089934aeaea8e152a6b6", resp.view_of(), "000102030405060708090a0b0c0d0e0f48abcb30ebcb33c371d9ef11e0512016166b1277", udp_dec.view_of())?
     }
-}
+} }
 
-test "classic aead vectors aes-256-gcm" {
+test "classic aead vectors aes-256-gcm" { provide { Eip93Off } {
     provide { std.sys.Clock.Live } {
         let resp = std.enc.hex_decode_vec("404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5ff3b00b15b219e36dab06dac702b0b46835795cd39d719bea1f6500b485cf30e941b01f5942656f8ed5e68977e54c82139793f83fb47988cfd3798b4f1111bcba8c6b2663d3126ee5f05f3eb43005675e1511e525ea068e79")?
         let udp_dec = std.enc.hex_decode_vec("505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f22929015421650b05fa834607ef5f05382ad765d")?
         ss_check_classic(.AeadAes256Gcm, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1feea6b4689bb592191dbd6c5a57f3a76fd1709ea4f56db84cfd84cb5304310b822ae674dd0919d7c967c5a2b5bbce8e9f8806283cc5cce4f556e512ca8696a8e92fa6ba88d44d696a365572d9cb02b1", resp.view_of(), "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f9eca3b11d54ce92d772be553e98264c987861142", udp_dec.view_of())?
     }
-}
+} }
 
-test "classic aead vectors chacha20-ietf-poly1305" {
+test "classic aead vectors chacha20-ietf-poly1305" { provide { Eip93Off } {
     provide { std.sys.Clock.Live } {
         let resp = std.enc.hex_decode_vec("404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5fd2630f21206c9484cdfa82eaf448f60ad2c977f4ffe3ee7727265cc51293ffb2a6daae663fffbf87e48f8de06fc68b60a1205fcae92a7ab1c849a69e9f5d6e8cba5dfb7fd9cc20e9f26ee6529b0c58b72a0e6299ce68dcca")?
         let udp_dec = std.enc.hex_decode_vec("505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f4a8ce7e9c297150412b87e05cc8fdae399bab3fe")?
         ss_check_classic(.AeadChaCha20IetfPoly1305, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f85c23fdb0a3582167280ee40e884b1155bbd0ccf91d5d4ad17e08abf0deb3d617533f178582c73256255fe59a5a34a22a8e79a22da004c0a5cc12c7e031966dffcb9ad9967ec44dabfcb97fa887016", resp.view_of(), "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1ff5aeefb559b789f5d534e1df924e514882be4301", udp_dec.view_of())?
     }
-}
+} }
 
-test "classic large payload chunking > 16KB and UDP address strip" {
+test "classic large payload chunking > 16KB and UDP address strip" { provide { Eip93Off } {
     provide { std.sys.Clock.Live } {
         let rnd = ss_rand64()
         let payload = ss_pattern(40000u64)
@@ -296,9 +296,9 @@ test "classic large payload chunking > 16KB and UDP address strip" {
         ud.decrypt(pkt.view_of(), mut uout)?
         assert std.bytes.eq(uout.view_of(), std.bytes.of_str("ping").view_of())
     }
-}
+} }
 
-priv fn ss_check_2022_tcp(proto: SsProto, psk_b64: str, wrong_psk_b64: str, req_hex: str, pad_hex: str, resp_wire: [u8], bad_req_wire: [u8], bad_ts_wire: [u8]) needs { std.sys.Clock } fails { SsError } {
+priv fn ss_check_2022_tcp(proto: SsProto, psk_b64: str, wrong_psk_b64: str, req_hex: str, pad_hex: str, resp_wire: [u8], bad_req_wire: [u8], bad_ts_wire: [u8]) needs { bcore.Eip93, std.sys.Clock } fails { SsError } {
     let rnd = ss_rand64()
     let rndv = rnd.view_of()
     let addr = ss_addr4_80()
@@ -409,7 +409,7 @@ priv fn ss_check_2022_tcp(proto: SsProto, psk_b64: str, wrong_psk_b64: str, req_
     assert std.bytes.eq(o7.view_of(), expected.view_of())
 }
 
-test "ss2022 tcp vectors aes-128-gcm" {
+test "ss2022 tcp vectors aes-128-gcm" { provide { Eip93Off } {
     provide { std.sys.Clock.Live } {
         let psk = "AAECAwQFBgcICQoLDA0ODw=="
         let wrong = "AQIDBAUGBwgJCgsMDQ4PEA=="
@@ -418,9 +418,9 @@ test "ss2022 tcp vectors aes-128-gcm" {
         let bad_ts = std.enc.hex_decode_vec("404142434445464748494a4b4c4d4e4fb2ccc846e965a2bd6675985da611ffac72d16ed35d9ee9508c175f5347abcdb6aed8ca862092c43f144496e5ec3a7fe2ffabf4674e44ea1577d416e5838fea41")?
         ss_check_2022_tcp(.Ss2022Aes128Gcm, psk, wrong, "000102030405060708090a0b0c0d0e0f35862b4f511b18084f6b4024f70de3332586b3874f7638d356e53a45f263391d3733b618600f4ada9b6af808f41e7691b278c0793c575c9a6120656ac21105d65ca88c8c538f4c0aa99cb598a1a10fcbde404d06fcb9c4bb90efb4aaacc4b50685", "000102030405060708090a0b0c0d0e0f35862b4f511b18084f6b44f36e878c03987a069940133b20cf3e3845f263391d3733b61928784889a18fcc839c4029e919fdfcf65c", resp.view_of(), bad_req.view_of(), bad_ts.view_of())?
     }
-}
+} }
 
-test "ss2022 tcp vectors aes-256-gcm" {
+test "ss2022 tcp vectors aes-256-gcm" { provide { Eip93Off } {
     provide { std.sys.Clock.Live } {
         let psk = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
         let wrong = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA="
@@ -429,9 +429,9 @@ test "ss2022 tcp vectors aes-256-gcm" {
         let bad_ts = std.enc.hex_decode_vec("404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f6874e6d351c385ce3fc5657e74cdd8d6e213ca4c516d9791abe084c67b686072adf59e1ba989c7d388a0338b69d8e84c7c8f42f7b8064c47c0b13e865a9090459229c1c3d5dd4e538fa05f5a1b565078")?
         ss_check_2022_tcp(.Ss2022Aes256Gcm, psk, wrong, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f8ad2318b967481973d90b1fc5c5c8a71632ecda49510a414f786ace1fa7cc37e7221d841f89d228531b82632f214606f51ef384fafbd87193a74a9ca23dd899ea38158f1e3d248d1a3bb19a17278fd3690d2e4e89a4fce0bc6400ce32007809157", "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f8ad2318b967481973d90b560fd49d6a4fa75adda8070116d9de70ce1fa7cc37e7221d840b0f593253df9027fd1a6d03548b04b5b62", resp.view_of(), bad_req.view_of(), bad_ts.view_of())?
     }
-}
+} }
 
-priv fn ss_check_2022_udp(proto: SsProto, psk_b64: str, c0_hex: str, c1_hex: str, s0_wire: [u8], s1_wire: [u8], other_sid_wire: [u8], bad_type_wire: [u8], bad_csid_wire: [u8], bad_ts_wire: [u8], eq_sid_wire: [u8]) needs { std.sys.Clock } fails { SsError } {
+priv fn ss_check_2022_udp(proto: SsProto, psk_b64: str, c0_hex: str, c1_hex: str, s0_wire: [u8], s1_wire: [u8], other_sid_wire: [u8], bad_type_wire: [u8], bad_csid_wire: [u8], bad_ts_wire: [u8], eq_sid_wire: [u8]) needs { bcore.Eip93, std.sys.Clock } fails { SsError } {
     let rnd = ss_rand64()
     let rndv = rnd.view_of()
     let addr = ss_addr4_80()
@@ -559,7 +559,7 @@ priv fn ss_check_2022_udp(proto: SsProto, psk_b64: str, c0_hex: str, c1_hex: str
     assert bad_tag
 }
 
-test "ss2022 udp vectors aes-128-gcm" {
+test "ss2022 udp vectors aes-128-gcm" { provide { Eip93Off } {
     provide { std.sys.Clock.Live } {
         let s0 = std.enc.hex_decode_vec("294ad0a08cfdfe3860bcaafa5932405b326a32e5c3a1c8da942162278b0340f77bbfead206baa4ccb8a231e12c506594f7ce189ebcd053d7e09c475065f7851c4a8dc7b534dcdd6291d0")?
         let s1 = std.enc.hex_decode_vec("53540d926e0db97e8a44d0c49dcfcb8d0355314f4609899b8b4c2871bc1498a3b69313d8c78c5571c9784f707523425d549c3fb6de2da8ae2857263589692d30356a2820a271784280df5125")?
@@ -570,9 +570,9 @@ test "ss2022 udp vectors aes-128-gcm" {
         let eqs = std.enc.hex_decode_vec("9dc28337d6d3b4be380dd72d8e5cc1a5836ef18c3e8d19a6211e3c66eb9cbd24f30b5dfe8058ca39d1806bb25b105413a403e01261f1c96a721fa1")?
         ss_check_2022_udp(.Ss2022Aes128Gcm, "AAECAwQFBgcICQoLDA0ODw==", "9dc28337d6d3b4be380dd72d8e5cc1a5826ef18c3e8d19a6211e3d65e99abb26f45b2d96ef3db2c3210dbb74b94876e55ff4f8f9bed6", "1019c78180555051d98aa1bf0d3dae532c0c93b9da354b1994fdc45a2ac8d4cd5677e3c659f3cdfb1ec1a494f3fefeb4c0cbbdb66202", s0.view_of(), s1.view_of(), other.view_of(), bt.view_of(), bc.view_of(), bts.view_of(), eqs.view_of())?
     }
-}
+} }
 
-test "ss2022 udp vectors aes-256-gcm" {
+test "ss2022 udp vectors aes-256-gcm" { provide { Eip93Off } {
     provide { std.sys.Clock.Live } {
         let s0 = std.enc.hex_decode_vec("95790f8c9379ff6c32c7f4ecf9c723c709bccd193638f3d5a56fdc9cea4f22ddd0ff2cdc9a3cfca3d5b71ba8b1176eb1a2ebd727c59d7d3116365ec9f0e4ee46025134181ca04b805fd0")?
         let s1 = std.enc.hex_decode_vec("e7d369af5cc85d9a7b975e3c10aa440106fed8aa28857180a102f22bdc3a7a84ee516ab13fa18e3028c27cd1e4a8486d8d84d441975808b6519fba83f6dcc5641913326c024a7b7085a59370")?
@@ -583,9 +583,9 @@ test "ss2022 udp vectors aes-256-gcm" {
         let eqs = std.enc.hex_decode_vec("15a77748ec643a1a2a351261464309a7cda0cf3d3a0de0a5d65acc474668dc83dadb50eda0997504972b51077110db9022efc9a5fc92e9fc469dec")?
         ss_check_2022_udp(.Ss2022Aes256Gcm, "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", "15a77748ec643a1a2a351261464309a7cca0cf3d3a0de0a5d65acd44446eda81dd8b2085cffc141d951bef333a73b16d2b9c809add30", "df5b153afc0e6002192ab64dbdfa34c2813b5c5bdf1e09e94209ee765e1519497b4c88464f6524f42e06d74f84f5534233ca6c503f82", s0.view_of(), s1.view_of(), other.view_of(), bt.view_of(), bc.view_of(), bts.view_of(), eqs.view_of())?
     }
-}
+} }
 
-test "ss rand_bytes minimum per consumer" {
+test "ss rand_bytes minimum per consumer" { provide { Eip93Off } {
     provide { std.sys.Clock.Live } {
         let rnd = ss_rand64()
         let rv = rnd.view_of()
@@ -710,9 +710,9 @@ test "ss rand_bytes minimum per consumer" {
         }
         assert short_sid
     }
-}
+} }
 
-test "ss2022 large payload chunking > 16KB" {
+test "ss2022 large payload chunking > 16KB" { provide { Eip93Off } {
     provide { std.sys.Clock.Live } {
         let proto = SsProto.Ss2022Aes128Gcm
         let psk_b64 = "AAECAwQFBgcICQoLDA0ODw=="
@@ -758,4 +758,4 @@ test "ss2022 large payload chunking > 16KB" {
         assert out.len() == 70000u64
         assert std.bytes.eq(out.view_of(), big.view_of())
     }
-}
+} }

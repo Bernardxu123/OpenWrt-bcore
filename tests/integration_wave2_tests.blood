@@ -425,7 +425,7 @@ test "wave2 fixes: servfail encoding and keyed load-balance resolution" {
     assert r0 == r2 && r1 == r3
 }
 
-test "wave2 trojan and socks/http/ss codecs integrate end to end" {
+test "wave2 trojan and socks/http/ss codecs integrate end to end" { provide { Eip93Off } {
     let password = "s3cret"
     let target = TargetAddr { host: .Domain { name: "example.com" }, port: 443u16 }
     let payload_b = std.bytes.of_str("hello")
@@ -476,4 +476,4 @@ test "wave2 trojan and socks/http/ss codecs integrate end to end" {
         let enc = sc.encode(addr_bytes.view_of(), r64)?
         assert enc.len() > addr_bytes.len()
     }
-}
+} }

@@ -1198,7 +1198,7 @@ priv fn start_http_connect(mut st: EventLoopState, mut poll: std.sys.Poller, cli
     start_tcp_proxy_conn(mut st, mut poll, client_fd, move cslot, node, move pm, now_ns)
 }
 
-priv fn start_shadowsocks(mut st: EventLoopState, mut poll: std.sys.Poller, client_fd: i32, move cslot: ConnSlot, node: ProxyNodeConfig, target: TargetAddr, is_socks: bool, now_ns: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio, std.os.Libc } {
+priv fn start_shadowsocks(mut st: EventLoopState, mut poll: std.sys.Poller, client_fd: i32, move cslot: ConnSlot, node: ProxyNodeConfig, target: TargetAddr, is_socks: bool, now_ns: u64) needs { bcore.Eip93, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio, std.os.Libc } {
     let .Some(proto) = parse_ss_cipher(node.cipher) else {
         std.sys.Stdio.eprintln("bcore: unsupported ss cipher: ${node.cipher}")
         fail_client_connect(mut st, mut poll, client_fd, move cslot, is_socks, "HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 0x07u8)
@@ -2436,7 +2436,7 @@ pub fn resolve_dialer_chain(proxies: Map<str, ProxyNodeConfig>, start: str) -> R
     .Ok(chain)
 }
 
-priv fn start_outbound(mut st: EventLoopState, mut poll: std.sys.Poller, client_fd: i32, move cslot: ConnSlot, raw_target: TargetAddr, is_socks: bool, now_ns: u64) needs { std.os.Libc, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
+priv fn start_outbound(mut st: EventLoopState, mut poll: std.sys.Poller, client_fd: i32, move cslot: ConnSlot, raw_target: TargetAddr, is_socks: bool, now_ns: u64) needs { bcore.Eip93, std.os.Libc, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
     let target = resolve_fake_ip_target(st.fake_ip, raw_target)
     let matched = if !cslot.bound_group.is_empty() {
         cslot.bound_group.clone()
@@ -3380,7 +3380,7 @@ priv fn note_proxy_ok(mut st: EventLoopState, pm: ProxyMeta, _now_ns: u64) {
     record_node_alive(mut st.api.health, pm.node_name)
 }
 
-priv fn drain_ws_frames_common(mut st: EventLoopState, mut poll: std.sys.Poller, up_fd: i32, mut uslot: ConnSlot, mut pm: ProxyMeta, mut tls_opt: Option<Tls13Client>, now_ns: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Stdio, std.os.Libc } {
+priv fn drain_ws_frames_common(mut st: EventLoopState, mut poll: std.sys.Poller, up_fd: i32, mut uslot: ConnSlot, mut pm: ProxyMeta, mut tls_opt: Option<Tls13Client>, now_ns: u64) -> bool needs { bcore.Eip93, std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Stdio, std.os.Libc } {
     let client_fd = uslot.peer_fd
     let .Some(cslot) = st.conns.remove(client_fd) else {
         return false
@@ -3660,7 +3660,7 @@ priv fn handle_dns_request_bytes(mut st: EventLoopState, mut poll: std.sys.Polle
     }
 }
 
-priv fn handle_tproxy_udp_event(mut st: EventLoopState, mut poll: std.sys.Poller, tproxy_fd: i32, now_ns: u64) needs { std.os.Libc, TproxyShim, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
+priv fn handle_tproxy_udp_event(mut st: EventLoopState, mut poll: std.sys.Poller, tproxy_fd: i32, now_ns: u64) needs { bcore.Eip93, std.os.Libc, TproxyShim, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
     let meta38: [u8; 38] = [0u8; 38]
     let pbuf: [u8; 2048] = [0u8; 2048]
     loop (n_dg: u32 = 0u32) {
@@ -4464,7 +4464,7 @@ priv fn collect_group_leaves(st: EventLoopState, start_group: str, depth: u64, m
     }
 }
 
-priv fn start_single_probe(mut st: EventLoopState, mut poll: std.sys.Poller, req: ProbeReq, now_ns: u64) needs { std.os.Libc, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
+priv fn start_single_probe(mut st: EventLoopState, mut poll: std.sys.Poller, req: ProbeReq, now_ns: u64) needs { bcore.Eip93, std.os.Libc, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
     let .Some(node) = st.proxies.get_cloned(req.node_name) else {
         notify_probe_result(mut st, mut poll, req.node_name, 0u32, false, now_ns)
         return
@@ -4517,7 +4517,7 @@ priv fn start_single_probe(mut st: EventLoopState, mut poll: std.sys.Poller, req
     }
 }
 
-priv fn pump_probe_queue(mut st: EventLoopState, mut poll: std.sys.Poller, now_ns: u64) needs { std.os.Libc, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
+priv fn pump_probe_queue(mut st: EventLoopState, mut poll: std.sys.Poller, now_ns: u64) needs { bcore.Eip93, std.os.Libc, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
     loop {
         if st.active_probes.len() >= MAX_CONCURRENT_PROBES || st.probe_queue.is_empty() {
             break
@@ -4608,7 +4608,7 @@ priv fn schedule_bg_probes(mut st: EventLoopState, now_ns: u64) {
     }
 }
 
-priv fn poll_active_probes(mut st: EventLoopState, mut poll: std.sys.Poller, now_ns: u64) needs { std.os.Libc, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
+priv fn poll_active_probes(mut st: EventLoopState, mut poll: std.sys.Poller, now_ns: u64) needs { bcore.Eip93, std.os.Libc, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
     let saved = std.mem.replace(mut st.saved_probe_oks, [])
     for pair in move saved {
         let (nm, ms) = pair
@@ -4841,7 +4841,7 @@ priv fn process_tproxy_trojan_io(mut st: EventLoopState, mut poll: std.sys.Polle
     ok_p && uok
 }
 
-priv fn drain_httpupgrade_plain_common(mut st: EventLoopState, mut poll: std.sys.Poller, up_fd: i32, mut uslot: ConnSlot, mut pm: ProxyMeta, now_ns: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.os.Libc } {
+priv fn drain_httpupgrade_plain_common(mut st: EventLoopState, mut poll: std.sys.Poller, up_fd: i32, mut uslot: ConnSlot, mut pm: ProxyMeta, now_ns: u64) -> bool needs { bcore.Eip93, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.os.Libc } {
     let client_fd = uslot.peer_fd
     let .Some(cslot) = st.conns.remove(client_fd) else {
         return false
@@ -5074,7 +5074,7 @@ priv fn has_active_async_dns(st: EventLoopState) -> bool {
     false
 }
 
-priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd: i32, readable: bool, writable: bool, dead: bool, now_ns: u64) needs { std.os.Libc, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
+priv fn handle_client_event(mut st: EventLoopState, mut poll: std.sys.Poller, fd: i32, readable: bool, writable: bool, dead: bool, now_ns: u64) needs { bcore.Eip93, std.os.Libc, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
     let .Some(slot) = st.conns.remove(fd) else { return }
     slot.last_active_ns = now_ns
     if dead && !readable && !writable {
@@ -7933,7 +7933,7 @@ priv fn maintenance_sweep(mut st: EventLoopState, mut poll: std.sys.Poller, now_
     }
 }
 
-priv fn accept_redir(mut st: EventLoopState, mut poll: std.sys.Poller, listener_fd: i32, now_ns: u64) needs { std.os.Libc, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
+priv fn accept_redir(mut st: EventLoopState, mut poll: std.sys.Poller, listener_fd: i32, now_ns: u64) needs { bcore.Eip93, std.os.Libc, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
     loop {
         let l = std.os.from_raw(listener_fd)
         let next: Option<std.os.Fd> = try {
@@ -7970,7 +7970,7 @@ priv fn accept_redir(mut st: EventLoopState, mut poll: std.sys.Poller, listener_
     }
 }
 
-pub fn run_event_loop(mut st: EventLoopState, api_fd: i32, mixed_fd: i32, dns_udp_fd: i32, dns_tcp_fd: i32, redir_fd: i32, tproxy_fd: i32) -> std.sys.IoError needs { std.os.Libc, TproxyShim, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
+pub fn run_event_loop(mut st: EventLoopState, api_fd: i32, mixed_fd: i32, dns_udp_fd: i32, dns_tcp_fd: i32, redir_fd: i32, tproxy_fd: i32) -> std.sys.IoError needs { bcore.Eip93, std.os.Libc, TproxyShim, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
     let poll = try { std.sys.Poll.open()? } catch { err => return err }
     if api_fd >= 0 {
         let _ = watch_fd(mut poll, api_fd, API_LISTENER_TOKEN, std.sys.Interest.of(.Readable))

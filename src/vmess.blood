@@ -532,7 +532,7 @@ pub fn VmessSession.open_resp_header(mut s: VmessSession, mut rx: std.bytes.Byte
     true
 }
 
-pub fn VmessSession.seal_chunk(mut s: VmessSession, plain: [u8], mut out: std.bytes.Bytes) fails { VmessError } {
+pub fn VmessSession.seal_chunk(mut s: VmessSession, plain: [u8], mut out: std.bytes.Bytes) needs { Eip93 } fails { VmessError } {
     loop (off: u64 = 0u64) {
         if off >= plain.len {
             break
@@ -549,7 +549,9 @@ pub fn VmessSession.seal_chunk(mut s: VmessSession, plain: [u8], mut out: std.by
                 let nonce = vmess_chunk_nonce(s.req_iv, s.tx_count)
                 s.tx_count = s.tx_count.wrapping_add(1u16)
                 out.push_u16_be((n + 16u64).to_u16())
-                if s.tx_aead is .Some(ak) {
+                if Eip93.seal(s.req_key, nonce, [], part) is .Some(hw) {
+                    out.push_bytes(hw.view_of())
+                } else if s.tx_aead is .Some(ak) {
                     try {
                         ak.seal(nonce, [], part, mut out)?
                     } catch {
@@ -610,7 +612,7 @@ pub fn VmessSession.seal_eof(mut s: VmessSession, mut out: std.bytes.Bytes) fail
     }
 }
 
-pub fn VmessSession.open_chunks(mut s: VmessSession, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes) -> bool fails { VmessError } {
+pub fn VmessSession.open_chunks(mut s: VmessSession, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes) -> bool needs { Eip93 } fails { VmessError } {
     loop {
         if !s.has_pending_len {
             let rv = rx.view_of()
@@ -645,7 +647,9 @@ pub fn VmessSession.open_chunks(mut s: VmessSession, mut rx: std.bytes.Bytes, mu
                 let nonce = vmess_chunk_nonce(s.resp_iv, s.rx_count)
                 s.rx_count = s.rx_count.wrapping_add(1u16)
                 let before = out.len()
-                if s.rx_aead is .Some(ak) {
+                if Eip93.open(s.resp_key, nonce, [], rv2[0..clen]) is .Some(hw) {
+                    out.push_bytes(hw.view_of())
+                } else if s.rx_aead is .Some(ak) {
                     try {
                         ak.open(nonce, [], rv2[0..clen], mut out)?
                     } catch {

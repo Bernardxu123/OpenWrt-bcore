@@ -1,0 +1,56 @@
+namespace bcore
+
+pub const EIP93_GCM_MIN_BYTES: u64 = 8192u64
+
+pub shareable extern service Eip93Shim {
+    fn available() -> i32 = "bcore_eip93_available";
+    fn seal(key: [u8], nonce: [u8], aad: [u8], plain: [u8], mut out: [u8]) -> i32 = "bcore_eip93_gcm_seal";
+    fn open(key: [u8], nonce: [u8], aad: [u8], sealed: [u8], mut out: [u8]) -> i32 = "bcore_eip93_gcm_open";
+}
+
+pub service Eip93 {
+    fn seal(key: [u8], nonce: [u8; 12], aad: [u8], plain: [u8]) -> Option<Vec<u8>>
+    fn open(key: [u8], nonce: [u8; 12], aad: [u8], sealed: [u8]) -> Option<Vec<u8>>
+}
+
+pub layer Eip93Off: Eip93 {
+    fn seal(key: [u8], nonce: [u8; 12], aad: [u8], plain: [u8]) -> Option<Vec<u8>> {
+        .None
+    }
+    fn open(key: [u8], nonce: [u8; 12], aad: [u8], sealed: [u8]) -> Option<Vec<u8>> {
+        .None
+    }
+}
+
+pub layer Eip93Linux: Eip93 needs { Eip93Shim } {
+    fn seal(key: [u8], nonce: [u8; 12], aad: [u8], plain: [u8]) -> Option<Vec<u8>> {
+        if !std.os.linux() || plain.len < EIP93_GCM_MIN_BYTES {
+            return .None
+        }
+        if Eip93Shim.available() == 0 {
+            return .None
+        }
+        let n = plain.len + 16u64
+        let out = std.bytes.Bytes.zeroed(n)
+        let r = Eip93Shim.seal(key, nonce, aad, plain, mut out.slice_mut(0u64, n))
+        if r == 1 {
+            return .Some(out.into_vec())
+        }
+        .None
+    }
+    fn open(key: [u8], nonce: [u8; 12], aad: [u8], sealed: [u8]) -> Option<Vec<u8>> {
+        if !std.os.linux() || sealed.len < EIP93_GCM_MIN_BYTES + 16u64 {
+            return .None
+        }
+        if Eip93Shim.available() == 0 {
+            return .None
+        }
+        let n = sealed.len - 16u64
+        let out = std.bytes.Bytes.zeroed(n)
+        let r = Eip93Shim.open(key, nonce, aad, sealed, mut out.slice_mut(0u64, n))
+        if r == 1 {
+            return .Some(out.into_vec())
+        }
+        .None
+    }
+}

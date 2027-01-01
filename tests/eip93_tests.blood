@@ -1,0 +1,36 @@
+namespace bcore
+
+test "eip93 min threshold and off layer never engages" {
+    assert EIP93_GCM_MIN_BYTES == 8192u64
+    let key: [u8; 16] = [0x11u8; 16]
+    let nonce: [u8; 12] = [0x33u8; 12]
+    let plain = std.bytes.Bytes.zeroed(EIP93_GCM_MIN_BYTES)
+    provide { Eip93Off } {
+        assert Eip93.seal(key, nonce, [], plain.view_of()) is .None
+        let sealed = std.bytes.Bytes.zeroed(EIP93_GCM_MIN_BYTES + 16u64)
+        assert Eip93.open(key, nonce, [], sealed.view_of()) is .None
+    }
+}
+
+test "eip93 linux layer declines below threshold" {
+    let key: [u8; 16] = [0x11u8; 16]
+    let nonce: [u8; 12] = [0x33u8; 12]
+    let plain = std.bytes.Bytes.zeroed(4096u64)
+    provide { Eip93Linux, Eip93Shim } {
+        assert Eip93.seal(key, nonce, [], plain.view_of()) is .None
+        assert Eip93.open(key, nonce, [], plain.view_of()) is .None
+    }
+}
+
+test "eip93 linux layer returns none when shim unavailable" {
+    let key: [u8; 16] = [0x11u8; 16]
+    let nonce: [u8; 12] = [0x33u8; 12]
+    let plain = std.bytes.Bytes.zeroed(EIP93_GCM_MIN_BYTES)
+    provide { Eip93Linux, Eip93Shim } {
+        if Eip93Shim.available() == 0 {
+            assert Eip93.seal(key, nonce, [], plain.view_of()) is .None
+            let sealed = std.bytes.Bytes.zeroed(EIP93_GCM_MIN_BYTES + 16u64)
+            assert Eip93.open(key, nonce, [], sealed.view_of()) is .None
+        }
+    }
+}

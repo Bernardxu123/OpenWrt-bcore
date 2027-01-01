@@ -551,7 +551,9 @@ pub fn main() -> u8 {
         sync_provider_summaries(mut st)
         let err = provide { std.os.Libc } {
             provide { TproxyShim } {
-                run_event_loop(mut st, api_fd, mixed_fd, dns_udp_fd, dns_tcp_fd, redir_fd, tproxy_fd)
+                provide { Eip93Linux, Eip93Shim } {
+                    run_event_loop(mut st, api_fd, mixed_fd, dns_udp_fd, dns_tcp_fd, redir_fd, tproxy_fd)
+                }
             }
         }
         st.rng.wipe()
