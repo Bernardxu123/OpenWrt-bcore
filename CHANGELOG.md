@@ -2,6 +2,20 @@
 
 本文件记录 OpenWrt-bcore（bcore）的公开版本变更。版本号与 `bcore -v` / API `/version` 的对应关系见各版本说明。
 
+## [0.2.5] - 2027-01-01
+
+版本标识：`bcore-0.2.5`（`bcore -v` 输出 `Mihomo Meta bcore-0.2.5`；`/version` 返回 `bcore-0.2.5`）。
+
+- **Blood `0.0.30` 工具链**：依赖锁同步至 `v0.0.30`，`blood test` **230/230** 全绿（224 项原有测试 + 6 项 EIP93 护栏回归测试）。
+- **EIP93 Path B 实测选型与窗口**：三方同机对照后保留 AF_ALG `skcipher ctr(aes-eip93)` + 用户态查表 GHASH（Path B），相对 bcore 软件 `std.crypto` 在 8–64 KiB 实测加速 **1.47–1.76×**；启用窗口定为 **`[8192, 131072]` B**（`[8 KiB, 128 KiB]`，AAD ≤256 B）。官方 AF_ALG `aead`（`gcm_base`）方案在所有尺寸慢于 Path B 约 1.6–2×，已弃用；小包、ChaCha20-Poly1305、Tsubasa 保持纯软件。
+- **5 项生产护栏与熔断**：op fd `SO_RCVTIMEO`/`SO_SNDTIMEO` 1s 超时防 DMA 挂死；全局 op fd 上限 128 且 `accept4` 后立即关闭 tfm fd；启动三步自检（加密、解密、篡改 tag 必须认证失败）；区分认证失败（不降级）与 I/O/超时异常（永久回退软件）；`BCORE_EIP93=off`（兼容 `MIHOMO_EIP93=off`）强制熔断、设备树门控与敏感缓冲清零。
+- **体积**：ARM64 stripped 静态产物 **`2,968,096 B`（约 2.83 MiB）**。
+
+### 验证
+
+- `blood check --all-errors` 通过；`BLOOD_NO_VERDICT_CACHE=1 blood test` **230/230** 通过。
+- ARM64 静态构建审计：`PT_INTERP`/`DT_NEEDED` 均无；禁用 ARMv8.2+/LSE/dot 指令数 = **0**。
+
 ## [0.2.4] - 2027-01-01
 
 版本标识：`bcore-0.2.4`（`bcore -v` 输出 `Mihomo Meta bcore-0.2.4`；`/version` 返回 `bcore-0.2.4`）。
