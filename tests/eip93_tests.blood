@@ -160,6 +160,51 @@ test "eip93 selftest failure and connect failure keep hardware off" {
     }
 }
 
+test "eip93 roundtrip matches std.crypto at non-aligned lengths" {
+    let key: [u8; 16] = [0x2bu8; 16]
+    let nonce: [u8; 12] = [0x56u8; 12]
+    let aad: [u8; 16] = [0x7cu8; 16]
+    provide { Eip93Test } {
+        assert Eip93Test.reset() == 1
+        assert Eip93Test.platform(1) == 1
+        for n in [8193u64, 10000u64, 16383u64, 65535u64] {
+            let plain = std.bytes.Bytes.zeroed(n)
+            let ref = std.bytes.Bytes.with_capacity(n + 16u64)
+            std.crypto.aes_gcm_seal(key, nonce, aad, plain.view_of(), mut ref)?
+            provide { Eip93Linux, Eip93Shim } {
+                let sealed = Eip93.seal(key, nonce, aad, plain.view_of())
+                assert sealed is .Some(_)
+                let s = sealed ?? []
+                assert s.len() == ref.len() && s.view_of() == ref.view_of()
+                let opened = Eip93.open(key, nonce, aad, ref.view_of())
+                assert opened is .Some(_)
+                let p = opened ?? []
+                assert p.len() == plain.len() && p.view_of() == plain.view_of()
+            }
+        }
+        assert Eip93Test.reset() == 1
+    }
+}
+
+test "eip93 transient connect failure stays retryable" {
+    let key: [u8; 16] = [0x17u8; 16]
+    let nonce: [u8; 12] = [0x7au8; 12]
+    let plain = std.bytes.Bytes.zeroed(8192u64)
+    provide { Eip93Test } {
+        assert Eip93Test.reset() == 1
+        assert Eip93Test.platform(1) == 1
+        provide { Eip93Linux, Eip93Shim } {
+            assert Eip93Test.fault(4) == 1
+            assert Eip93.seal(key, nonce, [], plain.view_of()) is .None
+            assert Eip93Shim.available() == 0
+            assert Eip93Test.fault(0) == 1
+            assert Eip93Shim.available() == 1
+            assert Eip93.seal(key, nonce, [], plain.view_of()) is .Some(_)
+        }
+        assert Eip93Test.reset() == 1
+    }
+}
+
 test "eip93 env kill switches disable hardware" {
     let key: [u8; 16] = [0x16u8; 16]
     let nonce: [u8; 12] = [0x79u8; 12]

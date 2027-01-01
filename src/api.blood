@@ -1,6 +1,6 @@
 namespace bcore
 
-pub const CORE_VERSION: str = "bcore-0.2.5"
+pub const CORE_VERSION: str = "bcore-0.2.6"
 
 pub struct ConnSummary {
     pub id: u64

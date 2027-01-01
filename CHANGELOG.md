@@ -2,6 +2,25 @@
 
 本文件记录 OpenWrt-bcore（bcore）的公开版本变更。版本号与 `bcore -v` / API `/version` 的对应关系见各版本说明。
 
+## [0.2.6] - 2027-01-01
+
+版本标识：`bcore-0.2.6`（`bcore -v` 输出 `Mihomo Meta bcore-0.2.6`；`/version` 返回 `bcore-0.2.6`）。
+
+本版为 `0.2.5` 的生产健壮性修订版，聚焦 EIP93 在瞬时资源压力与信号中断下的行为修正，不改变协议与数据面。
+
+- **瞬时资源错误不再永久禁用 EIP93**：`socket`/`bind`/`accept4`/`setsockopt` 或自检阶段的 `EINTR`/`EAGAIN`/`ENOMEM`/`ENFILE`/`EMFILE`/`ENOBUFS` 现在只让本次调用回退软件（自检最多重试 3 次），不再触发 `e93_disable_all()` 永久关闭硬件；只有 `ENOENT`/`EIO`/`ETIMEDOUT`/`EINVAL` 等确定性错误才永久熔断。
+- **`EINTR` 重试**：`accept4`、`sendmsg`、`read` 遇 `EINTR` 自动重试，不再误判为 I/O 故障。
+- **恒定时间 tag 比较**：GCM tag 比对改为 `e93_ct_eq16()` 恒定时间实现。
+- **并发上限口径对齐**：`E93_MAX_OP_FDS` 与槽位表一致为 32（原 128 为死代码）。
+- **小优化**：`seal`/`open` 复用槽位预展开的 key schedule，不再每次重算；设备树路径读取 0 字节时回落到下一路径。
+- **新增 2 项回归测试**：非对齐长度（8193 / 10000 / 16383 / 65535）与 `std.crypto` 逐字节一致；瞬时连接失败保持可重试。测试总数 **232**。
+- **体积**：ARM64 stripped 静态产物 **`2,968,616 B`（约 2.83 MiB）**。
+
+### 验证
+
+- `blood check --all-errors` 通过；`BLOOD_NO_VERDICT_CACHE=1 blood test` **232/232** 通过。
+- ARM64 静态构建审计：`PT_INTERP`/`DT_NEEDED` 均无；禁用 ARMv8.2+/LSE/dot 指令数 = **0**；stripped sha256 `0ff762d2e04d9445383e0ffff1e7fa9140ece8c36d76e4bf78d5faf7ba11590c`。
+
 ## [0.2.5] - 2027-01-01
 
 版本标识：`bcore-0.2.5`（`bcore -v` 输出 `Mihomo Meta bcore-0.2.5`；`/version` 返回 `bcore-0.2.5`）。
