@@ -272,7 +272,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         let cli = parse_cli_args(std.os.args().view_of())
         if cli.show_version {
-            std.sys.Stdio.write_out("Mihomo Meta bcore-0.2.6\n") ?? ()
+            std.sys.Stdio.write_out("Mihomo Meta bcore-0.2.7\n") ?? ()
             return 0u8
         }
         if !cli.probe_tls.is_empty() {

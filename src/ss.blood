@@ -270,9 +270,13 @@ priv fn ss_aead_open(p: SsProto, key: [u8], nonce: [u8; 12], sealed: [u8], mut o
         fail .Truncated
     }
     if p != .AeadChaCha20IetfPoly1305 {
-        if Eip93.open(key, nonce, [], sealed) is .Some(hw) {
-            out.push_bytes(hw.view_of())
-            return
+        match Eip93.open_ex(key, nonce, [], sealed) {
+            .Plain(hw) => {
+                out.push_bytes(hw.view_of())
+                return
+            },
+            .AuthFail => fail .BadTag,
+            .Fallback => {},
         }
     }
     let mark = out.len()

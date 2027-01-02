@@ -2,6 +2,25 @@
 
 本文件记录 OpenWrt-bcore（bcore）的公开版本变更。版本号与 `bcore -v` / API `/version` 的对应关系见各版本说明。
 
+## [0.2.7] - 2027-01-02
+
+版本标识：`bcore-0.2.7`（`bcore -v` 输出 `Mihomo Meta bcore-0.2.7`；`/version` 返回 `bcore-0.2.7`）。
+
+本版为 EIP93 后端升级与两处实虫修复（#14395 固件作者审查意见），协议与数据面不变。
+
+- **后端升级为 Path D**：`AF_ALG aead` 绑定 `gcm_base(ctr(aes-eip93),ghash-neon)`（双 iovec 分离 AAD 与 payload 零拷贝提交）；本机 HG5585F-CT（QWRT R26.12.27 / 5.4.302）实测 16 KiB AES-256-GCM 加密 297 µs（431–445 Mbps）较 v0.2.6 Path B 376 µs 快约 21%，解密同向提升约 20%；不支持 `ghash-neon` 的固件按 NEON → `ctr(aes-eip93)` Path B → `ghash-generic` 运行时自动回落，再落纯软件自检门控。
+- **窗口下限 8 KiB → 4 KiB**（`EIP93_GCM_MIN_BYTES=4096`），上限保持 128 KiB 可调；op fd 显式设置 `SO_SNDBUF`/`SO_RCVBUF=262144`（回读 524288）覆盖最大窗口；`read` 严格按预期输出长度（BSP 对超额缓冲的 aead read 会阻塞），短写/错长立即丢弃该次并关闭重建 op fd，绝不拆分单条 AEAD 消息。
+- **槽位淘汰死代码修复**：`e93_new_slot` 先选空闲槽，32 槽全满时按 LRU 淘汰最旧槽并重建连接（evictions 计数），第 33/34/40 个不同 key 均命中硬件，`E93_MAX_OP_FDS` 上限保守不变。
+- **错误分层**：C shim/Blood 层区分 `OK` / `AUTH_FAIL`（`EBADMSG` → `Eip93Open.AuthFail`，SS 直接 `.BadTag`、VMess 直接 `.BadAuth`，不再回退软件重算）/ `TRANSIENT_FALLBACK`（单槽瞬时错误只关闭该槽 op fd 本次回退软件并计数，连续 4 次失败才熔断 `e93_disable_all`）。
+- **新增 5 项回归测试**：32 槽淘汰 40 key 往返、被淘汰 key 复得后往返一致、篡改 tag 直接 AuthFail、单槽故障仅本次降级且下一调用自动重建、连续故障断路器熔断；测试总数 **238**。
+- **实机压测（路由器 /tmp 隔离）**：4K–128K AES-128/256 加解密与 `std.crypto` 逐字节一致；200 轮 128 KiB 往返 1.09 s；40 key × 8 轮 11 次淘汰全部通过；4 进程并发 128 KiB 无失败。
+
+### 验证
+
+- `blood check --all-errors` 通过；`BLOOD_NO_VERDICT_CACHE=1 blood test` **238/238** 通过。
+- ARM64 静态构建审计：`PT_INTERP`/`DT_NEEDED` 均无；禁用 ARMv8.2+/LSE/dot 指令数 = **0**；stripped sha256 `e7c33ca11ea441842e0a3f797e7aa377b64347aaa72e6b89e274bf15e17b71be`。
+- 主路由 `/usr/libexec/mihomo`、`/root/mihomo.bak-*`、配置与两台 VPS 零触碰；`/tmp` 探针已清干净。
+
 ## [0.2.6] - 2027-01-01
 
 版本标识：`bcore-0.2.6`（`bcore -v` 输出 `Mihomo Meta bcore-0.2.6`；`/version` 返回 `bcore-0.2.6`）。

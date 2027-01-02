@@ -647,8 +647,11 @@ pub fn VmessSession.open_chunks(mut s: VmessSession, mut rx: std.bytes.Bytes, mu
                 let nonce = vmess_chunk_nonce(s.resp_iv, s.rx_count)
                 s.rx_count = s.rx_count.wrapping_add(1u16)
                 let before = out.len()
-                if Eip93.open(s.resp_key, nonce, [], rv2[0..clen]) is .Some(hw) {
+                let hw_open = Eip93.open_ex(s.resp_key, nonce, [], rv2[0..clen])
+                if hw_open is .Plain(hw) {
                     out.push_bytes(hw.view_of())
+                } else if hw_open is .AuthFail {
+                    fail .BadAuth
                 } else if s.rx_aead is .Some(ak) {
                     try {
                         ak.open(nonce, [], rv2[0..clen], mut out)?

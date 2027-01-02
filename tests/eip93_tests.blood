@@ -1,7 +1,7 @@
 namespace bcore
 
 test "eip93 min threshold and off layer never engages" {
-    assert EIP93_GCM_MIN_BYTES == 8192u64
+    assert EIP93_GCM_MIN_BYTES == 4096u64
     let key: [u8; 16] = [0x11u8; 16]
     let nonce: [u8; 12] = [0x33u8; 12]
     let plain = std.bytes.Bytes.zeroed(EIP93_GCM_MIN_BYTES)
@@ -36,7 +36,7 @@ test "eip93 linux layer returns none when shim unavailable" {
 }
 
 test "eip93 window bounds and aad limits" {
-    assert EIP93_GCM_MIN_BYTES == 8192u64
+    assert EIP93_GCM_MIN_BYTES == 4096u64
     assert EIP93_GCM_MAX_BYTES == 131072u64
     assert EIP93_MAX_AAD_BYTES == 256u64
     let key: [u8; 16] = [0x11u8; 16]
@@ -46,7 +46,7 @@ test "eip93 window bounds and aad limits" {
         assert Eip93Test.platform(1) == 1
         provide { Eip93Linux, Eip93Shim } {
             assert Eip93Shim.available() == 1
-            let below = std.bytes.Bytes.zeroed(8191u64)
+            let below = std.bytes.Bytes.zeroed(4095u64)
             assert Eip93.seal(key, nonce, [], below.view_of()) is .None
             let above = std.bytes.Bytes.zeroed(131073u64)
             assert Eip93.seal(key, nonce, [], above.view_of()) is .None
@@ -96,7 +96,7 @@ test "eip93 roundtrip matches std.crypto at bounds" {
     }
 }
 
-test "eip93 tampered tag rejected without disabling hardware" {
+test "eip93 tampered tag rejected as auth fail without disabling hardware" {
     let key: [u8; 32] = [0x3cu8; 32]
     let nonce: [u8; 12] = [0x66u8; 12]
     let plain = std.bytes.Bytes.zeroed(8192u64)
@@ -110,16 +110,93 @@ test "eip93 tampered tag rejected without disabling hardware" {
             let mutbad = std.bytes.Bytes.with_capacity(good.len())
             mutbad.push_byte(good.slice(0u64, 1u64)[0] ^ 0x01u8)
             mutbad.push_bytes(good.slice(1u64, good.len()))
+            assert Eip93.open_ex(key, nonce, [], mutbad.view_of()) is .AuthFail
             assert Eip93.open(key, nonce, [], mutbad.view_of()) is .None
             assert Eip93Shim.available() == 1
             let again = Eip93.seal(key, nonce, [], plain.view_of())
             assert again is .Some(_)
+            let again_open = Eip93.open_ex(key, nonce, [], good.view_of())
+            assert again_open is .Plain(_)
         }
         assert Eip93Test.reset() == 1
     }
 }
 
-test "eip93 io fault permanently disables hardware" {
+test "eip93 slot eviction serves more than 32 distinct keys" {
+    let nonce: [u8; 12] = [0x71u8; 12]
+    let plain = std.bytes.Bytes.zeroed(8192u64)
+    provide { Eip93Test } {
+        assert Eip93Test.reset() == 1
+        assert Eip93Test.platform(1) == 1
+        provide { Eip93Linux, Eip93Shim } {
+            for i in 0..40u64 {
+                let key: [u8; 32] = [0u8; 32]
+                key[0] = i.to_u8()
+                key[1] = (i * 7u64 + 3u64).to_u8()
+                let sealed = Eip93.seal(key, nonce, [], plain.view_of())
+                assert sealed is .Some(_)
+                let s = sealed ?? []
+                let opened = Eip93.open_ex(key, nonce, [], s.view_of())
+                assert opened is .Plain(_)
+                let p = match opened { .Plain(v) => v, _ => [] }
+                assert p.view_of() == plain.view_of()
+            }
+            assert Eip93Test.stat(5) >= 8
+            assert Eip93Shim.available() == 1
+        }
+        assert Eip93Test.reset() == 1
+    }
+}
+
+test "eip93 expired key still roundtrips after eviction" {
+    let nonce: [u8; 12] = [0x73u8; 12]
+    let plain = std.bytes.Bytes.zeroed(8192u64)
+    provide { Eip93Test } {
+        assert Eip93Test.reset() == 1
+        assert Eip93Test.platform(1) == 1
+        provide { Eip93Linux, Eip93Shim } {
+            let k0: [u8; 16] = [0x22u8; 16]
+            let first = Eip93.seal(k0, nonce, [], plain.view_of())
+            assert first is .Some(_)
+            for i in 1..40u64 {
+                let key: [u8; 16] = [0u8; 16]
+                key[0] = i.to_u8()
+                assert Eip93.seal(key, nonce, [], plain.view_of()) is .Some(_)
+            }
+            let again = Eip93.seal(k0, nonce, [], plain.view_of())
+            assert again is .Some(_)
+            let a = first ?? []
+            let b = again ?? []
+            assert a.view_of() == b.view_of()
+        }
+        assert Eip93Test.reset() == 1
+    }
+}
+
+test "eip93 self-admitting selftest failure keeps hardware off" {
+    let key: [u8; 16] = [0x18u8; 16]
+    let nonce: [u8; 12] = [0x7bu8; 12]
+    let plain = std.bytes.Bytes.zeroed(8192u64)
+    provide { Eip93Test } {
+        assert Eip93Test.reset() == 1
+        assert Eip93Test.platform(1) == 1
+        provide { Eip93Linux, Eip93Shim } {
+            assert Eip93Test.fault(2) == 1
+            assert Eip93Shim.available() == 0
+            assert Eip93.seal(key, nonce, [], plain.view_of()) is .None
+        }
+        assert Eip93Test.reset() == 1
+        assert Eip93Test.platform(1) == 1
+        provide { Eip93Linux, Eip93Shim } {
+            assert Eip93Test.fault(2) == 1
+            assert Eip93Shim.available() == 0
+            assert Eip93.open_ex(key, nonce, [], plain.view_of()) is .Fallback
+        }
+        assert Eip93Test.reset() == 1
+    }
+}
+
+test "eip93 single io fault falls back for one call and keeps hardware alive" {
     let key: [u8; 16] = [0x14u8; 16]
     let nonce: [u8; 12] = [0x77u8; 12]
     let plain = std.bytes.Bytes.zeroed(8192u64)
@@ -131,6 +208,26 @@ test "eip93 io fault permanently disables hardware" {
             assert Eip93Test.fault(1) == 1
             assert Eip93.seal(key, nonce, [], plain.view_of()) is .None
             assert Eip93Test.fault(0) == 1
+            assert Eip93Shim.available() == 1
+            assert Eip93.seal(key, nonce, [], plain.view_of()) is .Some(_)
+        }
+        assert Eip93Test.reset() == 1
+    }
+}
+
+test "eip93 consecutive io faults trip backoff breaker" {
+    let key: [u8; 16] = [0x14u8; 16]
+    let nonce: [u8; 12] = [0x77u8; 12]
+    let plain = std.bytes.Bytes.zeroed(8192u64)
+    provide { Eip93Test } {
+        assert Eip93Test.reset() == 1
+        assert Eip93Test.platform(1) == 1
+        provide { Eip93Linux, Eip93Shim } {
+            assert Eip93Shim.available() == 1
+            assert Eip93Test.fault(1) == 1
+            for n in 0..4 {
+                assert Eip93.seal(key, nonce, [], plain.view_of()) is .None
+            }
             assert Eip93Shim.available() == 0
             assert Eip93.seal(key, nonce, [], plain.view_of()) is .None
         }
@@ -223,6 +320,55 @@ test "eip93 env kill switches disable hardware" {
         assert Eip93Test.platform(1) == 1
         provide { Eip93Linux, Eip93Shim } {
             assert Eip93Shim.available() == 1
+        }
+        assert Eip93Test.reset() == 1
+    }
+}
+
+test "eip93 single corrupt slot rebuilds on next call" {
+    let key: [u8; 16] = [0x1au8; 16]
+    let nonce: [u8; 12] = [0x7cu8; 12]
+    let plain = std.bytes.Bytes.zeroed(4096u64)
+    provide { Eip93Test } {
+        assert Eip93Test.reset() == 1
+        assert Eip93Test.platform(1) == 1
+        provide { Eip93Linux, Eip93Shim } {
+            assert Eip93Shim.available() == 1
+            let ok1 = Eip93.seal(key, nonce, [], plain.view_of())
+            assert ok1 is .Some(_)
+            assert Eip93Test.fault(1) == 1
+            assert Eip93.seal(key, nonce, [], plain.view_of()) is .None
+            assert Eip93Test.fault(0) == 1
+            let ok2 = Eip93.seal(key, nonce, [], plain.view_of())
+            assert ok2 is .Some(_)
+            let a = ok1 ?? []
+            let b = ok2 ?? []
+            assert a.view_of() == b.view_of()
+            assert Eip93Test.stat(4) == 1
+        }
+        assert Eip93Test.reset() == 1
+    }
+}
+
+test "eip93 max window roundtrip matches std.crypto" {
+    let key: [u8; 32] = [0x5du8; 32]
+    let nonce: [u8; 12] = [0x2fu8; 12]
+    let aad: [u8; 256] = [0x6eu8; 256]
+    let plain = std.bytes.Bytes.zeroed(131072u64)
+    let ref = std.bytes.Bytes.with_capacity(131072u64 + 16u64)
+    std.crypto.aes_gcm_seal(key, nonce, aad, plain.view_of(), mut ref)?
+    provide { Eip93Test } {
+        assert Eip93Test.reset() == 1
+        assert Eip93Test.platform(1) == 1
+        provide { Eip93Linux, Eip93Shim } {
+            let sealed = Eip93.seal(key, nonce, aad, plain.view_of())
+            assert sealed is .Some(_)
+            let s = sealed ?? []
+            assert s.len() == ref.len() && s.view_of() == ref.view_of()
+            let opened = Eip93.open_ex(key, nonce, aad, ref.view_of())
+            assert opened is .Plain(_)
+            let p = match opened { .Plain(v) => v, _ => [] }
+            assert p.len() == plain.len() && p.view_of() == plain.view_of()
         }
         assert Eip93Test.reset() == 1
     }

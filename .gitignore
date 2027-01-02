@@ -12,3 +12,4 @@ sysroot-arm64/
 *.dll
 /blood_core
 bcore-aarch64-linux-musl
+.probe/

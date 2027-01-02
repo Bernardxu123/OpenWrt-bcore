@@ -14,11 +14,21 @@
 #define E93_CONN_TRANSIENT 0
 #define E93_CONN_FATAL (-1)
 
-#define E93_WINDOW_MIN 8192u
+#define E93_WINDOW_MIN 4096u
 #define E93_WINDOW_MAX 131072u
 #define E93_MAX_AAD 256u
 #define E93_SLOTS 32
 #define E93_MAX_OP_FDS E93_SLOTS
+#define E93_BUF_BYTES 262144
+#define E93_CONSECUTIVE_FAIL_LIMIT 4
+
+#define E93_EXH_AUTH_FAIL (-1)
+#define E93_EXH_FAIL (-2)
+
+#define E93_BACKEND_NONE 0
+#define E93_BACKEND_AEAD_NEON 1
+#define E93_BACKEND_AEAD_GENERIC 2
+#define E93_BACKEND_CTR 3
 
 struct e93_slot {
     int used;
@@ -28,16 +38,24 @@ struct e93_slot {
     uint32_t rk[60];
     size_t nr;
     uint64_t tab[32][16][2];
+    uint64_t lru;
 };
 
 static struct e93_slot e93_slots[E93_SLOTS];
-static int e93_next_slot = 0;
+static uint64_t e93_lru_clock = 0;
 static int e93_active_fds = 0;
 static int e93_state = 0;
 static int e93_test_fault = 0;
 static int e93_test_platform = 0;
 static int e93_last_conn = E93_CONN_OK;
 static int e93_init_transient_fails = 0;
+static int e93_backend = E93_BACKEND_NONE;
+static int e93_consecutive_fail = 0;
+static int e93_auth_fails = 0;
+static int e93_transient_fails = 0;
+static int e93_evictions = 0;
+static uint8_t *e93_io_buf = NULL;
+static size_t e93_io_buf_cap = 0;
 
 static void e93_zeroize(void *p, size_t n) {
     volatile uint8_t *v = (volatile uint8_t *)p;
@@ -221,6 +239,7 @@ static int e93_sw_ctr(struct e93_slot *s, const uint8_t *iv16, const uint8_t *in
     return E93_OK;
 }
 
+
 #if defined(__linux__)
 
 #include <sys/socket.h>
@@ -234,15 +253,28 @@ static int e93_sw_ctr(struct e93_slot *s, const uint8_t *iv16, const uint8_t *in
 #define E93_ALG_SET_KEY 1
 #define E93_ALG_SET_IV 2
 #define E93_ALG_SET_OP 3
+#define E93_ALG_SET_AEAD_ASSOCLEN 4
+#define E93_ALG_SET_AEAD_AUTHSIZE 5
 #define E93_ALG_OP_ENCRYPT 1
-
+#define E93_ALG_OP_DECRYPT 0
 struct e93_sockaddr_alg {
-    uint16_t sal_family;
-    uint8_t sal_type[14];
-    uint32_t sal_feat;
-    uint32_t sal_mask;
-    char sal_name[64];
+    uint16_t salg_family;
+    uint8_t salg_type[14];
+    uint32_t salg_feat;
+    uint32_t salg_mask;
+    char salg_name[64];
 };
+
+static void e93_put_cmsg(uint8_t *ctl, size_t *off, int type, const void *data, size_t len) {
+    uint64_t clen = 16u + (uint64_t)len;
+    int32_t level = E93_SOL_ALG;
+    int32_t t = type;
+    memcpy(ctl + *off, &clen, 8);
+    memcpy(ctl + *off + 8, &level, 4);
+    memcpy(ctl + *off + 12, &t, 4);
+    memcpy(ctl + *off + 16, data, len);
+    *off += 16u + ((len + 7u) & ~(size_t)7u);
+}
 
 static int e93_dt_ok(void) {
     static const char *paths[2] = {
@@ -276,53 +308,129 @@ static int e93_errno_transient(int e) {
         || e == EMFILE || e == ENOBUFS;
 }
 
-static int e93_backend_connect(struct e93_slot *s, const uint8_t *key, size_t key_len) {
-    int r;
-    if (e93_test_fault == 3) { e93_last_conn = E93_CONN_FATAL; return E93_CONN_FATAL; }
-    if (e93_test_fault == 4) { e93_last_conn = E93_CONN_TRANSIENT; return E93_CONN_TRANSIENT; }
+static int e93_is_absent_errno(int e) {
+    return e == ENOENT || e == EINVAL || e == ENODEV || e == EOPNOTSUPP;
+}
+
+static int e93_try_connect(int *op_out, const char *type, const char *name, const uint8_t *key,
+                           size_t key_len, int is_aead, int *bind_errno) {
+    *bind_errno = 0;
     int tfm = socket(E93_AF_ALG, E93_SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-    if (tfm < 0) { r = e93_errno_transient(errno) ? E93_CONN_TRANSIENT : E93_CONN_FATAL; e93_last_conn = r; return r; }
+    if (tfm < 0) { *bind_errno = errno; return -1; }
     struct e93_sockaddr_alg sa;
     memset(&sa, 0, sizeof(sa));
-    sa.sal_family = E93_AF_ALG;
-    memcpy(sa.sal_type, "skcipher", 9);
-    memcpy(sa.sal_name, "ctr(aes-eip93)", 15);
+    sa.salg_family = E93_AF_ALG;
+    strcpy((char *)sa.salg_type, type);
+    strncpy(sa.salg_name, name, sizeof(sa.salg_name) - 1);
     if (bind(tfm, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
-        r = e93_errno_transient(errno) ? E93_CONN_TRANSIENT : E93_CONN_FATAL;
+        *bind_errno = errno;
         close(tfm);
-        e93_last_conn = r;
-        return r;
+        return -1;
     }
     if (setsockopt(tfm, E93_SOL_ALG, E93_ALG_SET_KEY, key, (socklen_t)key_len) < 0) {
-        r = e93_errno_transient(errno) ? E93_CONN_TRANSIENT : E93_CONN_FATAL;
+        *bind_errno = errno;
         close(tfm);
-        e93_last_conn = r;
-        return r;
+        return -1;
+    }
+    if (is_aead && setsockopt(tfm, E93_SOL_ALG, E93_ALG_SET_AEAD_AUTHSIZE, NULL, 16) < 0) {
+        *bind_errno = errno;
+        close(tfm);
+        return -1;
     }
     int op;
     do {
         op = accept4(tfm, NULL, NULL, SOCK_CLOEXEC);
     } while (op < 0 && errno == EINTR);
     if (op < 0) {
-        r = e93_errno_transient(errno) ? E93_CONN_TRANSIENT : E93_CONN_FATAL;
+        *bind_errno = errno;
         close(tfm);
-        e93_last_conn = r;
-        return r;
+        return -1;
     }
     close(tfm);
+    int buf = E93_BUF_BYTES;
+    setsockopt(op, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
+    setsockopt(op, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
     struct timeval tv;
     tv.tv_sec = 1;
     tv.tv_usec = 0;
     if (setsockopt(op, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0
         || setsockopt(op, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) < 0) {
-        r = e93_errno_transient(errno) ? E93_CONN_TRANSIENT : E93_CONN_FATAL;
+        *bind_errno = errno;
         close(op);
-        e93_last_conn = r;
-        return r;
+        return -1;
     }
-    s->op = op;
-    e93_last_conn = E93_CONN_OK;
-    return E93_CONN_OK;
+    *op_out = op;
+    return 0;
+}
+
+static int e93_backend_connect(struct e93_slot *s, const uint8_t *key, size_t key_len) {
+    if (e93_test_fault == 3) { e93_last_conn = E93_CONN_FATAL; return E93_CONN_FATAL; }
+    if (e93_test_fault == 4) { e93_last_conn = E93_CONN_TRANSIENT; return E93_CONN_TRANSIENT; }
+    int op = -1;
+    int be = 0;
+    if (e93_backend == E93_BACKEND_AEAD_NEON) {
+        int berr = 0;
+        if (e93_try_connect(&op, "aead", "gcm_base(ctr(aes-eip93),ghash-neon)", key, key_len, 1, &berr) == 0) {
+            s->op = op;
+            e93_last_conn = E93_CONN_OK;
+            return E93_CONN_OK;
+        }
+        be = berr;
+    } else if (e93_backend == E93_BACKEND_AEAD_GENERIC) {
+        int berr = 0;
+        if (e93_try_connect(&op, "aead", "gcm_base(ctr(aes-eip93),ghash-generic)", key, key_len, 1, &berr) == 0) {
+            s->op = op;
+            e93_last_conn = E93_CONN_OK;
+            return E93_CONN_OK;
+        }
+        be = berr;
+    } else if (e93_backend == E93_BACKEND_CTR) {
+        int berr = 0;
+        if (e93_try_connect(&op, "skcipher", "ctr(aes-eip93)", key, key_len, 0, &berr) == 0) {
+            s->op = op;
+            e93_last_conn = E93_CONN_OK;
+            return E93_CONN_OK;
+        }
+        be = berr;
+    } else {
+        e93_last_conn = E93_CONN_FATAL;
+        return E93_CONN_FATAL;
+    }
+    e93_last_conn = e93_errno_transient(be) ? E93_CONN_TRANSIENT : E93_CONN_FATAL;
+    return e93_last_conn;
+}
+
+static int e93_backend_select(void) {
+    int op = -1;
+    int berr = 0;
+    uint8_t probe_key[16] = {0};
+    if (e93_try_connect(&op, "aead", "gcm_base(ctr(aes-eip93),ghash-neon)", probe_key, sizeof(probe_key), 1, &berr) == 0) {
+        close(op);
+        return E93_BACKEND_AEAD_NEON;
+    }
+    if (!e93_is_absent_errno(berr)) {
+        e93_last_conn = E93_CONN_TRANSIENT;
+        return -1;
+    }
+    berr = 0;
+    if (e93_try_connect(&op, "skcipher", "ctr(aes-eip93)", probe_key, sizeof(probe_key), 0, &berr) == 0) {
+        close(op);
+        return E93_BACKEND_CTR;
+    }
+    if (!e93_is_absent_errno(berr)) {
+        e93_last_conn = E93_CONN_TRANSIENT;
+        return -1;
+    }
+    berr = 0;
+    if (e93_try_connect(&op, "aead", "gcm_base(ctr(aes-eip93),ghash-generic)", probe_key, sizeof(probe_key), 1, &berr) == 0) {
+        close(op);
+        return E93_BACKEND_AEAD_GENERIC;
+    }
+    if (!e93_is_absent_errno(berr)) {
+        e93_last_conn = E93_CONN_TRANSIENT;
+        return -1;
+    }
+    return E93_BACKEND_NONE;
 }
 
 static void e93_backend_close(struct e93_slot *s) {
@@ -332,11 +440,61 @@ static void e93_backend_close(struct e93_slot *s) {
     }
 }
 
-static int e93_backend_ctr(struct e93_slot *s, const uint8_t *iv16, const uint8_t *in, uint8_t *out, size_t len) {
-    if (len == 0) return E93_OK;
-    if (e93_test_fault == 1) return 0;
-    char cbuf[CMSG_SPACE(4) + CMSG_SPACE(4 + 16)];
-    memset(cbuf, 0, sizeof(cbuf));
+static int e93_aead_exchange(int op, int decrypt, const uint8_t *nonce, const uint8_t *aad, size_t aad_len,
+                             const uint8_t *in, size_t in_len, uint8_t *out, size_t out_cap,
+                             size_t expect_len) {
+    uint8_t ctl[96];
+    memset(ctl, 0, sizeof(ctl));
+    size_t off = 0;
+    uint32_t opv = decrypt ? E93_ALG_OP_DECRYPT : E93_ALG_OP_ENCRYPT;
+    e93_put_cmsg(ctl, &off, E93_ALG_SET_OP, &opv, 4);
+    uint8_t iv[16];
+    uint32_t ivl = 12;
+    memcpy(iv, &ivl, 4);
+    memcpy(iv + 4, nonce, 12);
+    e93_put_cmsg(ctl, &off, E93_ALG_SET_IV, iv, 16);
+    uint32_t al = (uint32_t)aad_len;
+    e93_put_cmsg(ctl, &off, E93_ALG_SET_AEAD_ASSOCLEN, &al, 4);
+    struct iovec iov[2];
+    iov[0].iov_base = (void *)aad;
+    iov[0].iov_len = aad_len;
+    iov[1].iov_base = (void *)in;
+    iov[1].iov_len = in_len;
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 2;
+    msg.msg_control = ctl;
+    msg.msg_controllen = off;
+    ssize_t n;
+    do {
+        n = sendmsg(op, &msg, 0);
+    } while (n < 0 && errno == EINTR);
+    if (n != (ssize_t)(aad_len + in_len)) return E93_EXH_FAIL;
+    if (out_cap < expect_len) return E93_EXH_FAIL;
+    ssize_t r;
+    do {
+        r = read(op, out, expect_len);
+    } while (r < 0 && errno == EINTR);
+    if (r < 0) {
+        if (errno == EBADMSG) return E93_EXH_AUTH_FAIL;
+        return E93_EXH_FAIL;
+    }
+    if ((size_t)r != expect_len) return E93_EXH_FAIL;
+    return 0;
+}
+
+static int e93_ctr_exchange(int op, const uint8_t *iv16, const uint8_t *in, uint8_t *out, size_t len) {
+    uint8_t ctl[64];
+    memset(ctl, 0, sizeof(ctl));
+    size_t off = 0;
+    uint32_t opv = E93_ALG_OP_ENCRYPT;
+    e93_put_cmsg(ctl, &off, E93_ALG_SET_OP, &opv, 4);
+    uint8_t iv[20];
+    uint32_t ivl = 16;
+    memcpy(iv, &ivl, 4);
+    memcpy(iv + 4, iv16, 16);
+    e93_put_cmsg(ctl, &off, E93_ALG_SET_IV, iv, 20);
     struct iovec iov;
     iov.iov_base = (void *)in;
     iov.iov_len = len;
@@ -344,37 +502,23 @@ static int e93_backend_ctr(struct e93_slot *s, const uint8_t *iv16, const uint8_
     memset(&msg, 0, sizeof(msg));
     msg.msg_iov = &iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = cbuf;
-    uint32_t opcode = E93_ALG_OP_ENCRYPT;
-    struct cmsghdr *c = (struct cmsghdr *)cbuf;
-    c->cmsg_len = CMSG_LEN(4);
-    c->cmsg_level = E93_SOL_ALG;
-    c->cmsg_type = E93_ALG_SET_OP;
-    memcpy(CMSG_DATA(c), &opcode, 4);
-    struct cmsghdr *c2 = (struct cmsghdr *)(cbuf + CMSG_SPACE(4));
-    c2->cmsg_len = CMSG_LEN(4 + 16);
-    c2->cmsg_level = E93_SOL_ALG;
-    c2->cmsg_type = E93_ALG_SET_IV;
-    uint32_t ivl = 16;
-    memcpy(CMSG_DATA(c2), &ivl, 4);
-    memcpy((char *)CMSG_DATA(c2) + 4, iv16, 16);
-    msg.msg_controllen = CMSG_SPACE(4) + CMSG_SPACE(4 + 16);
-    ssize_t sent = 0;
+    msg.msg_control = ctl;
+    msg.msg_controllen = off;
+    ssize_t n;
     do {
-        sent = sendmsg(s->op, &msg, 0);
-    } while (sent < 0 && errno == EINTR);
-    if (sent < 0 || (size_t)sent != len) return 0;
+        n = sendmsg(op, &msg, 0);
+    } while (n < 0 && errno == EINTR);
+    if (n != (ssize_t)len) return E93_EXH_FAIL;
     size_t got = 0;
     while (got < len) {
-        ssize_t n;
+        ssize_t r;
         do {
-            n = read(s->op, out + got, len - got);
-        } while (n < 0 && errno == EINTR);
-        if (n <= 0) return 0;
-        got += (size_t)n;
+            r = read(op, out + got, len - got);
+        } while (r < 0 && errno == EINTR);
+        if (r <= 0) return E93_EXH_FAIL;
+        got += (size_t)r;
     }
-    if (e93_test_fault == 2) out[0] ^= 0x80;
-    return E93_OK;
+    return 0;
 }
 
 static int e93_platform_ok(void) { return e93_dt_ok(); }
@@ -391,20 +535,209 @@ static int e93_backend_connect(struct e93_slot *s, const uint8_t *key, size_t ke
     return E93_CONN_OK;
 }
 
+static int e93_backend_select(void) { return E93_BACKEND_AEAD_NEON; }
+
 static void e93_backend_close(struct e93_slot *s) {
     s->op = -1;
 }
 
-static int e93_backend_ctr(struct e93_slot *s, const uint8_t *iv16, const uint8_t *in, uint8_t *out, size_t len) {
-    if (e93_test_fault == 1) return 0;
-    if (!e93_sw_ctr(s, iv16, in, out, len)) return 0;
-    if (e93_test_fault == 2) out[0] ^= 0x80;
-    return E93_OK;
+static int e93_ctr_exchange(int op, const uint8_t *iv16, const uint8_t *in, uint8_t *out, size_t len) {
+    (void)op; (void)iv16; (void)in; (void)out; (void)len;
+    return E93_EXH_FAIL;
 }
 
 static int e93_platform_ok(void) { return e93_test_platform; }
 
 #endif
+
+static int e93_sw_aead_seal(struct e93_slot *s, const uint8_t *nonce, const uint8_t *aad, size_t aad_len,
+                            const uint8_t *in, size_t len, uint8_t *out) {
+    uint8_t j0[16], iv[16], mask[16], tag[16];
+    e93_make_j0_iv(nonce, j0, iv);
+    if (!e93_sw_ctr(s, iv, in, out, len)) {
+        e93_zeroize(j0, sizeof(j0));
+        e93_zeroize(iv, sizeof(iv));
+        return E93_FALLBACK;
+    }
+    uint64_t yh = 0, yl = 0;
+    if (aad_len > 0) e93_ghash_update(s, &yh, &yl, aad, aad_len);
+    e93_ghash_update(s, &yh, &yl, out, len);
+    e93_ghash_lengths(s, &yh, &yl, aad_len, len);
+    e93_aes_block_rk(s->rk, s->nr, j0, mask);
+    uint64_t mh = 0, ml = 0;
+    for (int i = 0; i < 8; i++) mh |= ((uint64_t)mask[i]) << (56 - 8 * i);
+    for (int i = 0; i < 8; i++) ml |= ((uint64_t)mask[8 + i]) << (56 - 8 * i);
+    uint64_t th = yh ^ mh, tl = yl ^ ml;
+    for (int i = 0; i < 8; i++) tag[i] = (uint8_t)(th >> (56 - 8 * i));
+    for (int i = 0; i < 8; i++) tag[8 + i] = (uint8_t)(tl >> (56 - 8 * i));
+    memcpy(out + len, tag, 16);
+    e93_zeroize(j0, sizeof(j0));
+    e93_zeroize(iv, sizeof(iv));
+    e93_zeroize(mask, sizeof(mask));
+    e93_zeroize(tag, sizeof(tag));
+    return E93_OK;
+}
+
+static int e93_sw_aead_open(struct e93_slot *s, const uint8_t *nonce, const uint8_t *aad, size_t aad_len,
+                            const uint8_t *sealed, size_t sealed_len, uint8_t *out) {
+    size_t len = sealed_len - 16;
+    uint8_t j0[16], iv[16], mask[16], tag[16];
+    e93_make_j0_iv(nonce, j0, iv);
+    uint64_t yh = 0, yl = 0;
+    if (aad_len > 0) e93_ghash_update(s, &yh, &yl, aad, aad_len);
+    e93_ghash_update(s, &yh, &yl, sealed, len);
+    e93_ghash_lengths(s, &yh, &yl, aad_len, len);
+    e93_aes_block_rk(s->rk, s->nr, j0, mask);
+    uint64_t mh = 0, ml = 0;
+    for (int i = 0; i < 8; i++) mh |= ((uint64_t)mask[i]) << (56 - 8 * i);
+    for (int i = 0; i < 8; i++) ml |= ((uint64_t)mask[8 + i]) << (56 - 8 * i);
+    uint64_t th = yh ^ mh, tl = yl ^ ml;
+    for (int i = 0; i < 8; i++) tag[i] = (uint8_t)(th >> (56 - 8 * i));
+    for (int i = 0; i < 8; i++) tag[8 + i] = (uint8_t)(tl >> (56 - 8 * i));
+    int ok = e93_ct_eq16(tag, sealed + len);
+    e93_zeroize(tag, sizeof(tag));
+    e93_zeroize(j0, sizeof(j0));
+    e93_zeroize(mask, sizeof(mask));
+    if (!ok) {
+        e93_zeroize(iv, sizeof(iv));
+        return E93_AUTH_FAIL;
+    }
+    int r = e93_sw_ctr(s, iv, sealed, out, len);
+    e93_zeroize(iv, sizeof(iv));
+    if (!r) {
+        e93_zeroize(out, len);
+        return E93_FALLBACK;
+    }
+    return E93_OK;
+}
+
+static int e93_ctr_seal(struct e93_slot *s, const uint8_t *nonce, const uint8_t *aad, size_t aad_len,
+                        const uint8_t *in, size_t len, uint8_t *out) {
+    uint8_t j0[16], iv[16], mask[16], tag[16];
+    e93_make_j0_iv(nonce, j0, iv);
+#if defined(__linux__)
+    if (e93_test_fault == 1) {
+        e93_zeroize(j0, sizeof(j0)); e93_zeroize(iv, sizeof(iv)); return E93_FALLBACK;
+    }
+    int x = e93_ctr_exchange(s->op, iv, in, out, len);
+#else
+    if (e93_test_fault == 1) return E93_FALLBACK;
+    int x = e93_sw_ctr(s, iv, in, out, len) ? 0 : -2;
+#endif
+    if (x != 0) {
+        e93_zeroize(j0, sizeof(j0));
+        e93_zeroize(iv, sizeof(iv));
+        return E93_FALLBACK;
+    }
+    uint64_t yh = 0, yl = 0;
+    if (aad_len > 0) e93_ghash_update(s, &yh, &yl, aad, aad_len);
+    e93_ghash_update(s, &yh, &yl, out, len);
+    e93_ghash_lengths(s, &yh, &yl, aad_len, len);
+    e93_aes_block_rk(s->rk, s->nr, j0, mask);
+    uint64_t mh = 0, ml = 0;
+    for (int i = 0; i < 8; i++) mh |= ((uint64_t)mask[i]) << (56 - 8 * i);
+    for (int i = 0; i < 8; i++) ml |= ((uint64_t)mask[8 + i]) << (56 - 8 * i);
+    uint64_t th = yh ^ mh, tl = yl ^ ml;
+    for (int i = 0; i < 8; i++) tag[i] = (uint8_t)(th >> (56 - 8 * i));
+    for (int i = 0; i < 8; i++) tag[8 + i] = (uint8_t)(tl >> (56 - 8 * i));
+    memcpy(out + len, tag, 16);
+    e93_zeroize(j0, sizeof(j0));
+    e93_zeroize(iv, sizeof(iv));
+    e93_zeroize(mask, sizeof(mask));
+    e93_zeroize(tag, sizeof(tag));
+    return E93_OK;
+}
+
+static int e93_ctr_open(struct e93_slot *s, const uint8_t *nonce, const uint8_t *aad, size_t aad_len,
+                        const uint8_t *sealed, size_t sealed_len, uint8_t *out) {
+    size_t len = sealed_len - 16;
+    uint8_t j0[16], iv[16], mask[16], tag[16];
+    e93_make_j0_iv(nonce, j0, iv);
+    uint64_t yh = 0, yl = 0;
+    if (aad_len > 0) e93_ghash_update(s, &yh, &yl, aad, aad_len);
+    e93_ghash_update(s, &yh, &yl, sealed, len);
+    e93_ghash_lengths(s, &yh, &yl, aad_len, len);
+    e93_aes_block_rk(s->rk, s->nr, j0, mask);
+    uint64_t mh = 0, ml = 0;
+    for (int i = 0; i < 8; i++) mh |= ((uint64_t)mask[i]) << (56 - 8 * i);
+    for (int i = 0; i < 8; i++) ml |= ((uint64_t)mask[8 + i]) << (56 - 8 * i);
+    uint64_t th = yh ^ mh, tl = yl ^ ml;
+    for (int i = 0; i < 8; i++) tag[i] = (uint8_t)(th >> (56 - 8 * i));
+    for (int i = 0; i < 8; i++) tag[8 + i] = (uint8_t)(tl >> (56 - 8 * i));
+    int ok = e93_ct_eq16(tag, sealed + len);
+    e93_zeroize(tag, sizeof(tag));
+    e93_zeroize(j0, sizeof(j0));
+    e93_zeroize(mask, sizeof(mask));
+    if (!ok) {
+        e93_zeroize(iv, sizeof(iv));
+        return E93_AUTH_FAIL;
+    }
+#if defined(__linux__)
+    if (e93_test_fault == 1) {
+        e93_zeroize(iv, sizeof(iv));
+        return E93_FALLBACK;
+    }
+    int x = e93_ctr_exchange(s->op, iv, sealed, out, len);
+#else
+    if (e93_test_fault == 1) {
+        e93_zeroize(iv, sizeof(iv));
+        return E93_FALLBACK;
+    }
+    int x = e93_sw_ctr(s, iv, sealed, out, len) ? 0 : -2;
+#endif
+    e93_zeroize(iv, sizeof(iv));
+    if (x != 0) {
+        e93_zeroize(out, len);
+        return E93_FALLBACK;
+    }
+    return E93_OK;
+}
+
+static int e93_hw_seal(struct e93_slot *s, const uint8_t *nonce, const uint8_t *aad, size_t aad_len,
+                       const uint8_t *in, size_t len, uint8_t *out) {
+    if (e93_test_fault == 1) return E93_FALLBACK;
+    if (e93_backend == E93_BACKEND_CTR) {
+        int r = e93_ctr_seal(s, nonce, aad, aad_len, in, len, out);
+        if (r == E93_OK && e93_test_fault == 2) out[0] ^= 0x80;
+        return r;
+    }
+#if defined(__linux__)
+    size_t expect = aad_len + len + 16;
+    int r = e93_aead_exchange(s->op, 0, nonce, aad, aad_len, in, len, e93_io_buf, e93_io_buf_cap, expect);
+    if (r != 0) return E93_FALLBACK;
+    memcpy(out, e93_io_buf + aad_len, len + 16);
+    if (e93_test_fault == 2) out[0] ^= 0x80;
+    return E93_OK;
+#else
+    int r = e93_sw_aead_seal(s, nonce, aad, aad_len, in, len, out);
+    if (r == E93_OK && e93_test_fault == 2) out[0] ^= 0x80;
+    return r;
+#endif
+}
+
+static int e93_hw_open(struct e93_slot *s, const uint8_t *nonce, const uint8_t *aad, size_t aad_len,
+                       const uint8_t *sealed, size_t sealed_len, uint8_t *out) {
+    if (e93_test_fault == 1) return E93_FALLBACK;
+    if (e93_backend == E93_BACKEND_CTR) {
+        int r = e93_ctr_open(s, nonce, aad, aad_len, sealed, sealed_len, out);
+        if (r == E93_OK && e93_test_fault == 2) out[0] ^= 0x80;
+        return r;
+    }
+#if defined(__linux__)
+    size_t len = sealed_len - 16;
+    size_t expect = aad_len + len;
+    int r = e93_aead_exchange(s->op, 1, nonce, aad, aad_len, sealed, sealed_len, e93_io_buf, e93_io_buf_cap, expect);
+    if (r == E93_EXH_AUTH_FAIL) return E93_AUTH_FAIL;
+    if (r != 0) return E93_FALLBACK;
+    memcpy(out, e93_io_buf + aad_len, len);
+    if (e93_test_fault == 2) out[0] ^= 0x80;
+    return E93_OK;
+#else
+    int r = e93_sw_aead_open(s, nonce, aad, aad_len, sealed, sealed_len, out);
+    if (r == E93_OK && e93_test_fault == 2) out[0] ^= 0x80;
+    return r;
+#endif
+}
 
 static void e93_close_slot(struct e93_slot *s) {
     if (!s->used) return;
@@ -416,6 +749,7 @@ static void e93_close_slot(struct e93_slot *s) {
     s->key_len = 0;
     s->nr = 0;
     s->used = 0;
+    s->lru = 0;
 }
 
 static void e93_disable_all(void) {
@@ -423,117 +757,91 @@ static void e93_disable_all(void) {
     e93_state = 2;
 }
 
-static struct e93_slot *e93_new_slot(const uint8_t *key, size_t key_len) {
-    if (e93_active_fds >= E93_MAX_OP_FDS) return NULL;
-    struct e93_slot *s = &e93_slots[e93_next_slot];
-    e93_next_slot = (e93_next_slot + 1) % E93_SLOTS;
-    if (s->used) e93_close_slot(s);
+static void e93_note_operational_failure(void) {
+    e93_transient_fails++;
+    e93_consecutive_fail++;
+    if (e93_consecutive_fail >= E93_CONSECUTIVE_FAIL_LIMIT) e93_disable_all();
+}
+
+static void e93_note_success(void) {
+    e93_consecutive_fail = 0;
+}
+
+static struct e93_slot *e93_init_slot(struct e93_slot *s, const uint8_t *key, size_t key_len) {
     memset(s, 0, sizeof(*s));
     s->op = -1;
     e93_aes_expand(key, key_len, s->rk);
     s->nr = key_len / 4 + 6;
+    {
+        uint8_t h[16];
+        e93_aes_block_rk(s->rk, s->nr, (const uint8_t[16]){0}, h);
+        uint64_t hh = 0, hl = 0;
+        for (int i = 0; i < 8; i++) hh |= ((uint64_t)h[i]) << (56 - 8 * i);
+        for (int i = 0; i < 8; i++) hl |= ((uint64_t)h[8 + i]) << (56 - 8 * i);
+        e93_build_tables(s, hh, hl);
+        e93_zeroize(h, sizeof(h));
+    }
     int cr = e93_backend_connect(s, key, key_len);
     if (cr != E93_CONN_OK) {
         e93_zeroize(s->rk, sizeof(s->rk));
+        e93_zeroize(s->tab, sizeof(s->tab));
         s->nr = 0;
+        s->op = -1;
         if (cr == E93_CONN_FATAL) e93_disable_all();
+        else e93_note_operational_failure();
         return NULL;
     }
     e93_active_fds++;
     s->key_len = key_len;
     memcpy(s->key, key, key_len);
-    uint8_t zeros[16] = {0};
-    uint8_t h[16];
-    e93_aes_block_rk(s->rk, s->nr, zeros, h);
-    uint64_t hh = 0, hl = 0;
-    for (int i = 0; i < 8; i++) hh |= ((uint64_t)h[i]) << (56 - 8 * i);
-    for (int i = 0; i < 8; i++) hl |= ((uint64_t)h[8 + i]) << (56 - 8 * i);
-    e93_build_tables(s, hh, hl);
-    e93_zeroize(h, sizeof(h));
     s->used = 1;
+    s->lru = ++e93_lru_clock;
     return s;
+}
+
+static struct e93_slot *e93_new_slot(const uint8_t *key, size_t key_len) {
+    struct e93_slot *target = NULL;
+    for (int i = 0; i < E93_SLOTS; i++) {
+        if (!e93_slots[i].used) { target = &e93_slots[i]; break; }
+    }
+    if (target == NULL) {
+        uint64_t best = UINT64_MAX;
+        for (int i = 0; i < E93_SLOTS; i++) {
+            if (e93_slots[i].used && e93_slots[i].lru < best) {
+                best = e93_slots[i].lru;
+                target = &e93_slots[i];
+            }
+        }
+        if (target == NULL) return NULL;
+        e93_close_slot(target);
+        e93_evictions++;
+    }
+    return e93_init_slot(target, key, key_len);
 }
 
 static struct e93_slot *e93_get_slot(const uint8_t *key, size_t key_len) {
     if (key_len != 16 && key_len != 32) return NULL;
     for (int i = 0; i < E93_SLOTS; i++) {
         if (e93_slots[i].used && e93_slots[i].key_len == key_len && memcmp(e93_slots[i].key, key, key_len) == 0) {
+            if (e93_slots[i].op < 0) {
+                if (e93_backend_connect(&e93_slots[i], key, key_len) != E93_CONN_OK) {
+                    e93_close_slot(&e93_slots[i]);
+                    return NULL;
+                }
+            }
+            e93_slots[i].lru = ++e93_lru_clock;
             return &e93_slots[i];
         }
     }
-    if (e93_active_fds >= E93_MAX_OP_FDS) return NULL;
-    if (!e93_new_slot(key, key_len)) return NULL;
-    for (int i = 0; i < E93_SLOTS; i++) {
-        if (e93_slots[i].used && e93_slots[i].key_len == key_len && memcmp(e93_slots[i].key, key, key_len) == 0) {
-            return &e93_slots[i];
-        }
-    }
-    return NULL;
+    return e93_new_slot(key, key_len);
 }
 
-static int e93_hw_seal(struct e93_slot *s, const uint8_t *nonce, const uint8_t *aad, size_t aad_len,
-                       const uint8_t *in, size_t len, uint8_t *out) {
-    uint8_t j0[16];
-    uint8_t iv[16];
-    e93_make_j0_iv(nonce, j0, iv);
-    int r = e93_backend_ctr(s, iv, in, out, len);
-    if (!r) {
-        e93_zeroize(j0, sizeof(j0));
-        e93_zeroize(iv, sizeof(iv));
-        return 0;
+static void e93_slot_fail(struct e93_slot *s) {
+    if (s != NULL && s->used) {
+        e93_backend_close(s);
+        s->op = -1;
     }
-    uint64_t yh = 0, yl = 0;
-    if (aad_len > 0) e93_ghash_update(s, &yh, &yl, aad, aad_len);
-    e93_ghash_update(s, &yh, &yl, out, len);
-    e93_ghash_lengths(s, &yh, &yl, aad_len, len);
-    uint8_t mask[16];
-    e93_aes_block_rk(s->rk, s->nr, j0, mask);
-    uint64_t mh = 0, ml = 0;
-    for (int i = 0; i < 8; i++) mh |= ((uint64_t)mask[i]) << (56 - 8 * i);
-    for (int i = 0; i < 8; i++) ml |= ((uint64_t)mask[8 + i]) << (56 - 8 * i);
-    uint64_t th = yh ^ mh, tl = yl ^ ml;
-    for (int i = 0; i < 8; i++) out[len + i] = (uint8_t)(th >> (56 - 8 * i));
-    for (int i = 0; i < 8; i++) out[len + 8 + i] = (uint8_t)(tl >> (56 - 8 * i));
-    e93_zeroize(j0, sizeof(j0));
-    e93_zeroize(iv, sizeof(iv));
-    e93_zeroize(mask, sizeof(mask));
-    return 1;
-}
-
-static int e93_hw_open(struct e93_slot *s, const uint8_t *nonce, const uint8_t *aad, size_t aad_len,
-                       const uint8_t *sealed, size_t sealed_len, uint8_t *out) {
-    size_t len = sealed_len - 16;
-    uint8_t j0[16];
-    uint8_t iv[16];
-    e93_make_j0_iv(nonce, j0, iv);
-    uint64_t yh = 0, yl = 0;
-    if (aad_len > 0) e93_ghash_update(s, &yh, &yl, aad, aad_len);
-    e93_ghash_update(s, &yh, &yl, sealed, len);
-    e93_ghash_lengths(s, &yh, &yl, aad_len, len);
-    uint8_t mask[16];
-    e93_aes_block_rk(s->rk, s->nr, j0, mask);
-    uint64_t mh = 0, ml = 0;
-    for (int i = 0; i < 8; i++) mh |= ((uint64_t)mask[i]) << (56 - 8 * i);
-    for (int i = 0; i < 8; i++) ml |= ((uint64_t)mask[8 + i]) << (56 - 8 * i);
-    uint64_t th = yh ^ mh, tl = yl ^ ml;
-    uint8_t tag[16];
-    for (int i = 0; i < 8; i++) tag[i] = (uint8_t)(th >> (56 - 8 * i));
-    for (int i = 0; i < 8; i++) tag[8 + i] = (uint8_t)(tl >> (56 - 8 * i));
-    int tag_ok = e93_ct_eq16(tag, sealed + len);
-    e93_zeroize(tag, sizeof(tag));
-    e93_zeroize(j0, sizeof(j0));
-    e93_zeroize(mask, sizeof(mask));
-    if (!tag_ok) {
-        e93_zeroize(iv, sizeof(iv));
-        return E93_AUTH_FAIL;
-    }
-    int r = e93_backend_ctr(s, iv, sealed, out, len);
-    e93_zeroize(iv, sizeof(iv));
-    if (!r) {
-        e93_zeroize(out, len);
-        return E93_FALLBACK;
-    }
-    return E93_OK;
+    e93_note_operational_failure();
 }
 
 static void e93_sw_ref_seal(const uint8_t *key, size_t key_len, const struct e93_slot *s, const uint8_t *nonce,
@@ -589,11 +897,12 @@ static int e93_selftest(void) {
     uint8_t got[273];
     uint8_t back[257];
     for (size_t i = 0; i < sizeof(plain); i++) plain[i] = (uint8_t)(i * 7u);
-    struct e93_slot *s = e93_new_slot(key, sizeof(key));
+    struct e93_slot *s = e93_get_slot(key, sizeof(key));
     if (!s) return 0;
     int ok = 0;
     e93_sw_ref_seal(key, sizeof(key), s, nonce, aad, sizeof(aad), plain, sizeof(plain), expect);
-    if (e93_hw_seal(s, nonce, aad, sizeof(aad), plain, sizeof(plain), got) && memcmp(got, expect, sizeof(expect)) == 0) {
+    if (e93_hw_seal(s, nonce, aad, sizeof(aad), plain, sizeof(plain), got) == E93_OK
+        && memcmp(got, expect, sizeof(expect)) == 0) {
         if (e93_hw_open(s, nonce, aad, sizeof(aad), expect, sizeof(expect), back) == E93_OK
             && memcmp(back, plain, sizeof(plain)) == 0) {
             expect[sizeof(expect) - 1] ^= 1u;
@@ -617,11 +926,33 @@ static int e93_env_off(void) {
     return 0;
 }
 
+static int e93_ensure_io_buf(void) {
+    size_t need = (size_t)E93_MAX_AAD + (size_t)E93_WINDOW_MAX + 16u;
+    if (e93_io_buf != NULL && e93_io_buf_cap >= need) return 1;
+    uint8_t *nb = (uint8_t *)malloc(need);
+    if (nb == NULL) return 0;
+    if (e93_io_buf != NULL) {
+        e93_zeroize(e93_io_buf, e93_io_buf_cap);
+        free(e93_io_buf);
+    }
+    e93_io_buf = nb;
+    e93_io_buf_cap = need;
+    return 1;
+}
+
 static int e93_ensure_init(void) {
     if (e93_state != 0) return e93_state == 1;
     if (e93_env_off()) { e93_state = 2; return 0; }
     if (!e93_platform_ok()) { e93_state = 2; return 0; }
+    if (e93_backend == E93_BACKEND_NONE) {
+        int sel = e93_backend_select();
+        if (sel < 0) return 0;
+        if (sel == E93_BACKEND_NONE) { e93_state = 2; return 0; }
+        e93_backend = sel;
+    }
+    if (!e93_ensure_io_buf()) { e93_state = 2; return 0; }
     if (!e93_selftest()) {
+        for (int i = 0; i < E93_SLOTS; i++) e93_close_slot(&e93_slots[i]);
         if (e93_last_conn == E93_CONN_TRANSIENT && e93_init_transient_fails < 3) {
             e93_init_transient_fails++;
             return 0;
@@ -648,12 +979,18 @@ int bcore_eip93_gcm_seal(const uint8_t *key, size_t key_len, const uint8_t *nonc
     if (!e93_ensure_init()) return E93_FALLBACK;
     struct e93_slot *s = e93_get_slot(key, key_len);
     if (s == NULL) return E93_FALLBACK;
-    if (!e93_hw_seal(s, nonce, aad, aad_len, in, len, out)) {
-        e93_disable_all();
+    int r = e93_hw_seal(s, nonce, aad, aad_len, in, len, out);
+    if (r == E93_OK) {
+        e93_note_success();
+        return E93_OK;
+    }
+    if (r != E93_FALLBACK) {
         e93_zeroize(out, len + 16);
         return E93_FALLBACK;
     }
-    return E93_OK;
+    e93_slot_fail(s);
+    e93_zeroize(out, len + 16);
+    return E93_FALLBACK;
 }
 
 int bcore_eip93_gcm_open(const uint8_t *key, size_t key_len, const uint8_t *nonce, size_t nonce_len,
@@ -670,24 +1007,40 @@ int bcore_eip93_gcm_open(const uint8_t *key, size_t key_len, const uint8_t *nonc
     struct e93_slot *s = e93_get_slot(key, key_len);
     if (s == NULL) return E93_FALLBACK;
     int r = e93_hw_open(s, nonce, aad, aad_len, sealed, sealed_len, out);
-    if (r == E93_AUTH_FAIL) return E93_AUTH_FAIL;
-    if (r != E93_OK) {
-        e93_disable_all();
-        e93_zeroize(out, len);
-        return E93_FALLBACK;
+    if (r == E93_AUTH_FAIL) {
+        e93_note_success();
+        e93_auth_fails++;
+        return E93_AUTH_FAIL;
     }
-    return E93_OK;
+    if (r == E93_OK) {
+        e93_note_success();
+        return E93_OK;
+    }
+    e93_slot_fail(s);
+    e93_zeroize(out, len);
+    return E93_FALLBACK;
 }
 
 int bcore_eip93_test_reset(void) {
     for (int i = 0; i < E93_SLOTS; i++) e93_close_slot(&e93_slots[i]);
-    e93_next_slot = 0;
+    e93_lru_clock = 0;
     e93_active_fds = 0;
     e93_state = 0;
     e93_test_fault = 0;
     e93_test_platform = 0;
     e93_last_conn = E93_CONN_OK;
     e93_init_transient_fails = 0;
+    e93_backend = E93_BACKEND_NONE;
+    e93_consecutive_fail = 0;
+    e93_auth_fails = 0;
+    e93_transient_fails = 0;
+    e93_evictions = 0;
+    if (e93_io_buf != NULL) {
+        e93_zeroize(e93_io_buf, e93_io_buf_cap);
+        free(e93_io_buf);
+        e93_io_buf = NULL;
+        e93_io_buf_cap = 0;
+    }
     return 1;
 }
 
@@ -715,4 +1068,16 @@ int bcore_eip93_test_env_off(int which) {
     if (which == 1) setenv("MIHOMO_EIP93", "off", 1);
 #endif
     return 1;
+}
+
+int bcore_eip93_test_stat(int which) {
+    switch (which) {
+        case 0: return e93_backend;
+        case 1: return e93_active_fds;
+        case 2: return e93_consecutive_fail;
+        case 3: return e93_auth_fails;
+        case 4: return e93_transient_fails;
+        case 5: return e93_evictions;
+        default: return 0;
+    }
 }
