@@ -518,6 +518,7 @@ pub fn default_proxy_provider_config(name: str) -> ProxyProviderConfig {
         override_prefix: "",
         override_suffix: "",
         name_replaces: [],
+        headers: [],
         loaded_nodes: [],
     }
 }
@@ -946,6 +947,8 @@ pub struct ProviderFetchConfig {
     pub redirect_limit: u32,
     pub ca_file: str,
     pub skip_verify: bool,
+    pub headers: Vec<str>,
+    pub user_agent: str,
 }
 
 pub fn ProviderFetchConfig.defaults(url: str, cache_path: str, kind: str) -> ProviderFetchConfig {
@@ -958,8 +961,12 @@ pub fn ProviderFetchConfig.defaults(url: str, cache_path: str, kind: str) -> Pro
         redirect_limit: 0u32,
         ca_file: "",
         skip_verify: false,
+        headers: [],
+        user_agent: "",
     }
 }
+
+pub const PROVIDER_DEFAULT_USER_AGENT: str = "clash.meta/1.19.35"
 
 @derive(Copy, Eq)
 pub enum ProviderFetchPhase {
@@ -1009,6 +1016,54 @@ pub struct AsyncProviderFetch {
     resp_buf: std.bytes.Bytes
     proxy_buf: std.bytes.Bytes
     peer_eof: bool
+    req_headers: Vec<str>
+}
+
+pub fn provider_effective_user_agent(user_agent: str) -> str {
+    let t = user_agent.trim()
+    if t.is_empty() {
+        PROVIDER_DEFAULT_USER_AGENT.clone()
+    } else {
+        t.clone()
+    }
+}
+
+pub fn provider_merge_headers(ua: str, provider_headers: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let has_accept = false
+    let has_ua = false
+    for i in 0..provider_headers.len {
+        let trim = provider_headers[i].trim()
+        if trim.is_empty() {
+            continue
+        }
+        let low = std.text.ascii_lower_str(trim)
+        if low.starts_with("accept:") {
+            has_accept = true
+        }
+        if low.starts_with("user-agent:") {
+            has_ua = true
+        }
+        out.push(trim.clone())
+    }
+    if !has_accept {
+        out.push("Accept: */*".clone())
+    }
+    if !has_ua {
+        let ua_line = "User-Agent: ${provider_effective_user_agent(ua)}"
+        out.push(move ua_line)
+    }
+    out
+}
+
+pub fn provider_has_header(headers: [str], name_lower: str) -> bool {
+    for i in 0..headers.len {
+        let low = std.text.ascii_lower_str(headers[i].trim())
+        if low.starts_with(name_lower) {
+            return true
+        }
+    }
+    false
 }
 
 priv fn clone_provider_url(u: HttpUrl) -> HttpUrl {
@@ -1119,6 +1174,7 @@ pub fn prepare_provider_fetch(cfg: ProviderFetchConfig, addrs: Vec<std.sys.Socke
         resp_buf: std.bytes.Bytes.with_capacity(4096u64),
         proxy_buf: std.bytes.Bytes.with_capacity(1024u64),
         peer_eof: false,
+        req_headers: provider_merge_headers(cfg.user_agent.clone(), cfg.headers.view_of()),
         cfg: cfg.clone(),
     }
 }
@@ -1266,9 +1322,9 @@ priv fn flush_provider_outbox(mut f: AsyncProviderFetch) -> bool needs { std.sys
     }
 }
 
-priv fn provider_request_bytes(u: HttpUrl) -> Vec<u8> {
+priv fn provider_request_bytes(u: HttpUrl, headers: [str]) -> Vec<u8> {
     let path = if u.path.is_empty() { "/".clone() } else { u.path.clone() }
-    http_build_request("GET", u.host.clone(), u.port, path, ["User-Agent: bcore/0.1", "Accept: */*"], [])
+    http_build_request("GET", u.host.clone(), u.port, path, headers, [])
 }
 
 priv enum PhaseAction {
@@ -1320,7 +1376,7 @@ priv fn begin_provider_tls(mut f: AsyncProviderFetch) -> PhaseAction needs { std
 }
 
 priv fn begin_provider_request_plain(mut f: AsyncProviderFetch) -> PhaseAction {
-    let req = provider_request_bytes(clone_provider_url(f.url))
+    let req = provider_request_bytes(clone_provider_url(f.url), f.req_headers.view_of())
     queue_provider_outbox(mut f, req.view_of())
     f.phase = .RequestSending
     PhaseAction.Continue
@@ -1333,7 +1389,7 @@ priv fn begin_provider_request_tls(mut f: AsyncProviderFetch) -> PhaseAction nee
     let .Some(tls_c) = tls13_box_take(f.tls_handle) else {
         return provider_fail(mut f, ProviderSyncError.TlsFailed)
     }
-    let req = provider_request_bytes(clone_provider_url(f.url))
+    let req = provider_request_bytes(clone_provider_url(f.url), f.req_headers.view_of())
     let enc = std.bytes.Bytes.with_capacity(req.len() + 256u64)
     let sealed = try {
         tls_c.seal(req.view_of(), mut enc)?

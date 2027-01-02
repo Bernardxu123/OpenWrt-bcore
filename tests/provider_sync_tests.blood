@@ -907,3 +907,76 @@ test "group repair preserves valid selected and fixed and repairs dangling membe
     assert repaired_h[0].members[0] == "a" && repaired_h[0].members[1] == "DIRECT"
     assert repaired_h[0].selected == "a"
 }
+
+test "provider default user-agent is clash.meta versioned" {
+    assert PROVIDER_DEFAULT_USER_AGENT == "clash.meta/1.19.35"
+    assert provider_effective_user_agent("") == "clash.meta/1.19.35"
+    assert provider_effective_user_agent("  ") == "clash.meta/1.19.35"
+    assert provider_effective_user_agent("custom/1") == "custom/1"
+    let cfg = ProviderFetchConfig.defaults("https://a.test/p.yaml", "c.yaml", "proxy")
+    assert cfg.user_agent == "" && cfg.headers.is_empty()
+}
+
+test "provider merge headers default accept and no duplicate user-agent" {
+    let hdr: [str] = []
+    let m = provider_merge_headers("", hdr)
+    assert m.len() == 2u64
+    assert m.contains("Accept: */*")
+    assert m.contains("User-Agent: clash.meta/1.19.35")
+    let mut_hdr: Vec<str> = ["User-Agent: MyUA/9.0"]
+    let m2 = provider_merge_headers("fallback/1.0", mut_hdr.view_of())
+    let ua_count = m2.filter { x => std.text.ascii_lower_str(x).starts_with("user-agent:") }.len()
+    assert ua_count == 1u64
+    assert m2.contains("User-Agent: MyUA/9.0")
+    assert !m2.contains("User-Agent: fallback/1.0")
+    let hdr3: Vec<str> = ["Accept: application/json".clone()]
+    let m3 = provider_merge_headers("", hdr3.view_of())
+    assert m3.contains("Accept: application/json")
+    assert !m3.contains("Accept: */*")
+    let hdr4: Vec<str> = ["X-Trace: abc".clone()]
+    let m4 = provider_merge_headers("", hdr4.view_of())
+    assert m4.contains("X-Trace: abc")
+    assert m4.contains("User-Agent: clash.meta/1.19.35")
+}
+
+test "config parses global-ua and provider header map and list forms" {
+    let yml = "mixed-port: 7890\nglobal-ua: \"ClashMeta/1.19.9\"\nproxy-providers:\n  p1:\n    type: http\n    url: \"https://a.test/p1.yaml\"\n    header:\n      User-Agent:\n        - clash.meta/1.19.35\n      X-Trace: t1\n  p2:\n    type: http\n    url: \"https://a.test/p2.yaml\"\n    header:\n      User-Agent: \"clash-verge/v2.2.3\"\n"
+    let cfg = parse_config_yaml(yml)?
+    assert cfg.global_ua == "ClashMeta/1.19.9"
+    assert cfg.proxy_providers.len() == 2u64
+    assert cfg.proxy_providers[0].headers.len() == 2u64
+    assert cfg.proxy_providers[0].headers.contains("User-Agent: clash.meta/1.19.35")
+    assert cfg.proxy_providers[0].headers.contains("X-Trace: t1")
+    assert cfg.proxy_providers[1].headers.len() == 1u64
+    assert cfg.proxy_providers[1].headers.contains("User-Agent: clash-verge/v2.2.3")
+    let m = provider_merge_headers(cfg.global_ua.clone(), cfg.proxy_providers[0].headers.view_of())
+    let ua_lines = m.filter { x => std.text.ascii_lower_str(x).starts_with("user-agent:") }
+    assert ua_lines.len() == 1u64
+    assert ua_lines.contains("User-Agent: clash.meta/1.19.35")
+    assert m.contains("X-Trace: t1")
+}
+
+test "provider fetch carries merged headers into outbox request" {
+    let cfg = ps_fetch_cfg("http://a.test/p.yaml", "proxy", 0u64, 0u32, 0u32)
+    cfg.user_agent = "ClashMeta/1.19.9"
+    let hdr_src: Vec<str> = ["X-Custom: v1".clone()]
+    cfg.headers = hdr_src.clone()
+    let f = ps_prepare(cfg, 10_000u64)?
+    assert f.req_headers.contains("User-Agent: ClashMeta/1.19.9")
+    assert f.req_headers.contains("X-Custom: v1")
+    assert f.req_headers.contains("Accept: */*")
+    let m = f.req_headers.filter { x => std.text.ascii_lower_str(x).starts_with("user-agent:") }
+    assert m.len() == 1u64
+}
+
+test "provider fetch provider header beats global-ua" {
+    let cfg = ps_fetch_cfg("http://a.test/p.yaml", "proxy", 0u64, 0u32, 0u32)
+    cfg.user_agent = "ClashMeta/1.19.9"
+    let hdr_src: Vec<str> = ["User-Agent: clash-verge/v2.2.3".clone()]
+    cfg.headers = hdr_src.clone()
+    let f = ps_prepare(cfg, 10_000u64)?
+    let ua = f.req_headers.filter { x => std.text.ascii_lower_str(x).starts_with("user-agent:") }
+    assert ua.len() == 1u64
+    assert ua.contains("User-Agent: clash-verge/v2.2.3")
+    assert !f.req_headers.contains("User-Agent: ClashMeta/1.19.9")
+}

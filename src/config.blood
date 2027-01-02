@@ -77,6 +77,7 @@ pub struct ProxyProviderConfig {
     pub override_prefix: str
     pub override_suffix: str
     pub name_replaces: Vec<ProxyNameReplace>
+    pub headers: Vec<str>
     pub loaded_nodes: Vec<str>
 }
 
@@ -142,6 +143,7 @@ pub struct CoreConfig {
     pub rule_providers: Vec<RuleProviderConfig>
     pub rules: Vec<RuleEntry>
     pub listeners: Vec<ListenerConfig>
+    pub global_ua: str
 }
 
 pub struct ConfigReport {
@@ -726,6 +728,18 @@ priv fn parse_listener_node(doc: yaml.Doc, item: yaml.NodeId) -> ListenerConfig 
     ListenerConfig { name: move name, kind: move kind, listen: move listen, port: port, proxy: move proxy, users: move users }
 }
 
+priv fn format_header_line(name: str, value: str) -> str {
+    let nc = name.replace("", "").replace("
+", "")
+    let vc = value.replace("", "").replace("
+", "")
+    let out = std.bytes.Bytes.with_capacity(nc.len() + vc.len() + 2u64)
+    out.push_str(nc.trim())
+    out.push_str(": ")
+    out.push_str(vc.trim())
+    try { out.into_str()? } catch { std.Malformed { at: _ } => "" }
+}
+
 priv fn map_entries_keys(doc: yaml.Doc, map_id: yaml.NodeId) -> Vec<(str, yaml.NodeId)> {
     let r = doc_resolve(doc, map_id)
     let out: Vec<(str, yaml.NodeId)> = []
@@ -782,6 +796,7 @@ pub fn parse_config_yaml(text: str) -> CoreConfig fails { yaml.Error } {
         rule_providers: [],
         rules: [],
         listeners: [],
+        global_ua: "",
     }
     let .Some(root) = doc.doc_root(0u64) else { return cfg }
     if doc_get(doc, root, "mode") is .Some(v) { cfg.mode = doc_str(doc, v) }
@@ -802,6 +817,7 @@ pub fn parse_config_yaml(text: str) -> CoreConfig fails { yaml.Error } {
     if doc_get(doc, root, "external-controller") is .Some(v) { cfg.external_controller = doc_str(doc, v) }
     if doc_get(doc, root, "external-ui") is .Some(v) { cfg.external_ui = doc_str(doc, v) }
     if doc_get(doc, root, "secret") is .Some(v) { cfg.secret = doc_str(doc, v) }
+    if doc_get(doc, root, "global-ua") is .Some(v) { cfg.global_ua = doc_str(doc, v) }
     if doc_get(doc, root, "hosts") is .Some(hn) {
         let h_entries = map_entries_keys(doc, hn)
         for i in 0..h_entries.len() {
@@ -862,6 +878,34 @@ pub fn parse_config_yaml(text: str) -> CoreConfig fails { yaml.Error } {
                     }
                 }
             }
+            let hdrs: Vec<str> = []
+            if doc_get(doc, val, "header") is .Some(hv) {
+                let hents = map_entries_keys(doc, hv)
+                for k in 0..hents.len() {
+                    let (hname, hval) = hents[k]
+                    let hname_trim = hname.trim()
+                    if hname_trim.is_empty() {
+                        continue
+                    }
+                    let hr = doc_resolve(doc, hval)
+                    if doc.kind(hr) == yaml.NodeKind.Seq {
+                        let sn = doc.child_count(hr)
+                        for q in 0..sn {
+                            if doc.at(hr, q) is .Some(item) {
+                                let sv = doc_str(doc, item)
+                                if !sv.is_empty() {
+                                    hdrs.push(format_header_line(hname_trim.clone(), sv))
+                                }
+                            }
+                        }
+                    } else {
+                        let sv = doc_str(doc, hr)
+                        if !sv.is_empty() {
+                            hdrs.push(format_header_line(hname_trim.clone(), sv))
+                        }
+                    }
+                }
+            }
             cfg.proxy_providers.push(ProxyProviderConfig {
                 name: name.clone(),
                 kind: move kind,
@@ -874,6 +918,7 @@ pub fn parse_config_yaml(text: str) -> CoreConfig fails { yaml.Error } {
                 override_prefix: move ov_prefix,
                 override_suffix: move ov_suffix,
                 name_replaces: move nreps,
+                headers: move hdrs,
                 loaded_nodes: [],
             })
         }

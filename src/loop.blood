@@ -252,6 +252,8 @@ pub struct ProviderRuntime {
     pub behavior: str
     pub format: str
     pub group_specs: Vec<GroupExpandSpec>
+    pub headers: Vec<str>
+    pub user_agent: str
 }
 
 pub struct ProviderJob {
@@ -2624,6 +2626,8 @@ pub fn prepare_providers(mut cfg: CoreConfig, work_dir: str, _ca_file: str, now_
             behavior: "".clone(),
             format: "".clone(),
             group_specs: provider_proxy_group_specs(cfg, name.clone()),
+            headers: cfg.proxy_providers[i].headers.clone(),
+            user_agent: cfg.global_ua.clone(),
         })
     }
     for i in 0..cfg.rule_providers.len() {
@@ -2662,6 +2666,8 @@ pub fn prepare_providers(mut cfg: CoreConfig, work_dir: str, _ca_file: str, now_
             behavior: cfg.rule_providers[i].behavior.clone(),
             format: cfg.rule_providers[i].format.clone(),
             group_specs: [],
+            headers: [],
+            user_agent: cfg.global_ua.clone(),
         })
     }
     out
@@ -2898,6 +2904,7 @@ priv fn provider_finish_success(mut st: EventLoopState, idx: u64, mut job: Provi
             override_prefix: st.provider_runtime[idx].override_prefix.clone(),
             override_suffix: st.provider_runtime[idx].override_suffix.clone(),
             name_replaces: st.provider_runtime[idx].name_replaces.clone(),
+            headers: st.provider_runtime[idx].headers.clone(),
             loaded_nodes: [],
         }
         let snap_res: Result<ProxyProviderSnapshot, ProviderSyncError> = try {
@@ -3004,6 +3011,8 @@ priv fn start_provider_fetch(mut st: EventLoopState, mut poll: std.sys.Poller, i
     }
     let cfg = ProviderFetchConfig.defaults(url.clone(), cache_path.clone(), kind_s.clone())
     cfg.ca_file = st.ca_file.clone()
+    cfg.headers = st.provider_runtime[idx].headers.clone()
+    cfg.user_agent = st.provider_runtime[idx].user_agent.clone()
     let seed: [u8; 32] = [0u8; 32]
     rng_fill(mut st, mut seed)
     let fetch_res: Result<AsyncProviderFetch, ProviderSyncError> = try {

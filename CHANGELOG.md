@@ -2,6 +2,19 @@
 
 本文件记录 OpenWrt-bcore（bcore）的公开版本变更。版本号与 `bcore -v` / API `/version` 的对应关系见各版本说明。
 
+## [0.2.8] - 2027-01-02
+
+版本标识：`bcore-0.2.8`（`bcore -v` 输出 `Mihomo Meta bcore-0.2.8`；`/version` 返回 `bcore-0.2.8`）。
+
+- **Provider 拉取默认 UA 对齐 Mihomo**：`User-Agent` 由 `bcore/0.1` 改为 `clash.meta/1.19.35`（实测该 UA 可拿回 `mojie` 43 节点含 anytls、`吹雪` 27 vless 含 vision；裸 `clash.meta` 被面板当旧客户端少 anytls、`mihomo/1.19.x` 被当非 Clash 客户端吐 Base64）。
+- **新增顶层 `global-ua` 与 `proxy-providers.<name>.header:` 覆盖**：`header` 支持 Clash.Meta 的 list/string 写法，合并优先级 `provider header > global-ua > 默认 UA`，`User-Agent`/`Accept` 不重复输出，其它自定义头原样透传。
+- **回归测试 +5**（共 243）：默认 UA、merge 去重、config 的 list/string header 解析、fetch 请求头合并、provider header 覆盖 global-ua。
+- **不改协议与数据面**；未替换现网。
+
+### 验证
+- `blood check --all-errors` 通过；`BLOOD_NO_VERDICT_CACHE=1 blood test` **243/243** 通过。
+- ARM64 静态构建 PASS：`PT_INTERP`/`DT_NEEDED` 无，禁用 ARMv8.2+/LSE 指令数 0；stripped sha256 `22feba43fca8294dce775141855120a137abf37bd851d5860f9daf828d874cf6`。
+
 ## [0.2.7] - 2027-01-02
 
 版本标识：`bcore-0.2.7`（`bcore -v` 输出 `Mihomo Meta bcore-0.2.7`；`/version` 返回 `bcore-0.2.7`）。
