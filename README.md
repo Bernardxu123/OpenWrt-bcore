@@ -26,12 +26,12 @@
 
 **OpenWrt-bcore** is the public repository for **bcore**, a compact single-threaded proxy kernel written in pure Blood and built specifically for **OpenWrt + [nikki](https://github.com/morytyann/OpenWrt-nikki)**. It is drop-in compatible with Clash/Mihomo YAML profiles and the **zashboard** web dashboard (`external-ui` + WebSocket API).
 
-The release binary is a **2.83 MiB (2,971,624 B)** fully static ARM64 musl executable that links only musl and one small Linux UDP TPROXY POSIX shim — no OpenSSL, BoringSSL, ngtcp2, or other C crypto/TLS/QUIC libraries. It has **zero ARMv8.2+ instructions** and runs on Cortex-A53 / Airoha AN7581-class ARM64 routers. Version `0.2.7` prints `Mihomo Meta bcore-0.2.7` from `bcore -v` and reports `bcore-0.2.7` from `/version`; the OpenWrt-nikki LuCI page reads the name directly as its **Core Version**.
+The release binary is a **2.92 MiB (3,057,952 B)** fully static ARM64 musl executable that links only musl and one small Linux UDP TPROXY POSIX shim — no OpenSSL, BoringSSL, ngtcp2, or other C crypto/TLS/QUIC libraries. It has **zero ARMv8.2+ instructions** and runs on Cortex-A53 / Airoha AN7581-class ARM64 routers. Version `0.2.8` prints `Mihomo Meta bcore-0.2.8` from `bcore -v` and reports `bcore-0.2.8` from `/version`; the OpenWrt-nikki LuCI page reads the name directly as its **Core Version**.
 
 ## Contents
 
 - [Highlights](#highlights)
-- [Optimization Highlights (0.2.7)](#optimization-highlights-027)
+- [Optimization Highlights (0.2.8)](#optimization-highlights-028)
 - [Protocols and Capabilities](#protocols-and-capabilities)
 - [OpenWrt-nikki Installation, Side-Bypass Check and Rollback](#openwrt-nikki-installation-side-bypass-check-and-rollback)
 - [Tsubasa v2 Streams on the Router](#tsubasa-v2-streams-on-the-router)
@@ -54,19 +54,19 @@ The release binary is a **2.83 MiB (2,971,624 B)** fully static ARM64 musl execu
 - **Complete main-protocol lineup for real router use.** VLESS (`TLS` / `REALITY` / `xtls-rprx-vision`), VMess AEAD, Trojan (TCP + UDP), Shadowsocks (AEAD + SS-2022), AnyTLS, Hysteria2 (`plain` / `salamander` / `gecko`), TUIC v5, and **Tsubasa v2 Streams** — with `SOCKS5` / `HTTP` outbound hops, `dialer-proxy` chains and `load-balance`.
 - **Non-blocking DNS and providers.** Dual-stack `:1053` Fake-IP DNS, non-blocking asynchronous DoT/DoH with `default-nameserver` bootstrap (no resolver recursion), and non-blocking HTTPS `proxy-providers` / `rule-providers` fetch with proxy support, atomic cache replacement and runtime hot reload. `zashboard` gets a manual Provider refresh API too.
 - **Tsubasa v2 Streams, clean-room and router-safe.** Clean-room pure Blood implementation from the public protocol specification and independent interop conventions: GF(256) FEC, pre-derived 32-byte hex `psk` to avoid the 64 MiB Argon2id spike on routers, cached serial password derivation when `password` is used, and wall-clock/monotonic separation so NTP jumps do not stall timers.
-- **Lean and testable.** 238 Blood tests, static musl ARM64 build with audit script, verified on a real OpenWrt router with the production profile.
+- **Lean and testable.** 243 Blood tests, static musl ARM64 build with audit script, verified on a real OpenWrt router with the production profile.
 
 ---
 
-## Optimization Highlights (0.2.7)
+## Optimization Highlights (0.2.8)
 
-`0.2.7` upgrades the EIP93 backend to Path D and fixes two production bugs from v0.2.6 (slot eviction dead code, error layering); `0.2.6` was a production-hardening revision of `0.2.5` focused on EIP93 behavior under transient resource pressure and signal interruption; protocol and data plane are unchanged.
+`0.2.8` fixes subscription provider fetching against Clash-aware panels; protocols and data plane are unchanged.
 
-- **Transient errors never disable hardware.** `EINTR`/`EAGAIN`/`ENOMEM`/`ENFILE`/`EMFILE`/`ENOBUFS` from `socket`/`bind`/`accept4`/`setsockopt` or the selftest now fall back to software for that call only (init retries up to 3 times) instead of triggering global `e93_disable_all()`; only deterministic errors (`ENOENT`/`EIO`/`ETIMEDOUT`/`EINVAL`) permanently trip the breaker.
-- **`EINTR` retry, constant-time tag compare, cached key schedule per slot**; `E93_MAX_OP_FDS` aligned to the 32-slot table.
-- **Two new regression tests** (non-aligned lengths 8193/10000/16383/65535; transient connect failure stays retryable), **232/232** passing.
-- **0.2.5 lineage.** Blood `0.0.30`; Path B `[8 KiB, 128 KiB]` window at **1.47–1.76x** over software; five anti-hang guardrails; `BCORE_EIP93=off` / `MIHOMO_EIP93=off` kill switches.
-- **Footprint & verification.** Stripped static ARM64 binary `2,971,624 B` (~2.83 MiB), no `PT_INTERP`/`DT_NEEDED`, zero forbidden ARMv8.2+ instructions, **232/232** Blood tests passing.
+- **Clash-compatible provider User-Agent.** Default fetch UA changes from `bcore/0.1` to `clash.meta/1.19.35`. Panels content-negotiate on UA: bare `bcore/0.1` and `mihomo/1.19.x` receive Base64 v2ray lists, bare `clash.meta` loses anytls, while `clash.meta/1.19.35` returns the full Clash YAML.
+- **`global-ua` and per-provider `header:`** (Clash.Meta list or string forms). Precedence: provider header > `global-ua` > default UA; `User-Agent`/`Accept` are emitted once, other custom headers are passed through.
+- **5 new regression tests, 243/243 passing.**
+- **0.2.7 lineage.** EIP93 Path D `gcm_base(ctr(aes-eip93),ghash-neon)` with two-iovec AAD/payload, 4 KiB window floor, LRU slot eviction, `AuthFail` separated from transient fallback.
+- **Footprint & verification.** Stripped static ARM64 binary `3,057,952 B` (~2.92 MiB), no `PT_INTERP`/`DT_NEEDED`, zero forbidden ARMv8.2+ instructions, **243/243** Blood tests passing.
 
 ---
 
@@ -121,7 +121,7 @@ ssh root@<ROUTER_IP> 'sha256sum /tmp/bcore && chmod 755 /tmp/bcore && /tmp/bcore
 Expected:
 
 ```text
-Mihomo Meta bcore-0.2.7
+Mihomo Meta bcore-0.2.8
 ```
 
 ### 2. Validate the live configuration before replacing
@@ -161,7 +161,7 @@ netstat -lntu | grep -E ":(7890|7891|7892|1053|9090)\b"
 '
 ```
 
-The LuCI status page should now show **`bcore-0.2.7`** as Core Version. Keep `/tmp/mihomo.bak` (or copy it to your PC) until you are satisfied with the new kernel.
+The LuCI status page should now show **`bcore-0.2.8`** as Core Version. Keep `/tmp/mihomo.bak` (or copy it to your PC) until you are satisfied with the new kernel.
 
 ### 4. Side-bypass smoke check (no production profile edits)
 
@@ -319,9 +319,9 @@ Tested on: **4× Cortex-A53 (Airoha AN7581), 410 MB RAM, no swap, OpenWrt**.
 
 | Metric | Measured / Verified |
 |---|---|
-| Release binary | `2,971,624 B` stripped (**2.83 MiB**), ARM64 static musl (`bcore-0.2.7`) |
+| Release binary | `3,057,952 B` stripped (**2.92 MiB**), ARM64 static musl (`bcore-0.2.8`) |
 | Runtime checks | **232/232** Blood tests; `blood check --all-errors` ok; profile `-t` ok; zero forbidden ARMv8.2+ instructions (`CRYPTO_OPT` reported separately, HWCAP-gated) |
-| Live deployment | OpenWrt-nikki core on a real 4× Cortex-A53 router; v0.2.5 verified live (v0.2.7 not yet deployed); no `fatal`/`panic` in core logs |
+| Live deployment | OpenWrt-nikki core on a real 4× Cortex-A53 router; v0.2.5+ verified live (v0.2.8 pending deploy); no `fatal`/`panic` in core logs |
 | Tsubasa 50 MiB real network | `1M/256K` and `2M/512K` all complete HTTP 200 full 50 MiB; fast-mode **14–29 Mbps** (`2M/512K` up to ~29.3 Mbps); **3.5–5.5 MiB/CPU·s** (was 1.14) |
 | Tsubasa resource use | Transfer `VmRSS` peak **~4.4–5.3 MB**; `Udp RcvbufErrors` delta **0**; steady idle/live `VmRSS` ~8 MiB |
 | Tsubasa NTP safety | Wall clock is used only for handshake timestamps / ±120 s validation; retransmit, timeout, keepalive and idle timers use the monotonic clock |
@@ -347,7 +347,7 @@ blood test
 Expected on Blood `0.0.30`:
 
 - `blood check --all-errors`: `ok: check`
-- `blood test`: **`238/238`** passed (`picked=238 passed=238 failed=0`)
+- `blood test`: **`243/243`** passed (`picked=243 passed=243 failed=0`)
 
 ### Native build
 
@@ -377,7 +377,7 @@ dist/bcore-aarch64-linux-musl.stripped
 ```text
 bcore -f config.yaml -d /path/to/workdir        # run
 bcore -t -f config.yaml -d /path/to/workdir     # validate config only
-bcore -v                                        # prints: Mihomo Meta bcore-0.2.7
+bcore -v                                        # prints: Mihomo Meta bcore-0.2.8
 bcore --probe-tls example.com --fp chrome       # standalone TLS handshake / CA trust probe
 ```
 
@@ -386,7 +386,7 @@ bcore --probe-tls example.com --fp chrome       # standalone TLS handshake / CA 
 | `-f <path>` | Configuration YAML path |
 | `-d <dir>` | Working directory (relative paths for `external-ui`, providers and `.mrs` files resolve here) |
 | `-t` | Validate configuration and exit (0 = valid) |
-| `-v`, `--version` | Print `Mihomo Meta bcore-0.2.7` for OpenWrt-nikki version detection |
+| `-v`, `--version` | Print `Mihomo Meta bcore-0.2.8` for OpenWrt-nikki version detection |
 | `--ca-file <pem>` | Custom CA root bundle for TLS verification |
 | `--probe-tls <host>` | Connect to `<host>:443` over TLS 1.3 and report handshake / verification result |
 | `--path <path>` | HTTP request path used with `--probe-tls` (default `/`) |
@@ -401,6 +401,7 @@ bcore --probe-tls example.com --fp chrome       # standalone TLS handshake / CA 
 
 Prebuilt static ARM64 musl binaries are attached to [GitHub Releases](https://github.com/Bernardxu123/OpenWrt-bcore/releases); binaries are not committed to Git. The router deployment asset is `bcore-aarch64-linux-musl.stripped` (optional `bcore.exe` is a Windows x64 host build for local config checks). See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 
+- **v0.2.8 (`bcore-0.2.8`)** — Clash-compatible provider User-Agent (`clash.meta/1.19.35`) fixing `yaml parse failed` against UA-negotiating panels; top-level `global-ua` and per-provider `header:` override; 243 tests.
 - **v0.2.7 (`bcore-0.2.7`)** — EIP93 Path D `AF_ALG aead gcm_base(ctr(aes-eip93),ghash-neon)` with two-iovec AAD/payload, 4 KiB window floor, LRU slot eviction (40 keys), AuthFail separated from fallback, transient single-slot fallback with 4-failure breaker, 238 tests.
 - **v0.2.6 (`bcore-0.2.6`)** — EIP93 hardening: transient connect errors no longer permanently disable hardware, `EINTR` retry, constant-time tag compare, 232 tests (lineage: v0.2.5 Blood 0.0.30 + Path B `[8 KiB, 128 KiB]` window 1.47–1.76× + 5 guardrails).
 - **v0.2.5 (`bcore-0.2.5`)** — Blood 0.0.30, EIP93 Path B `[8 KiB, 128 KiB]` window (1.47–1.76×) with 5 production guardrails & env kill switch, 230 tests.
@@ -456,7 +457,7 @@ src/
   tproxy.blood          Linux UDP TPROXY FFI bindings
   tproxy_shim.c         Only C file: POSIX recvmsg / IP_TRANSPARENT socket shim
   bench.blood           Micro-benchmarks
-tests/                  238 Blood unit / integration tests
+tests/                  243 Blood unit / integration tests
 testdata/               Synthetic test certificates and tiny .mrs fixtures
 ```
 

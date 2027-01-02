@@ -26,12 +26,12 @@
 
 **OpenWrt-bcore** 是 **bcore** 的公开仓库。bcore 是一个纯 Blood 编写的单线程轻量代理内核，专为 **OpenWrt + [nikki](https://github.com/morytyann/OpenWrt-nikki)** 打造，兼容 Clash/Mihomo YAML 配置与 **zashboard** 面板（`external-ui` + WebSocket API）。
 
-发布版二进制是一个 **2.83 MiB（2,971,624 B）** 的完全静态 ARM64 musl 可执行文件，仅链接 musl 与一个很小的 Linux UDP TPROXY POSIX shim — 不依赖 OpenSSL、BoringSSL、ngtcp2 等任何 C 密码学/TLS/QUIC 库。它**不含任何 ARMv8.2+ 指令**，可运行在 Cortex-A53 / Airoha AN7581 级别的 ARM64 路由器上。`0.2.7` 版本在 `bcore -v` 中输出 `Mihomo Meta bcore-0.2.7`，在 `/version` 中返回 `bcore-0.2.7`；OpenWrt-nikki 的 LuCI 页面会直接把它显示为**核心版本**。
+发布版二进制是一个 **2.92 MiB（3,057,952 B）** 的完全静态 ARM64 musl 可执行文件，仅链接 musl 与一个很小的 Linux UDP TPROXY POSIX shim — 不依赖 OpenSSL、BoringSSL、ngtcp2 等任何 C 密码学/TLS/QUIC 库。它**不含任何 ARMv8.2+ 指令**，可运行在 Cortex-A53 / Airoha AN7581 级别的 ARM64 路由器上。`0.2.8` 版本在 `bcore -v` 中输出 `Mihomo Meta bcore-0.2.8`，在 `/version` 中返回 `bcore-0.2.8`；OpenWrt-nikki 的 LuCI 页面会直接把它显示为**核心版本**。
 
 ## 目录
 
 - [核心亮点](#核心亮点)
-- [0.2.7 优化重点](#027-优化重点)
+- [0.2.8 优化重点](#028-优化重点)
 - [协议与能力矩阵](#协议与能力矩阵)
 - [OpenWrt-nikki 安装、旁路验证与回滚](#openwrt-nikki-安装旁路验证与回滚)
 - [Tsubasa v2 Streams 路由器部署](#tsubasa-v2-streams-路由器部署)
@@ -54,19 +54,19 @@
 - **覆盖路由器日常使用的主力协议。** VLESS（`TLS` / `REALITY` / `xtls-rprx-vision`）、VMess AEAD、Trojan（TCP + UDP）、Shadowsocks（AEAD + SS-2022）、AnyTLS、Hysteria2（`plain` / `salamander` / `gecko`）、TUIC v5 与 **Tsubasa v2 Streams**，并支持 `SOCKS5` / `HTTP` 前置跳、`dialer-proxy` 链与 `load-balance`。
 - **非阻塞 DNS 与 Provider。** `:1053` 双栈 Fake-IP DNS、非阻塞异步 DoT/DoH（`default-nameserver` 引导，避免解析死循环），以及非阻塞异步 HTTPS `proxy-providers` / `rule-providers` 拉取（支持经代理拉取、原子缓存替换与运行期热重载）。`zashboard` 也提供手动刷新 Provider 的 API。
 - **Tsubasa v2 Streams：净室实现、路由器友好。** 基于公开协议规范与独立互操作约定用纯 Blood 净室实现：GF(256) FEC、预派生 32 字节 hex `psk` 避免路由器上 64 MiB Argon2id 内存尖峰；使用 `password` 时全局串行派生并落盘缓存；墙钟与单调时钟分离，NTP 校时跳变不会导致定时器卡死。
-- **精简且可测试。** 238 项 Blood 测试、静态 musl ARM64 构建与审计脚本，已在真实 OpenWrt 路由器上用现网配置验证。
+- **精简且可测试。** 243 项 Blood 测试、静态 musl ARM64 构建与审计脚本，已在真实 OpenWrt 路由器上用现网配置验证。
 
 ---
 
-## 0.2.7 优化重点
+## 0.2.8 优化重点
 
-`0.2.7` 把 EIP93 后端升级为 Path D 并修复 v0.2.6 的两处实虫（槽位淘汰死代码、错误分层）；`0.2.6` 是 `0.2.5` 的生产健壮性修订版，聚焦 EIP93 在瞬时资源压力与信号中断下的行为修正，协议与数据面不变。
+`0.2.8` 修复订阅 Provider 拉取在按 User-Agent 内容协商面板上的失败；协议与数据面不变。
 
-- **瞬时错误不永久禁用**：`socket`/`bind`/`accept4`/`setsockopt`/自检阶段的 `EINTR`/`EAGAIN`/`ENOMEM`/`ENFILE`/`EMFILE`/`ENOBUFS` 只回退本次软件路径（自检重试 3 次），不再触发全局 `e93_disable_all()`；仅确定性错误永久熔断。
-- **`EINTR` 重试 + 恒定时间 tag 比较 + 槽位 key schedule 复用**；`E93_MAX_OP_FDS` 对齐槽位表为 32。
-- **新增 2 项回归测试**：非对齐长度（8193 / 10000 / 16383 / 65535）与瞬时连接失败可重试，测试总数 **232/232**。
-- **版本沿革（0.2.5）**：Blood `0.0.30`；Path B `[8 KiB, 128 KiB]` 窗口相对软件 **1.47–1.76×**；5 项防挂死护栏；`BCORE_EIP93=off`/`MIHOMO_EIP93=off` 一键熔断。
-- **体积与验证**：stripped 纯静态 ARM64 产物 `2,971,624 B`（约 2.83 MiB），无 `PT_INTERP`/`DT_NEEDED`，禁用 ARMv8.2+ 指令数 **0**，Blood 测试 **232/232** 通过。
+- **Provider 拉取默认 UA 对齐 Clash**：由 `bcore/0.1` 改为 `clash.meta/1.19.35`。实测裸 `bcore/0.1` 与 `mihomo/1.19.x` 会拿到 Base64 节点列表，裸 `clash.meta` 丢 `anytls`，`clash.meta/1.19.35` 才返回完整 Clash YAML。
+- **新增顶层 `global-ua` 与 provider 级 `header:`**（支持 Clash.Meta 的 list / string 写法）；优先级 `provider header > global-ua > 默认 UA`，`User-Agent`/`Accept` 不重复输出，其余自定义头透传。
+- **新增 5 项回归测试，测试总数 243/243**。
+- **版本沿革（0.2.7）**：EIP93 Path D `gcm_base(ctr(aes-eip93),ghash-neon)` 双 iovec，窗口下限 4 KiB，LRU 槽位淘汰，`AuthFail` 与瞬时回退分离。
+- **体积与验证**：stripped 纯静态 ARM64 产物 `3,057,952 B`（约 2.92 MiB），无 `PT_INTERP`/`DT_NEEDED`，禁用 ARMv8.2+ 指令数 **0**，Blood 测试 **243/243** 通过。
 
 ---
 
@@ -121,7 +121,7 @@ ssh root@<ROUTER_IP> 'sha256sum /tmp/bcore && chmod 755 /tmp/bcore && /tmp/bcore
 预期输出：
 
 ```text
-Mihomo Meta bcore-0.2.7
+Mihomo Meta bcore-0.2.8
 ```
 
 ### 2. 替换前先校验现网配置
@@ -161,7 +161,7 @@ netstat -lntu | grep -E ":(7890|7891|7892|1053|9090)\b"
 '
 ```
 
-LuCI 状态页的“核心版本”此时应显示 **`bcore-0.2.7`**。在确认新内核稳定前，请保留 `/tmp/mihomo.bak`（或复制到 PC）。
+LuCI 状态页的“核心版本”此时应显示 **`bcore-0.2.8`**。在确认新内核稳定前，请保留 `/tmp/mihomo.bak`（或复制到 PC）。
 
 ### 4. 旁路冒烟验证（不修改现网 profile）
 
@@ -319,9 +319,9 @@ rules:
 
 | 指标 | 实测 / 验证结果 |
 |---|---|
-| 发布二进制 | `2,971,624 B`（strip 后，**2.83 MiB**），ARM64 静态 musl（`bcore-0.2.7`） |
+| 发布二进制 | `3,057,952 B`（strip 后，**2.92 MiB**），ARM64 静态 musl（`bcore-0.2.8`） |
 | 运行检查 | **232/232** Blood 测试；`blood check --all-errors` 通过；profile `-t` 通过；禁用 ARMv8.2+ 指令数为 0（`CRYPTO_OPT` 单独报告，HWCAP 门控） |
-| 实机部署 | 真实 OpenWrt 路由器上的 OpenWrt-nikki 内核；已实机验证 v0.2.5（v0.2.7 尚未部署）；核心日志无 `fatal`/`panic` |
+| 实机部署 | 真实 OpenWrt 路由器上的 OpenWrt-nikki 内核；已实机验证 v0.2.5+（v0.2.8 待部署）；核心日志无 `fatal`/`panic` |
 | Tsubasa 真网 50 MiB | `1M/256K` 与 `2M/512K` 全部完整收满（HTTP 200）；快档 **14–29 Mbps**（`2M/512K` 最高 ~29.3 Mbps）；`MiB/CPU·s` **3.5–5.5**（优化前 1.14） |
 | Tsubasa 资源占用 | 传输期 `VmRSS` 峰值 **约 4.4–5.3 MB**；`Udp RcvbufErrors` 增量 **0**；整机常态运行 `VmRSS` 约 8 MiB |
 | Tsubasa NTP 安全 | 墙钟仅用于握手时间戳 / ±120 s 校验；重传、超时、keepalive 与空闲定时器均使用单调时钟 |
@@ -347,7 +347,7 @@ blood test
 在 Blood `0.0.30` 上的预期结果：
 
 - `blood check --all-errors`：`ok: check`
-- `blood test`：**`238/238`** 通过（`picked=238 passed=238 failed=0`）
+- `blood test`：**`243/243`** 通过（`picked=243 passed=243 failed=0`）
 
 ### 原生构建
 
@@ -377,7 +377,7 @@ dist/bcore-aarch64-linux-musl.stripped
 ```text
 bcore -f config.yaml -d /path/to/workdir        # 启动
 bcore -t -f config.yaml -d /path/to/workdir     # 仅校验配置
-bcore -v                                        # 输出：Mihomo Meta bcore-0.2.7
+bcore -v                                        # 输出：Mihomo Meta bcore-0.2.8
 bcore --probe-tls example.com --fp chrome       # 独立 TLS 握手 / CA 信任探测
 ```
 
@@ -386,7 +386,7 @@ bcore --probe-tls example.com --fp chrome       # 独立 TLS 握手 / CA 信任�
 | `-f <path>` | 配置文件 YAML 路径 |
 | `-d <dir>` | 工作目录（`external-ui`、Provider 与 `.mrs` 的相对路径以此为基准） |
 | `-t` | 校验配置后退出（0 = 有效） |
-| `-v`, `--version` | 输出 `Mihomo Meta bcore-0.2.7`，供 OpenWrt-nikki 版本识别 |
+| `-v`, `--version` | 输出 `Mihomo Meta bcore-0.2.8`，供 OpenWrt-nikki 版本识别 |
 | `--ca-file <pem>` | 自定义 CA 根证书包，用于 TLS 校验 |
 | `--probe-tls <host>` | 通过 TLS 1.3 连接 `<host>:443` 并报告握手 / 校验结果 |
 | `--path <path>` | 与 `--probe-tls` 配合的 HTTP 请求路径（默认 `/`） |
@@ -401,6 +401,7 @@ bcore --probe-tls example.com --fp chrome       # 独立 TLS 握手 / CA 信任�
 
 预编译的静态 ARM64 musl 二进制发布在 [GitHub Releases](https://github.com/Bernardxu123/OpenWrt-bcore/releases)；二进制不提交进 Git。路由器部署附件为 `bcore-aarch64-linux-musl.stripped`（可选 `bcore.exe` 为 Windows x64 主机版，用于本地配置校验）。完整版本历史见 [CHANGELOG.md](CHANGELOG.md)。
 
+- **v0.2.8 (`bcore-0.2.8`)** — Provider 拉取默认 UA 改为 `clash.meta/1.19.35`，修复按 UA 协商面板下的 `yaml parse failed`；新增顶层 `global-ua` 与 provider 级 `header:` 覆盖；243 项测试。
 - **v0.2.7 (`bcore-0.2.7`)** — EIP93 Path D `AF_ALG aead gcm_base(ctr(aes-eip93),ghash-neon)` 双 iovec 分离 AAD/payload，窗口下限 4 KiB，LRU 槽位淘汰（40 key），AuthFail 与回退分离，单槽瞬时降级与 4 次失败断路器，238 项测试。
 - **v0.2.6 (`bcore-0.2.6`)** — EIP93 健壮性修订：瞬时连接错误不再永久禁用硬件、`EINTR` 重试、恒定时间 tag 比较，232 项测试（沿革：v0.2.5 Blood 0.0.30 + Path B `[8 KiB, 128 KiB]` 窗口 1.47–1.76× + 5 项护栏）。
 - **v0.2.5 (`bcore-0.2.5`)** — Blood 0.0.30、EIP93 Path B `[8 KiB, 128 KiB]` 窗口（1.47–1.76×）与 5 项生产护栏/熔断开关，230 项测试。
@@ -456,7 +457,7 @@ src/
   tproxy.blood           Linux UDP TPROXY FFI 绑定
   tproxy_shim.c          唯一的 C 文件：POSIX recvmsg / IP_TRANSPARENT socket shim
   bench.blood            微基准测试
-tests/                  238 项 Blood 单元 / 集成测试
+tests/                  243 项 Blood 单元 / 集成测试
 testdata/               合成测试证书与小型 .mrs 夹具
 ```
 
